@@ -629,6 +629,10 @@ class CutskyMCContext(eqx.Module):
     # in-trace) and therefore static. Guarantees the MASTER bins are the Fisher
     # bins rather than a parallel definition that can drift.
     master_bin_edges: tuple | None = eqx.field(static=True, default=None)
+    # Which pixels the cleaner's empirical covariance is fitted on: "full" (every
+    # pixel, the cleaner default) or "mask" (the analysis mask, passed as the
+    # cleaner's ``cov_weight``). Global-weight cleaners only.
+    cleaner_cov: str = eqx.field(static=True, default="full")
 
 
 class CutskyMCTraced(eqx.Module):
@@ -719,6 +723,7 @@ def make_cutsky_mc_context(
     wiener_solver: str = "cg",
     wiener_normal=None,
     wiener_factor_on_device: bool = False,
+    cleaner_cov: str = "full",
 ) -> CutskyMCContext:
     """Eager precompute for the differentiable cut-sky MC.
 
@@ -815,7 +820,21 @@ def make_cutsky_mc_context(
     ``wiener_factor_on_device=True`` factors on the device instead, which is wrong on
     GB200 at lmax 192 (see :func:`augr.masking.wiener_factor`). The
     preconditioner is not built under ``"dense"``.
+
+    ``cleaner_cov`` selects the sky the cleaner's weights are fitted on: ``"full"``
+    (default; every pixel, the cleaner's own behaviour, byte-identical to before) or
+    ``"mask"`` (the analysis mask, passed to the cleaner as ``cov_weight`` in the setup
+    clean and in every sim of :func:`mc_cutsky_cov_traced`, where a ``mask=`` override
+    on the MASTER branch is used instead). Full-sky weights are tuned to the Galactic
+    plane, which the analysis then discards; at a 10-band 10-1000 GHz design they put
+    the noise in the masked region ~6x above mask-fit weights at l ~ 100. ``"mask"``
+    needs a global-weight cleaner (localized NILC/cMILC raise).
     """
+    if cleaner_cov not in ("full", "mask"):
+        raise ValueError(f"cleaner_cov must be 'full' or 'mask', got {cleaner_cov!r}")
+    if cleaner_cov == "mask" and mask is None:
+        raise ValueError("cleaner_cov='mask' needs a mask")
+    cov_kw = {"cov_weight": jnp.asarray(mask)} if cleaner_cov == "mask" else {}
     # The inverse-noise filter -- and hence var_pix_ref and the setup clean that
     # derives it -- exists only for the masked-Wiener estimator. MASTER never
     # reads inv_noise, so on that path the setup clean is dead work; skipping it
@@ -973,7 +992,8 @@ def make_cutsky_mc_context(
             knee_ell=knee_ell,
             alpha_knee=alpha_knee,
         )
-        res0 = cleaner(total0, beam_fwhm_arcmin, beam_shape_p, lmax=lmax, nside=nside)
+        res0 = cleaner(total0, beam_fwhm_arcmin, beam_shape_p, lmax=lmax, nside=nside,
+                       **cov_kw)
         noise0 = total0 - sky0.cmb_qu - sky0.fg_qu
         cn = _cleaned_b_qu(res0, noise0) + _cleaned_e_qu(res0, noise0)
         var_pix_ref = mk.var_pix_ref_from_noise(cn, hit_map, mask)
@@ -1037,6 +1057,7 @@ def make_cutsky_mc_context(
         lmax_mask=None if lmax_mask is None else int(lmax_mask),
         master_bin_edges=(_edges_from_bin_matrix(bin_matrix, ell_min)
                           if str(estimator) == "master" else None),
+        cleaner_cov=str(cleaner_cov),
     )
 
 
@@ -1591,6 +1612,9 @@ def _mc_cutsky_cov_master(
     # changes is that one sky is stored instead of n_sims copies of it.
     mapped_skies, shared_fg_alm = _split_shared_fg(ctx.harmonic_skies)
     fg_consts = () if shared_fg_alm is None else (shared_fg_alm,)
+    # Weights fitted on the analysis mask (the same `m` MASTER uses, override included),
+    # or on every pixel. Closed over like `master`, which is built from `m` too.
+    cov_kw = {"cov_weight": m} if ctx.cleaner_cov == "mask" else {}
 
     def _one(hsky, key, w_inv, lens_scale, *shared_fg):
         if shared_fg:
@@ -1602,7 +1626,7 @@ def _mc_cutsky_cov_master(
             band_sky, w_inv, ctx.hit_map, noise_key=key,
             knee_ell=ctx.knee_ell, alpha_knee=ctx.alpha_knee,
         )
-        result = cleaner(total, bf, bp, lmax=ctx.lmax, nside=ctx.nside)
+        result = cleaner(total, bf, bp, lmax=ctx.lmax, nside=ctx.nside, **cov_kw)
         full = master.bb_from_b_alm(result.cleaned_b_alm)
         if not fg_residual:
             return full, full  # second slot unused; keeps one lax.map signature
@@ -1896,7 +1920,8 @@ def _wiener_legs(ctx, cleaner, bf, bp, lens_scale, fg_residual, has_comp, hsky, 
         knee_ell=ctx.knee_ell,
         alpha_knee=ctx.alpha_knee,
     )
-    result = cleaner(total, bf, bp, lmax=ctx.lmax, nside=ctx.nside)
+    cov_kw = {"cov_weight": ctx.mask} if ctx.cleaner_cov == "mask" else {}
+    result = cleaner(total, bf, bp, lmax=ctx.lmax, nside=ctx.nside, **cov_kw)
     legs = [
         result.cleaned_qu(),
         _cleaned_b_qu(result, band_sky.cmb_qu),

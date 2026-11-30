@@ -786,3 +786,79 @@ def test_projection_is_linear_and_reproduces_the_cleaned_alm(cleaner_name) -> No
     derived = res.cleaned_b_alm - res.project(cmb) - res.project(fg)
     rel = float(jnp.max(jnp.abs(derived - p_noise)) / jnp.max(jnp.abs(p_noise)))
     assert rel <= 1e-12
+
+
+# --- cov_weight: weights fitted on a pixel subset (the analysis mask) -----------
+
+
+def _plane_beta(n_j=2, n_band=5, npix=3072, seed=11):
+    """Needlet-like coefficients whose foreground lives mostly in the first third of the
+    pixels (a stand-in for the Galactic plane), so full-sky and masked fits differ."""
+    rng = np.random.default_rng(seed)
+    cmb = rng.standard_normal((n_j, 1, npix))
+    plane = np.where(np.arange(npix) < npix // 3, 30.0, 1.0)
+    sed = (np.arange(1, n_band + 1) / 3.0) ** 1.7
+    fg = sed[None, :, None] * plane * rng.standard_normal((n_j, 1, npix))
+    noise = rng.uniform(0.2, 2.0, (1, n_band, 1)) * rng.standard_normal((n_j, n_band, npix))
+    return jnp.asarray(cmb + fg + noise)
+
+
+def _numpy_ilc(cov):
+    ci1 = np.linalg.solve(cov, np.ones(cov.shape[0]))
+    return ci1 / ci1.sum()
+
+
+def test_cov_weight_ones_matches_the_unweighted_covariance():
+    from augr.nilc import _global_weights
+
+    beta = _plane_beta()
+    active = jnp.ones(beta.shape[:2])
+    w0 = _global_weights(beta, 1e-18, active)
+    w1 = _global_weights(beta, 1e-18, active, jnp.ones(beta.shape[-1]))
+    np.testing.assert_allclose(np.asarray(w1), np.asarray(w0), rtol=1e-13, atol=0)
+
+
+def test_binary_cov_weight_equals_an_ilc_on_the_kept_pixels():
+    """Independent numpy ILC on the gathered masked pixels; plus the mask must matter."""
+    from augr.nilc import _global_weights
+
+    beta = _plane_beta()
+    npix = beta.shape[-1]
+    keep = np.arange(npix) >= npix // 3
+    active = jnp.ones(beta.shape[:2])
+    w = np.asarray(_global_weights(beta, 0.0, active, jnp.asarray(keep, dtype=float)))
+    b = np.asarray(beta)[:, :, keep]
+    ref = np.stack([_numpy_ilc(b[j] @ b[j].T / keep.sum()) for j in range(b.shape[0])])
+    np.testing.assert_allclose(w, ref, rtol=1e-10, atol=0)
+    w_full = np.asarray(_global_weights(beta, 0.0, active))
+    assert np.max(np.abs(w - w_full)) > 1e-2  # anti-vacuity: the plane moves the weights
+
+
+def test_cov_weight_ignores_pixels_outside_the_mask_and_its_normalization():
+    from augr.nilc import _global_weights
+
+    beta = _plane_beta()
+    npix = beta.shape[-1]
+    m = jnp.asarray(np.arange(npix) >= npix // 3, dtype=float)
+    active = jnp.ones(beta.shape[:2])
+    w = np.asarray(_global_weights(beta, 1e-18, active, m))
+    scrambled = jnp.where(m > 0, beta, 1e3 * _plane_beta(seed=99))
+    np.testing.assert_allclose(
+        np.asarray(_global_weights(scrambled, 1e-18, active, m)), w, rtol=1e-12, atol=0)
+    np.testing.assert_allclose(
+        np.asarray(_global_weights(beta, 1e-18, active, 7.0 * m)), w, rtol=1e-12, atol=0)
+
+
+@pytest.mark.parametrize("cleaner_name", ["nilc", "cmilc"])
+def test_cov_weight_with_localized_weights_raises(cleaner_name):
+    from augr.cmilc import cmilc_clean
+
+    nside, lmax = 16, 24
+    qu = jnp.zeros((3, 2, 12 * nside**2))
+    kw = dict(lmax=lmax, nside=nside, localization_fwhm_arcmin=300.0,
+              cov_weight=jnp.ones(12 * nside**2))
+    with pytest.raises(NotImplementedError, match="global weights only"):
+        if cleaner_name == "nilc":
+            nilc_clean(qu, (40.0, 30.0, 20.0), **kw)
+        else:
+            cmilc_clean(qu, (40.0, 30.0, 20.0), (90.0, 150.0, 220.0), **kw)

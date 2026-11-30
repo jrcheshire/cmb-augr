@@ -98,12 +98,16 @@ class Cleaner(Protocol):
         *,
         lmax: int,
         nside: int,
+        cov_weight=None,
     ) -> CleanerResult:
         """Clean per-band Q/U maps ``(n_band, 2, npix)`` → :class:`CleanerResult`.
 
         ``beam_shape_p`` is the optional per-band beam shape exponent (``None`` →
         Gaussian); it sits alongside ``beam_fwhm_arcmin`` so both flow as differentiable
-        beam design knobs through the cleaner.
+        beam design knobs through the cleaner. ``cov_weight`` is an optional per-pixel
+        weight ``(npix,)`` on the empirical covariance the weights are fitted to
+        (``None`` → every pixel); it is a call-site argument, not a factory one, so a
+        traced mask never becomes a compile-time constant of the cleaner.
         """
         ...
 
@@ -174,7 +178,7 @@ def cmilc_cleaner(
     bandpass-integrated sky; ``None`` (default) is the monochromatic band-center behavior.
     """
 
-    def _cleaner(band_qu, beam_fwhm_arcmin, beam_shape_p=None, *, lmax, nside):
+    def _cleaner(band_qu, beam_fwhm_arcmin, beam_shape_p=None, *, lmax, nside, cov_weight=None):
         return cmilc_clean(
             band_qu,
             beam_fwhm_arcmin,
@@ -192,6 +196,7 @@ def cmilc_cleaner(
             ridge=ridge,
             beam_band_limit=beam_band_limit,
             clean_e=clean_e,
+            cov_weight=cov_weight,
         )
 
     return _cleaner

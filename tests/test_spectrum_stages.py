@@ -1821,3 +1821,58 @@ def test_stored_jht_tables_sharded_sim_axis(tmp_path) -> None:
         assert out[f"sharded{b}"] == 1, f"sim_batch={b}: no shard_map in the trace"
         np.testing.assert_allclose(out[f"cov{b}"], ref[f"cov{b}"], rtol=1e-12, atol=0.0)
         np.testing.assert_allclose(out[f"grad{b}"], ref[f"grad{b}"], rtol=1e-12, atol=0.0)
+
+
+def _recording_cleaner(base):
+    """Wraps a cleaner and records whether each call carried a cov_weight."""
+    seen = []
+
+    def rec(*a, **k):
+        seen.append("cov_weight" in k)
+        return base(*a, **k)
+
+    return rec, seen
+
+
+def test_cleaner_cov_mask_reaches_the_cleaner_and_moves_the_bandpowers():
+    """MASTER: "mask" hands the analysis mask to every per-sim clean, "full" hands none,
+    the two ensembles differ, and the mask-fit forward stays jit/grad-finite in w_inv."""
+    kw = _ctx_kwargs(6)
+    rec, seen = _recording_cleaner(nilc_cleaner())
+    ctx_full = make_cutsky_mc_context(cleaner=rec, estimator="master", **kw)
+    ctx_mask = make_cutsky_mc_context(cleaner=rec, estimator="master", cleaner_cov="mask",
+                                      **kw)
+    assert ctx_full.cleaner_cov == "full" and ctx_mask.cleaner_cov == "mask"
+    w = jnp.asarray(W_INV)
+    seen.clear()
+    full = mc_cutsky_cov_traced(w, ctx_full, rec)
+    assert seen and not any(seen)
+    seen.clear()
+    masked = mc_cutsky_cov_traced(w, ctx_mask, rec)
+    assert seen and all(seen)
+    a, b = np.asarray(full.mean_bandpower), np.asarray(masked.mean_bandpower)
+    assert np.all(np.isfinite(b)) and not np.array_equal(a, b)
+
+    g = jax.jit(jax.grad(
+        lambda w_: jnp.sum(mc_cutsky_cov_traced(w_, ctx_mask, rec).mean_bandpower)))(w)
+    assert np.all(np.isfinite(np.asarray(g))) and np.any(np.asarray(g) != 0)
+
+
+def test_cleaner_cov_mask_reaches_the_wiener_setup_clean():
+    """Wiener: the var_pix_ref setup clean gets the mask too, so filter and data agree."""
+    kw = _ctx_kwargs(2)
+    rec, seen = _recording_cleaner(nilc_cleaner(clean_e=True))
+    make_cutsky_mc_context(cleaner=rec, estimator="wiener", cleaner_cov="mask", **kw)
+    assert seen == [True]
+    seen.clear()
+    make_cutsky_mc_context(cleaner=rec, estimator="wiener", **kw)
+    assert seen == [False]
+
+
+def test_cleaner_cov_rejects_bad_input():
+    kw = _ctx_kwargs(2)
+    with pytest.raises(ValueError, match="cleaner_cov must be"):
+        make_cutsky_mc_context(cleaner=nilc_cleaner(), cleaner_cov="plane", **kw)
+    with pytest.raises(ValueError, match="needs a mask"):
+        make_cutsky_mc_context(cleaner=nilc_cleaner(), cleaner_cov="mask",
+                               **dict(kw, mask=None))
