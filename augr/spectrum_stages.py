@@ -633,6 +633,9 @@ class CutskyMCContext(eqx.Module):
     # pixel, the cleaner default) or "mask" (the analysis mask, passed as the
     # cleaner's ``cov_weight``). Global-weight cleaners only.
     cleaner_cov: str = eqx.field(static=True, default="full")
+    # Per-sim, per-band calibration gains ``g`` (n_sims, n_band), or ``None``. The MASTER
+    # branch scales each band's sky (CMB + FG) by ``1 + g`` before noise is added.
+    band_gains: jax.Array | None = None
 
 
 class CutskyMCTraced(eqx.Module):
@@ -724,6 +727,7 @@ def make_cutsky_mc_context(
     wiener_normal=None,
     wiener_factor_on_device: bool = False,
     cleaner_cov: str = "full",
+    gain_rms=None,
 ) -> CutskyMCContext:
     """Eager precompute for the differentiable cut-sky MC.
 
@@ -829,6 +833,12 @@ def make_cutsky_mc_context(
     plane, which the analysis then discards; at a 10-band 10-1000 GHz design they put
     the noise in the masked region ~6x above mask-fit weights at l ~ 100. ``"mask"``
     needs a global-weight cleaner (localized NILC/cMILC raise).
+
+    ``gain_rms`` (optional, ``(n_band,)``): per-band calibration-gain rms. Each sim draws
+    ``g ~ N(0, gain_rms)`` per band from its noise key (``fold_in(key, GAIN_STREAM)``, so a
+    sim's gains do not depend on ``n_sims``), and the MASTER branch observes
+    ``(1 + g) (CMB + FG) + noise``; the foreground and CMB projections use the gain-scaled
+    maps. MASTER only.
     """
     if cleaner_cov not in ("full", "mask"):
         raise ValueError(f"cleaner_cov must be 'full' or 'mask', got {cleaner_cov!r}")
@@ -1058,7 +1068,26 @@ def make_cutsky_mc_context(
         master_bin_edges=(_edges_from_bin_matrix(bin_matrix, ell_min)
                           if str(estimator) == "master" else None),
         cleaner_cov=str(cleaner_cov),
+        band_gains=_band_gains(gain_rms, noise_keys, len(freqs_ghz), estimator),
     )
+
+
+GAIN_STREAM = 0x6A17  # fold_in tag: calibration gains drawn from each sim's noise key
+
+
+def _band_gains(gain_rms, noise_keys, n_band: int, estimator: str):
+    """``(n_sims, n_band)`` gains ``g ~ N(0, gain_rms)`` from the sims' noise keys, or None."""
+    if gain_rms is None:
+        return None
+    if str(estimator) != "master":
+        raise ValueError("gain_rms is implemented on estimator='master' only")
+    rms = jnp.asarray(gain_rms, dtype=float)
+    if rms.shape != (n_band,):
+        raise ValueError(f"gain_rms has shape {tuple(rms.shape)}; expected ({n_band},)")
+    if bool(jnp.any(rms < 0)):
+        raise ValueError("gain_rms must be non-negative")
+    draw = jax.vmap(lambda k: jax.random.normal(jax.random.fold_in(k, GAIN_STREAM), (n_band,)))
+    return draw(noise_keys) * rms
 
 
 @dataclass(frozen=True)
@@ -1616,12 +1645,17 @@ def _mc_cutsky_cov_master(
     # or on every pixel. Closed over like `master`, which is built from `m` too.
     cov_kw = {"cov_weight": m} if ctx.cleaner_cov == "mask" else {}
 
-    def _one(hsky, key, w_inv, lens_scale, *shared_fg):
+    def _one(hsky, key, gain, w_inv, lens_scale, *shared_fg):
         if shared_fg:
             hsky = dataclasses.replace(hsky, fg_eb_alm=shared_fg[0])
         band_sky = beam_harmonic_sky(
             hsky, bf, bp, beam_fwhm_ref=ctx.beam_fwhm_arcmin, lens_scale=lens_scale
         )
+        if gain is not None:  # calibration gains act on the sky, not on the noise
+            scale = (1.0 + gain)[:, None, None]
+            band_sky = dataclasses.replace(
+                band_sky, cmb_qu=band_sky.cmb_qu * scale, fg_qu=band_sky.fg_qu * scale
+            )
         total = assemble_band_maps(
             band_sky, w_inv, ctx.hit_map, noise_key=key,
             knee_ell=ctx.knee_ell, alpha_knee=ctx.alpha_knee,
@@ -1651,9 +1685,10 @@ def _mc_cutsky_cov_master(
     # Sharded across every visible device. w_inv and lens_scale ride as consts,
     # not closures: lens_scale can come out of a CPU-sharded delensing solve, and
     # shard_map refuses to close over a value that carries a mesh sharding.
+    gains = ctx.band_gains
     rec, rec_fg = _sim_map(
-        lambda bk, *cs: _one(bk[0], bk[1], *cs),
-        (mapped_skies, ctx.noise_keys),
+        lambda bk, *cs: _one(bk[0], bk[1], None if gains is None else bk[2], *cs),
+        (mapped_skies, ctx.noise_keys) + (() if gains is None else (gains,)),
         remat=remat,
         sim_batch=sim_batch,
         consts=(w_inv, lens_scale, *fg_consts),
@@ -1819,6 +1854,8 @@ def mc_cutsky_cov_traced(
             w_inv, ctx, cleaner, bf, bp, mask, lens_scale, fg_residual,
             remat=remat, sim_batch=sim_batch, residual=residual,
         )
+    if ctx.band_gains is not None:
+        raise NotImplementedError("band_gains are implemented on the MASTER branch only")
     if mask is not None:
         raise ValueError(
             "mask= is only meaningful for estimator='master'. The masked-Wiener "
