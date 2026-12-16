@@ -94,12 +94,13 @@ ruff = "*"
 pytest-timeout = ">=2.1"
 
 [tool.pixi.feature.host.pypi-dependencies]
-jax = ">=0.4"
-jaxlib = ">=0.4"
+jax = ">=0.12.1"
+jaxlib = ">=0.12.1"
 equinox = ">=0.11"
 blackjax = "*"
 optax = "*"
-jaxht = ">=0.4.0"
+# `native`: jht's compiled CPU kernels (jht.set_backend "auto" picks them up); needs jax>=0.12.1.
+jaxht = { version = ">=0.8.2", extras = ["native"] }
 pyyaml = "*"
 cmb-augr = { path = ".", editable = true }
 
@@ -149,8 +150,9 @@ matplotlib = ">=3.7"
 healpy = ">=1.16"
 
 [tool.pixi.feature.gpu.pypi-dependencies]
-jax = { version = ">=0.4", extras = ["cuda12"] }
-jaxht = ">=0.4.0"
+jax = { version = ">=0.12.1", extras = ["cuda12"] }
+# `cuda12`: jht's CUDA kernels (`native` is needed alongside); jht.set_backend "auto" uses them on GPU.
+jaxht = { version = ">=0.8.2", extras = ["native", "cuda12"] }
 equinox = ">=0.11"
 cmb-augr = { path = ".", editable = true }
 

@@ -29,7 +29,8 @@ NSIDE, LMAX = 32, 48
 
 
 @pytest.fixture(autouse=True)
-def _jht_backend():
+def _jht_backend(jht_jax_kernels):
+    """augr's jht backend on jht's JAX kernels, the only ones that read stored tables."""
     with sht.sht_backend("jht"):
         yield
 

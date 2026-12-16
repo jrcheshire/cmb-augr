@@ -1777,9 +1777,10 @@ def _tables_cov_grad(ctx, cleaner, tabs, sim_batch):
 
 
 @pytest.mark.skipif(not _has_jht_tables(), reason="jht without legendre_tables")
-def test_stored_jht_tables_leave_the_mc_forward_unchanged() -> None:
+def test_stored_jht_tables_leave_the_mc_forward_unchanged(jht_jax_kernels) -> None:
     """MASTER ``residual="unmodelled"`` covariance and gradient with scoped stored tables.
 
+    On jht's JAX kernels (``jht_jax_kernels``), the only ones that read stored tables.
     Measured bitwise (2026-11-21, CPU, sim_batch 1 and 3) against the recursion path.
     Gated at 1e-12 (same values; another backend may fuse differently). The tables
     are live: scaling the spin-2 table by 1.01 moved the covariance 3.5e-2, the

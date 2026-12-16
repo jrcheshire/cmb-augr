@@ -534,10 +534,12 @@ def _adjoint_synthesis_raw(
 def _jax_convention_vjp_synth(raw: jax.Array, lmax: int) -> jax.Array:
     """Convert ducc adjoint_synthesis(map_cot) into the JAX VJP of synthesis.
 
-    m=0 unchanged (real); m>0 → ``2·conj(·)`` (ducc m>0 doubling + Hermitian→transpose).
+    m=0 → real part (m=0 alms are real; jht's native spin-2 adjoint leaves ~1e-16 relative
+    imaginary parts there); m>0 → ``2·conj(·)`` (ducc m>0 doubling + Hermitian→transpose).
     """
     is_m0 = jnp.asarray(_m_zero_mask(int(lmax)))
-    return jnp.where(is_m0[None, :], raw, 2.0 * jnp.conj(raw))
+    real_at_m0 = raw.real.astype(raw.dtype)
+    return jnp.where(is_m0[None, :], real_at_m0, 2.0 * jnp.conj(raw))
 
 
 def _jax_convention_vjp_adjsynth(alm_cot: jax.Array, lmax: int) -> jax.Array:
