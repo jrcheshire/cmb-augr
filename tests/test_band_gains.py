@@ -107,3 +107,35 @@ def test_gain_rms_validation(bad, err) -> None:
     with pytest.raises(err):
         make_cutsky_mc_context(cleaner=nilc_cleaner(clean_e=True),
                                **{"estimator": "master", **bad}, **kw)
+
+
+def test_response_leg_single_band() -> None:
+    """Single band, no noise, no foreground: the weight is 1, so each sim's response leg is
+    ((1 + g)^2 - 1) C(cmb) and the reported mean is the mean of that over sims."""
+    kw = _single_band_kwargs(6)
+    kw["fg_eb_alm"] = jnp.zeros_like(kw["fg_eb_alm"])
+    cleaner = nilc_cleaner(clean_e=False)
+    ctx0 = make_cutsky_mc_context(cleaner=cleaner, estimator="master", **kw)
+    ctxg = make_cutsky_mc_context(cleaner=cleaner, estimator="master",
+                                  gain_rms=np.array([0.1]), **kw)
+    g = np.asarray(ctxg.band_gains)[:, 0]
+    assert np.all(np.abs(g) > 1e-3)
+    w = jnp.asarray(kw["w_inv"])
+    t0 = mc_cutsky_cov_traced(w, ctx0, cleaner, fg_residual=True, residual="unmodelled")
+    tg = mc_cutsky_cov_traced(w, ctxg, cleaner, fg_residual=True, residual="unmodelled")
+    assert t0.response_bandpower is None
+    want = np.mean(((1 + g) ** 2 - 1)[:, None] * np.asarray(t0.debiased_bandpowers), axis=0)
+    np.testing.assert_allclose(np.asarray(tg.response_bandpower), want, rtol=1e-9)
+
+
+def test_response_leg_zero_gains_is_zero() -> None:
+    """All-zero gains: the gained and ungained CMB are the same array, so the leg is 0."""
+    kw = _ctx_kwargs(6)
+    kw["fg_eb_alm"] = _fg(len(kw["freqs_ghz"]), kw["lmax"])
+    cleaner = nilc_cleaner(clean_e=False)
+    ctx = make_cutsky_mc_context(cleaner=cleaner, estimator="master",
+                                 gain_rms=np.zeros(len(kw["freqs_ghz"])), **kw)
+    tr = mc_cutsky_cov_traced(jnp.asarray(W_INV), ctx, cleaner, fg_residual=True,
+                              residual="unmodelled")
+    assert np.array_equal(np.asarray(tr.response_bandpower),
+                          np.zeros_like(np.asarray(tr.response_bandpower)))

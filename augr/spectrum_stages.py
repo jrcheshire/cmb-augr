@@ -683,6 +683,11 @@ class CutskyMCTraced(eqx.Module):
     # noise x fg); and that cross-term part alone, unmodelled - fg_residual_bandpower.
     unmodelled_bandpower: jax.Array | None = None
     chance_bandpower: jax.Array | None = None
+    # MASTER branch, residual="unmodelled", with band gains: the MC-mean change in the
+    # cleaned CMB from the gains, C(project((1+g) cmb)) - C(project(cmb)) through the same
+    # weights. The analysis models the CMB at unit response, so this is unmodelled too; it
+    # is not part of unmodelled_bandpower (which treats the gained CMB as modelled).
+    response_bandpower: jax.Array | None = None
 
 
 def make_cutsky_mc_context(
@@ -1651,6 +1656,7 @@ def _mc_cutsky_cov_master(
         band_sky = beam_harmonic_sky(
             hsky, bf, bp, beam_fwhm_ref=ctx.beam_fwhm_arcmin, lens_scale=lens_scale
         )
+        cmb_qu0 = band_sky.cmb_qu  # the CMB at unit response, for the response leg
         if gain is not None:  # calibration gains act on the sky, not on the noise
             scale = (1.0 + gain)[:, None, None]
             band_sky = dataclasses.replace(
@@ -1680,7 +1686,11 @@ def _mc_cutsky_cov_master(
         b_cmb = result.project(band_sky.cmb_qu)
         c_cmb = master.bb_from_b_alm(b_cmb)
         c_noise = master.bb_from_b_alm(result.cleaned_b_alm - b_cmb - b_fg)
-        return full, jnp.stack([c_fg, full - c_cmb - c_noise])
+        if gain is None:
+            return full, jnp.stack([c_fg, full - c_cmb - c_noise])
+        # The gains' effect on the CMB through the same weights (one more projection).
+        c_cmb0 = master.bb_from_b_alm(result.project(cmb_qu0))
+        return full, jnp.stack([c_fg, full - c_cmb - c_noise, c_cmb - c_cmb0])
 
     # Sharded across every visible device. w_inv and lens_scale ride as consts,
     # not closures: lens_scale can come out of a CPU-sharded delensing solve, and
@@ -1695,9 +1705,12 @@ def _mc_cutsky_cov_master(
         shard=True,
     )
     n_bins = rec.shape[1]
-    fg_mean = unmodelled = chance = None
+    fg_mean = unmodelled = chance = response = None
     if fg_residual and residual == "fg":
         fg_mean = jnp.mean(rec_fg, axis=0)
+    elif fg_residual and gains is not None:
+        fg_mean, unmodelled, response = jnp.mean(rec_fg, axis=0)
+        chance = unmodelled - fg_mean
     elif fg_residual:
         fg_mean, unmodelled = jnp.mean(rec_fg, axis=0)
         chance = unmodelled - fg_mean
@@ -1712,6 +1725,7 @@ def _mc_cutsky_cov_master(
         fg_residual_bandpower=fg_mean,
         unmodelled_bandpower=unmodelled,
         chance_bandpower=chance,
+        response_bandpower=response,
     )
 
 
@@ -1791,7 +1805,10 @@ def mc_cutsky_cov_traced(
     largest at the reionization bump and is paid in full by a near-empty band.
     ``chance_bandpower`` is the cross-term part alone. The convention is that the
     analysis models the CMB and the noise power through the weights exactly; everything
-    else is bias. ``fg_residual_bandpower`` keeps its meaning.
+    else is bias. ``fg_residual_bandpower`` keeps its meaning. With band gains
+    (``ctx.band_gains``) it also reports ``response_bandpower``, the mean of
+    ``C(project((1+g) cmb)) - C(project(cmb))``: the gains' change to the cleaned CMB, which
+    an analysis assuming calibrated bands does not model (one more projection per sim).
 
     The per-sim loop runs through :func:`_sim_map` over the batched
     ``ctx.harmonic_skies`` -- the cleaner body is traced once, so compile is O(1) in
