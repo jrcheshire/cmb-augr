@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate CMB power spectra templates using CAMB.
 
-Saves files in data/:
+Saves files in augr/data/, where the package loads them from:
   camb_lens_nobb.dat      — lensed ΛCDM BB, no tensors (ℓ≤500)
   camb_r1_nobb.dat        — unlensed tensor BB for r=1 (ℓ≤500)
   camb_unlensed_cls.dat   — unlensed scalar TT, EE, BB, TE (ℓ≤5000)
@@ -27,8 +27,7 @@ import os
 import camb
 import numpy as np
 
-# Output to data/ relative to the repo root (parent of scripts/)
-OUTDIR = os.path.join(os.path.dirname(__file__), os.pardir, "data")
+OUTDIR = os.path.join(os.path.dirname(__file__), os.pardir, "augr", "data")
 ELL_MAX = 500
 ELL_MAX_DELENSING = 5000
 
