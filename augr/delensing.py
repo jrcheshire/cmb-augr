@@ -1506,6 +1506,15 @@ class DelensedSpectra:
     A_lens_eff: float
 
 
+#: BB multipoles the delensing iteration solves the residual on (log-spaced).
+_N_FILTER_LS = 80
+
+
+def _filter_ls(l_max_b: int) -> np.ndarray:
+    """Integer multipoles 2..l_max_b on which the iteration solves its residual BB."""
+    return np.unique(np.round(np.geomspace(2, int(l_max_b), _N_FILTER_LS))).astype(float)
+
+
 def _delens_core(spectra: LensingSpectra,
                  nl_tt: jnp.ndarray,
                  nl_ee: jnp.ndarray,
@@ -1534,13 +1543,21 @@ def _delens_core(spectra: LensingSpectra,
     (eagerly) but hits the numpy Wigner island and is neither jit- nor
     grad-able (Stage 3 territory).
 
+    The BB in the EB/TB filters is delensed at every multipole the filters use, on
+    the grid of :func:`_filter_ls`; ``ls`` only sets where the final residual is
+    returned, so the result at a multipole does not depend on which others are
+    requested. Most of the EB reconstruction noise comes from lensing B at ell of
+    several hundred and above, so the filters must not be limited to the
+    multipoles of the r fit. The filters' B reaches l_max_qe in flat sky, and
+    l_max_qe + max(Ls) in full sky, where only the E or T leg is cut at l_max_qe.
+
     spectra is treated as a compile-time constant (the fiducial CMB spectra
     don't vary across designs); close over it when jitting.
 
     Returns:
         (cl_bb_res, n0_mv, A_lens_eff, a_lens_history) -- all jnp.  cl_bb_res
         is at ls; n0_mv at Ls; A_lens_eff is a scalar; a_lens_history has
-        shape (n_iter,).
+        shape (n_iter,), its entries before the last interpolated to ls.
     """
     cl_bb_lens_at_ls = _interp_at(spectra.cl_bb_len, ls)
 
@@ -1550,8 +1567,12 @@ def _delens_core(spectra: LensingSpectra,
     cl_bb_res = jnp.zeros_like(ls)
     n0 = jnp.zeros_like(Ls)
     a_lens_hist = []
+    l_max_b = int(l_max_qe) + (int(np.asarray(Ls)[-1]) if fullsky else 0)
+    filter_ls = _filter_ls(min(l_max_b, len(spectra.cl_bb_len) - 1))
+    cl_bb_lens_at_filter_ls = _interp_at(spectra.cl_bb_len, jnp.asarray(filter_ls))
 
-    for _iteration in range(n_iter):
+    for iteration in range(n_iter):
+        last = iteration == n_iter - 1
         # Total BB in the filters is cl_bb_current + nl_bb, but the estimator
         # functions add spectra.cl_bb_len + nl_bb; pass an effective noise
         # that makes the total come out right:
@@ -1564,25 +1585,23 @@ def _delens_core(spectra: LensingSpectra,
                            backend=backend, remat=remat,
                            n_L_sample=n_L_sample, l_batch=l_batch)
 
-        # Residual BB (exact Smith+ Eq. 12 with the W_EE Wiener filter).
-        cl_bb_res = residual_cl_bb(ls, Ls, spectra, n0,
-                                   l_min_qe, l_max_qe, n_phi,
-                                   fullsky=fullsky, nl_ee=nl_ee,
-                                   backend=backend, remat=remat,
-                                   l_batch=l_batch)
+        # Residual BB (exact Smith+ Eq. 12 with the W_EE Wiener filter): for the
+        # next iteration's filters, or at the requested ls after the last one.
+        res = residual_cl_bb(ls if last else filter_ls, Ls, spectra, n0,
+                             l_min_qe, l_max_qe, n_phi,
+                             fullsky=fullsky, nl_ee=nl_ee,
+                             backend=backend, remat=remat,
+                             l_batch=l_batch)
+        if last:
+            cl_bb_res = res
+            a_lens_hist.append(jnp.sum(res) / jnp.sum(cl_bb_lens_at_ls))
+            break
 
-        # Interpolate the residual onto the full ell grid for the next
-        # iteration's filters. Outside the QE ls range fall back to the full
-        # lensed BB -- no delensing where nothing was reconstructed. Do not
-        # flat-extrapolate past ls[-1]: that under-counts BB in the EB filter
-        # denominator and yields an over-optimistic residual.
-        cl_bb_res_interp = jnp.interp(spectra.ells, ls, cl_bb_res,
-                                       left=0.0, right=0.0)
-        in_range = (spectra.ells >= ls[0]) & (spectra.ells <= ls[-1])
-        cl_bb_current = jnp.where(in_range, cl_bb_res_interp,
-                                  spectra.cl_bb_len)
-
-        a_lens_hist.append(jnp.sum(cl_bb_res) / jnp.sum(cl_bb_lens_at_ls))
+        # Residual / lensed is smooth in ell, so interpolate the ratio.
+        ratio = res / cl_bb_lens_at_filter_ls
+        cl_bb_current = jnp.interp(spectra.ells, filter_ls, ratio) * spectra.cl_bb_len
+        a_lens_hist.append(jnp.sum(jnp.interp(ls, filter_ls, ratio) * cl_bb_lens_at_ls)
+                           / jnp.sum(cl_bb_lens_at_ls))
 
     # Final effective A_lens (kept as a jnp scalar; the public wrapper casts).
     A_lens_eff = jnp.sum(cl_bb_res) / jnp.sum(cl_bb_lens_at_ls)
@@ -1690,7 +1709,8 @@ def iterate_delensing(spectra: LensingSpectra,
         nl_tt:      Combined TT noise, indexed by ell.
         nl_ee:      Combined EE noise, indexed by ell.
         nl_bb:      Combined BB noise, indexed by ell.
-        ls:         BB multipoles for output (default: 2..300).
+        ls:         BB multipoles for output (default: 2..300). The iteration itself
+                    always delenses every BB multipole its filters use.
         L_max:      Maximum lensing multipole for reconstruction.
         l_min_qe:   Minimum ell for QE integrals.
         l_max_qe:   Maximum ell for QE integrals.

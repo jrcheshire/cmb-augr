@@ -9,7 +9,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from augr.config import simple_probe
+from augr.config import pico_like, simple_probe
 from augr.delensing import (
     LensingSpectra,
     _gl_nodes,
@@ -324,6 +324,59 @@ class TestIterativeDelensing:
         )
         assert result.cl_bb_res.shape == ls.shape
         assert result.n0_mv.shape == result.Ls.shape
+
+
+class TestFilterRange:
+    """The iteration delenses the BB in its filters at every multipole they use."""
+
+    LS = jnp.array([2.0, 20.0, 80.0, 200.0])
+
+    @staticmethod
+    def _noise(spectra):
+        """PICO-like noise, low enough that lensing B dominates the EB filter."""
+        inst = pico_like()
+        pol = combined_noise_nl(inst, spectra.ells, "BB")
+        return combined_noise_nl(inst, spectra.ells, "TT"), pol, pol
+
+    @staticmethod
+    def _dense_reference(spectra, nls, ls, l_max, l_max_b, n_iter, **kw):
+        """The same iteration with the residual solved at every integer l <= l_max_b."""
+        nl_tt, nl_ee, nl_bb = nls
+        Ls = np.arange(2, l_max + 1, dtype=float)
+        all_ls = np.arange(2, l_max_b + 1, dtype=float)
+        bb = spectra.cl_bb_len
+        for _ in range(n_iter):
+            n0 = compute_n0_mv(Ls, spectra, nl_tt, nl_ee, bb - spectra.cl_bb_len + nl_bb,
+                               2, l_max, **kw)
+            res = residual_cl_bb(all_ls, Ls, spectra, n0, 2, l_max, nl_ee=nl_ee, **kw)
+            bb = spectra.cl_bb_len.at[2:l_max_b + 1].set(res)
+        return np.asarray(res)[np.asarray(ls, dtype=int) - 2], np.asarray(n0)
+
+    @pytest.mark.parametrize("fullsky", [False, True])
+    def test_matches_dense_iteration(self, spectra, fullsky):
+        """Full sky: only the E/T leg is cut at l_max_qe, so B reaches l_max_qe + L_max."""
+        nls = self._noise(spectra)
+        l_max = 250 if fullsky else 500
+        kw = dict(fullsky=True, backend="jax") if fullsky else dict(n_phi=32)
+        ls = self.LS[:3] if fullsky else self.LS
+        ref, ref_n0 = self._dense_reference(spectra, nls, ls, l_max,
+                                            2 * l_max if fullsky else l_max, 3, **kw)
+        got = iterate_delensing(spectra, *nls, ls=ls, L_max=l_max, l_max_qe=l_max,
+                                n_iter=3, **kw)
+        np.testing.assert_allclose(np.asarray(got.cl_bb_res), ref, rtol=1e-3)
+        # N_0 is what the filters set directly; full sky at this l_max shows it only here.
+        np.testing.assert_allclose(np.asarray(got.n0_mv), ref_n0, rtol=5e-3)
+
+    def test_independent_of_requested_ls(self, spectra):
+        """The residual at a multipole does not depend on which others are requested."""
+        nls = self._noise(spectra)
+        kw = dict(L_max=500, l_max_qe=500, n_phi=32, n_iter=3)
+        few = iterate_delensing(spectra, *nls, ls=self.LS, **kw)
+        many = iterate_delensing(spectra, *nls, ls=jnp.arange(2, 301, dtype=float), **kw)
+        at = np.asarray(self.LS, dtype=int) - 2
+        np.testing.assert_allclose(np.asarray(few.cl_bb_res),
+                                   np.asarray(many.cl_bb_res)[at], rtol=1e-12)
+        np.testing.assert_allclose(np.asarray(few.n0_mv), np.asarray(many.n0_mv), rtol=1e-12)
 
 
 # Light delensing config (mirrors test_result_shape) so the differentiable
@@ -1062,6 +1115,7 @@ class TestN0TEAgainstPlancklens:
         assert excess < 1e-3, f"minimum-variance N_0^TE exceeds plancklens by {excess:.2e}"
 
 
+@pytest.mark.slow
 class TestN0TBAgainstPlancklens:
     """Augr full-sky TB N_0 must match plancklens 'p_tb' (symmetrized)."""
 
