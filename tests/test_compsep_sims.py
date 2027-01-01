@@ -23,6 +23,7 @@ from augr.compsep_sims import (
     cmb_b_alm,
     cmb_b_alm_split,
     cmb_band_qu,
+    cmb_e_alm,
     fg_model_is_static,
     generate_band_sky,
     harmonic_sky,
@@ -255,15 +256,43 @@ def test_seeded_component_config_does_not_mutate_presets() -> None:
 
 def test_component_seeds_are_the_combined_presets_seeds() -> None:
     """Per-component generation reuses the seeds each component has in the combined preset,
-    and the components share no seed."""
+    and no two components or skies share a seed."""
     pytest.importorskip("pysm3")
     from augr.compsep_sims import _component_seeds, _seeded_component_config
 
-    for s in (0, 7, 123_456):
+    seen = []
+    for s in (0, 1, 2, 7, 123_456):
         cfg = _seeded_component_config("d11s6", s)
-        assert cfg["d11"]["seeds"] == _component_seeds(s, 0) == [s, s + 1, s + 2]
+        assert cfg["d11"]["seeds"] == _component_seeds(s, 0)
         assert cfg["s6"]["seeds"] == _component_seeds(s, 1)
-        assert set(cfg["s6"]["seeds"]).isdisjoint(cfg["d11"]["seeds"])
+        seen += cfg["d11"]["seeds"] + cfg["s6"]["seeds"]
+    assert len(set(seen)) == len(seen)
+
+
+def test_cmb_draws_are_independent_between_fields_and_sims() -> None:
+    """E, lensing B and tensor B of neighbouring seeds share no random numbers.
+
+    Correlation of the whitened alms over 2,076 modes: |rho| is about 0.02 for independent draws
+    and 1 for shared ones. Measured largest off-diagonal 0.05; gate 0.15.
+    """
+    lmax = 64
+    flat = np.r_[0.0, 0.0, np.ones(lmax - 1)]
+
+    class _Flat:  # unit spectra, so the alms are the whitened random numbers
+        def cl_lensing(self, ells):
+            return jnp.asarray(flat)
+
+        cl_tensor_r1 = cl_lensing
+
+    draws = []
+    for seed in range(4):
+        draws += [cmb_e_alm(jnp.asarray(flat), lmax, seed=seed),
+                  *cmb_b_alm_split(_Flat(), 1.0, lmax, seed=seed)]
+    x = np.stack([np.asarray(d) for d in draws])
+    rho = np.abs(x @ x.conj().T) / np.linalg.norm(x, axis=1)[:, None] / np.linalg.norm(x, axis=1)
+    off = rho[~np.eye(len(x), dtype=bool)]
+    print(f"largest correlation {off.max():.3f}, rms {np.sqrt((off**2).mean()):.3f}")
+    assert off.max() < 0.15
 
 
 @pytest.mark.slow

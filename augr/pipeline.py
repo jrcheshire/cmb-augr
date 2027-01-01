@@ -125,7 +125,7 @@ class ForecastConfig:
         ):
             raise ValueError(
                 f"ForecastConfig: f_sky={self.f_sky} on the FULLSKY_SCALAR path with no "
-                "mask and no hit_map (cmb-augr #51). The cleaner and the residual would "
+                "mask and no hit_map. The cleaner and the residual would "
                 "run over the full sky, Galactic plane included, and the spectra would then "
                 "be divided by f_sky as if a mask had removed modes, which overstates the "
                 "foreground residual several times. Either pass mask= (with "

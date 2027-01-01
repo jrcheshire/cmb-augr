@@ -87,9 +87,9 @@ def test_scalar_fsky_without_mask_is_refused() -> None:
     opt-in all pass. ``from_instrument`` can reach it through the instrument's f_sky."""
     inst = _mono_instrument(f_sky=0.6)
     cl = nilc_cleaner(needlet_peaks=PEAKS)
-    with pytest.raises(ValueError, match="cmb-augr #51"):
+    with pytest.raises(ValueError, match="no mask and no hit_map"):
         ForecastConfig.from_instrument(inst, cl, nside=NSIDE, lmax=LMAX)
-    with pytest.raises(ValueError, match="cmb-augr #51"):
+    with pytest.raises(ValueError, match="no mask and no hit_map"):
         _nilc_config(f_sky=0.6)
     # the four consistent configurations
     assert ForecastConfig.from_instrument(inst, cl, nside=NSIDE, lmax=LMAX, f_sky=1.0).f_sky == 1.0

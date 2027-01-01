@@ -225,8 +225,7 @@ def converged(
     """True if a :func:`diagnostics_summary` dict passes every convergence check.
 
     * R-hat of ``param`` is below ``rhat_threshold``. ``param=None`` tests the worst parameter;
-    weakly
-      constrained foreground parameters often fail it unless they have priors.
+      weakly constrained foreground parameters often fail it unless they have priors.
     * E-BFMI of every chain is above ``e_bfmi_threshold``. A frozen chain has NaN and fails.
     * Divergences are below ``max_divergent_fraction`` of all transitions.
     """

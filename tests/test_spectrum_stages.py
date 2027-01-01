@@ -1092,9 +1092,8 @@ def test_fg_component_cross_of_independent_components_is_consistent_with_zero():
 def test_fg_seed_offset_reaches_the_foreground_draw(monkeypatch):
     """Generated foregrounds are drawn at seed + offset, the setup sim included.
 
-    The CMB reseeds numpy with seed, seed+1, seed+2, which are the first stochastic
-    component's seeds at offset 0, so the offset decorrelates a stochastic foreground from
-    its sim's CMB. Recorded at the call, without PySM.
+    Without an offset the foreground uses the sim's own seed. Recorded at the call, without
+    PySM.
     """
     import augr.spectrum_stages as ss
 

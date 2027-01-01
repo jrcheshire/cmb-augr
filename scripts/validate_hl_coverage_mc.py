@@ -191,7 +191,7 @@ def main() -> None:
           f"r_in={args.r_in}  cleaner=NILC")
     print(f"  n_train={args.n_train}  n_test={n_test}  floated={sorted(floated) or 'none'}  "
           f"marginal sigma(r)={sigma_r:.3e}")
-    for tag, res in (("self-debias (HEADLINE / calibration)", res_self),
+    for tag, res in (("self-debias (calibration)", res_self),
                      ("cross-debias (diagnostic only -- expected to under-cover)", res_cross)):
         print(f"\n  --- {tag} ---")
         sbc.print_coverage_table(sbc.coverage_table(res, upper_level=args.upper_level))
@@ -209,7 +209,7 @@ def main() -> None:
                  f"nside={args.nside}, f_sky={fsky_real:.2f}, r_in={args.r_in}, "
                  f"n_train={args.n_train}, n_test={n_test}")
         sbc.make_coverage_plot(args.plot, res_self, title=title)
-        print(f"\n  wrote {args.plot} (self-debias headline)")
+        print(f"\n  wrote {args.plot} (self-debias)")
 
 
 if __name__ == "__main__":
