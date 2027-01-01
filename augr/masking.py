@@ -717,11 +717,10 @@ class WienerFactor(eqx.Module):
     ``chol_t`` is the **transpose** of the lower Cholesky factor ``L`` of ``M + I``
     (``M + I = L Lᵀ``, ``M = P (A / var_pix_ref) P``, ``A`` the unit-noise
     :func:`wiener_normal_matrix`, ``P = diag(pw)``, ``pw`` the per-DOF ``√C_prior``); the
-    other triangle is zero. Stored transposed because the triangular solvers (LAPACK,
-    cuBLAS) take column-major input: ``chol_t.T`` reaches them without a copy, where ``L``
-    itself would be copied (``8 n_dof²`` bytes, 44 GB at lmax 192) on every solve. A pytree
-    whose arrays are leaves: hand it to a jitted function as an argument, since a
-    closed-over array is compiled in as a constant.
+    other triangle is zero. ``Lᵀ`` in row-major order is the host factor's own memory, and
+    its block rows are contiguous for :func:`_dense_solve`. A pytree whose arrays are
+    leaves: hand it to a jitted function as an argument, since a closed-over array is
+    compiled in as a constant.
     """
 
     chol_t: jax.Array
@@ -790,18 +789,54 @@ def wiener_factor(
     return WienerFactor(chol_t, pw, var_pix_ref=float(var_pix_ref), lmax=lmax)
 
 
-def _dense_solve(factor: WienerFactor, b: jax.Array) -> jax.Array:
-    """``(M + I)⁻¹`` applied to each row of ``b`` ``(n_rhs, n_dof)``: two triangular solves.
+def _solve_block(n: int) -> int:
+    """Block size of :func:`_blocked_sweeps`: ``n // 32``, held within [64, 1024]."""
+    return min(max(n // 32, 64), 1024)
 
-    ``factor.chol_t.T`` is ``L`` in the solvers' column-major layout, so neither solve
-    copies the factor (``tests/test_masking.py`` gates the compiled scratch size).
+
+def _dense_solve(factor: WienerFactor, b: jax.Array) -> jax.Array:
+    """``(M + I)⁻¹`` applied to each row of ``b`` ``(n_rhs, n_dof)``, without copying the factor.
+
+    Two blocked triangular sweeps (:func:`_blocked_sweeps`). The system is symmetric, so
+    derivatives in ``b`` are the same solve; the factor is held fixed.
+    """
+    u = jax.lax.stop_gradient(factor.chol_t)
+    return jax.lax.custom_linear_solve(
+        lambda x: (x @ u.T) @ u, b, lambda _, r: _blocked_sweeps(u, r), symmetric=True
+    )
+
+
+def _blocked_sweeps(u: jax.Array, b: jax.Array) -> jax.Array:
+    """Solve ``Uᵀ U y = b`` for each row of ``b``, ``U`` upper triangular, row-major.
+
+    Each block takes a triangular solve on its diagonal block and a matrix product with
+    the block row to its right, so only one block row is ever copied. A triangular solve on
+    all of ``U`` can copy it, since LAPACK and cuBLAS want column-major input. Two details
+    keep XLA from copying ``U`` here: the barriers make each block wait for the previous
+    one (else every block row is loaded up front), and the diagonal blocks are passed as
+    lower-triangular transposes (else ``U`` is converted to column-major inside a loop).
     """
     from jax.scipy.linalg import solve_triangular
 
-    low = jax.lax.stop_gradient(factor.chol_t).T
-    z = solve_triangular(low, b.T, lower=True)
-    y = solve_triangular(low, z, lower=True, trans="T")
-    return y.T
+    barrier = jax.lax.optimization_barrier
+    n = u.shape[0]
+    nb = _solve_block(n)
+    spans = [(i, min(i + nb, n)) for i in range(0, n, nb)]
+
+    rem, zs = b, []
+    for i, j in spans:
+        u, rem = barrier((u, rem))
+        z = solve_triangular(u[i:j, i:j].T, rem[:, : j - i].T, lower=True).T
+        zs.append(z)
+        rem = rem[:, j - i :] - z @ u[i:j, j:]
+
+    y = b[:, :0]
+    for (i, j), z in zip(reversed(spans), reversed(zs), strict=True):
+        u, y = barrier((u, y))
+        r = z - y @ u[i:j, j:].T
+        yk = solve_triangular(u[i:j, i:j].T, r.T, lower=True, trans="T").T
+        y = jnp.concatenate([yk, y], axis=1)
+    return y
 
 
 def masked_wiener_eb_alm_dense(
@@ -816,7 +851,7 @@ def masked_wiener_eb_alm_dense(
     """Wiener-filtered E/B alm of a stack of Q/U maps from a :func:`wiener_factor`.
 
     The direct counterpart of :func:`masked_wiener_eb_alm`: the same system, solved for all
-    maps at once by two triangular solves. ``qu_maps`` is ``(n, 2, npix)`` (or one
+    maps at once by two blocked triangular sweeps. ``qu_maps`` is ``(n, 2, npix)`` (or one
     ``(2, npix)`` map) → ``(n, 2, K)`` (or ``(2, K)``). ``inv_noise`` must be the filter the
     factor encodes, ``inv_noise_map(hits, factor.var_pix_ref, mask=...)``. Differentiable
     in the maps; the factor is held fixed.
