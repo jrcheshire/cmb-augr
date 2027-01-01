@@ -1,40 +1,16 @@
 """bandpower_windows.py — Load measured bandpower window functions.
 
-A measured bandpower window function (BPWF) is a (n_bins, n_ells) matrix
-W such that the bandpower estimator from an analysis pipeline is
+A bandpower window function is a (n_bins, n_ells) matrix W such that an
+analysis pipeline's bandpowers have expectation
 
     <C_b> = Σ_ℓ W_b(ℓ) C_ℓ,
 
-where C_ℓ is the underlying (beam-deconvolved) sky spectrum. The kernel
-typically encodes mask mode coupling, transfer-function corrections, and
-beam smoothing -- everything between the measurement and the underlying
-sky. Measured BPWFs are a drop-in replacement for augr's synthetic
-top-hat / Gaussian binning when the forecast is meant to mirror a
-specific real-data pipeline (BICEP/Keck releases, NaMaster output,
-bk-jax outputs, ...). See ``SignalModel(bandpower_window=..., ...)`` and
-``covariance.bandpower_covariance_full`` for the consumer side.
+with C_ℓ the beam-free sky spectrum. It encodes mask mode coupling, transfer
+function and beam. Pass it to ``SignalModel(bandpower_window=...)`` to
+reproduce the binning of a real analysis.
 
-Two loader entry points:
-
-* ``load_bandpower_window(path)`` -- a single 2-D BPWF (one file, one
-  pair / one shared kernel). Returns ``(ells, W)``.
-
-* ``load_bandpower_window_set(spec)`` -- a per-spectrum dict
-  ``{(i_ch, j_ch): W}``, suitable for
-  ``SignalModel(bandpower_window=...)`` in per-spectrum mode. ``spec``
-  is either a directory / glob pointing at one
-  ``bpwf_{i}_{j}.{ext}`` file per cross-spectrum, or a single ``.npz``
-  carrying a 3-D ``window`` array plus a ``freq_pairs`` index map.
-  Returns ``(ells, dict)``.
-
-The convention adopted across all text and .npy formats is a 2-D table
-
-    (n_ells, 1 + n_bins),
-
-with column 0 = ℓ and columns 1..n_bins = W_b(ℓ). The .npz format is
-dict-like and uses named arrays ``ells`` (shape ``(n_ells,)``) and
-``window`` (shape ``(n_bins, n_ells)`` for single, or
-``(n_pairs, n_bins, n_ells)`` for the per-spectrum tensor).
+``load_bandpower_window`` reads one window shared by all cross-spectra;
+``load_bandpower_window_set`` reads one window per cross-spectrum.
 """
 
 from __future__ import annotations
@@ -49,36 +25,24 @@ def unbin_bandpower_template(template_cl,
                              bin_lo,
                              bin_hi,
                              ells) -> np.ndarray:
-    """Un-bin a natively binned spectrum onto an ℓ grid, piecewise-constant.
+    """Un-bin a binned spectrum onto an ℓ grid, piecewise-constant.
 
-    A spectrum measured as *bandpowers* — a residual-foreground template from
-    a component-separation MC, a post-cleaning noise spectrum, anything that
-    arrives as one number per bin — is not a function sampled at the bin
-    centres. Handing its ``(centre, value)`` pairs to a consumer that
-    interpolates (``ResidualTemplateForegroundModel``,
-    ``SignalModel(residual_template_cl=...)``, ``forecast_from_spectra``)
-    silently reinterprets it as one, and linear interpolation between centres
-    is a bad model of a steep spectrum.
+    Use this before handing bandpowers to a consumer that interpolates
+    (``ResidualTemplateForegroundModel``, ``forecast_from_spectra``).
+    Interpolating a steep spectrum between bin centers is badly wrong next to a
+    wide bin: for a dust-like residual binned as [2, 29] then Δℓ = 20, the second
+    bin comes out an order of magnitude too high. The piecewise-constant form
+    returns the original bandpowers when re-binned with a top-hat.
 
-    The failure is worst exactly where CMB analyses put their widest bin. With
-    a wide reionization bin ``[2, 29]`` followed by ``Δℓ = 20`` bins, a dust-like
-    residual falls ~100× from bin 0 to bin 1; interpolating from centre 15.5 to
-    centre 39.5 across that cliff and re-binning through the BPWF overshoots
-    bin 1 by an order of magnitude, while the neighbours come out 15-20% low.
-    Observed in the wild at **11.4×** in bin 1, which understated ``σ(A_res)``
-    by 1.8-3.7× and ``σ(r)`` by 6-22%.
-
-    Piecewise-constant is the right un-binning for a bandpower: it is the
-    unique reconstruction that returns the original bandpowers when re-binned
-    through a top-hat, and it makes no claim about structure the binning
-    already threw away. Off the ends the first/last bin values extend, matching
-    the nearest-neighbour convention the interpolating consumers use.
+    Multipoles beyond the first or last bin take that bin's value; those in a gap
+    between bins take the preceding bin's.
 
     Args:
         template_cl: Bandpower values, shape ``(n_bins,)``.
         bin_lo:      First multipole of each bin, inclusive, shape ``(n_bins,)``.
         bin_hi:      Last multipole of each bin, inclusive, shape ``(n_bins,)``.
-        ells:        Target ℓ grid, ascending.
+                     Bins must not overlap.
+        ells:        Target ℓ grid.
 
     Returns:
         ``template_cl`` on ``ells``, shape ``ells.shape``.
@@ -102,15 +66,10 @@ def unbin_bandpower_template(template_cl,
     if np.any(hi < lo):
         raise ValueError("every bin_hi must be >= its bin_lo.")
 
-    # Bins are assumed ordered and non-overlapping; searchsorted then maps
-    # each ell to the bin containing it, and clips the ends onto the edge
-    # bins (nearest-neighbour extension, as documented above).
     order = np.argsort(lo)
     lo_s, hi_s, cl_s = lo[order], hi[order], cl[order]
     idx = np.clip(np.searchsorted(lo_s, grid, side="right") - 1, 0, len(cl_s) - 1)
     out = cl_s[idx]
-    # ells falling in a gap BETWEEN bins take the preceding bin's value, which
-    # searchsorted already gives; only the pre-first-bin case needs forcing.
     out = np.where(grid < lo_s[0], cl_s[0], out)
     out = np.where(grid > hi_s[-1], cl_s[-1], out)
     return out
@@ -118,28 +77,23 @@ def unbin_bandpower_template(template_cl,
 
 def load_bandpower_window(path: str | Path
                           ) -> tuple[np.ndarray, np.ndarray]:
-    """Load a measured BPWF from disk.
+    """Load a measured bandpower window from disk.
 
-    Supported formats (sniffed from file extension):
+    Formats, by file extension:
 
-    - ``.npy``: 2-D numpy array, shape ``(n_ells, 1 + n_bins)``.
-      Column 0 is ℓ; columns 1..n_bins are W_b(ℓ).
-    - ``.npz``: numpy archive containing arrays ``ells`` (shape
-      ``(n_ells,)``) and ``window`` (shape ``(n_bins, n_ells)``).
-    - ``.csv``, ``.dat``, ``.txt``: whitespace- or comma-delimited
-      table (``np.loadtxt`` compatible), shape ``(n_ells, 1 + n_bins)``
-      with the same column convention as ``.npy``. Lines starting with
-      ``#`` are treated as comments. The delimiter is auto-detected:
-      ``.csv`` defaults to comma, others to whitespace.
+    - ``.npy``: 2-D array, shape ``(n_ells, 1 + n_bins)``: column 0 is ℓ,
+      columns 1..n_bins are W_b(ℓ).
+    - ``.npz``: arrays ``ells``, shape ``(n_ells,)``, and ``window``, shape
+      ``(n_bins, n_ells)``.
+    - ``.csv`` (comma-delimited), ``.dat``, ``.txt`` (whitespace-delimited):
+      table with the ``.npy`` layout; ``#`` starts a comment.
 
     Args:
-        path: Path to the BPWF file.
+        path: Path to the window file.
 
     Returns:
-        ``(ells, W)`` where ``ells`` has shape ``(n_ells,)`` and ``W``
-        has shape ``(n_bins, n_ells)``. Suitable for direct use as
-        ``SignalModel(bandpower_window=W, bandpower_window_ells=ells,
-        ...)``.
+        ``(ells, W)``, shapes ``(n_ells,)`` and ``(n_bins, n_ells)``, for
+        ``SignalModel(bandpower_window=W, bandpower_window_ells=ells)``.
 
     Raises:
         FileNotFoundError: If ``path`` does not exist.
@@ -195,69 +149,50 @@ def _split_table(arr: np.ndarray,
             f"{path}: BPWF table must be 2-D with shape "
             f"(n_ells, 1 + n_bins); got shape {arr.shape}.")
     ells = arr[:, 0]
-    # Columns 1..n_bins are W_b(ℓ); transpose to canonical
-    # (n_bins, n_ells).
     W = arr[:, 1:].T
     return ells, W
 
 
 # -----------------------------------------------------------------------
-# Per-spectrum (Phase 2) loader
+# Per-spectrum loader
 # -----------------------------------------------------------------------
 
-# Filename convention: ``bpwf_{i}_{j}.{ext}`` with i and j integer
-# channel indices. Filename ordering is canonicalised to (min, max) by
-# the SignalModel constructor, so either ``bpwf_0_1`` or ``bpwf_1_0`` is
-# accepted; duplicate canonicals raise.
+# File stem bpwf_{i}_{j}: channel indices, in either order.
 _BPWF_FILENAME = re.compile(r"^bpwf_(\d+)_(\d+)$")
 _BPWF_EXTENSIONS = (".npy", ".npz", ".csv", ".dat", ".txt")
 
 
 def load_bandpower_window_set(spec: str | Path) -> tuple[
         np.ndarray, dict[tuple[int, int], np.ndarray]]:
-    """Load a per-spectrum BPWF dict for ``SignalModel`` Phase-2 mode.
+    """Load one bandpower window per cross-spectrum.
 
-    Two input shapes:
+    ``spec`` is one of:
 
-    1. **Directory of single-file BPWFs.** ``spec`` is a directory
-       containing files named ``bpwf_{i}_{j}.{ext}`` (one per
-       cross-spectrum). Each file is parsed with the existing single-
-       file ``load_bandpower_window`` machinery, so any of the
-       per-format conventions there (.npy / .npz / .csv / .dat / .txt)
-       work. Channel indices are parsed from the filename and
-       canonicalised to ``(min, max)``.
-
-    2. **Single tensor .npz.** ``spec`` is a path to an ``.npz``
-       carrying:
-
-       - ``ells`` (shape ``(n_ells,)``)
-       - ``window`` (shape ``(n_pairs, n_bins, n_ells)``)
-       - ``freq_pairs`` (shape ``(n_pairs, 2)``, integer channel
-         indices)
+    - a directory, or a glob such as ``run/bpwf_*.npy``, of files named
+      ``bpwf_{i}_{j}.{ext}`` with i, j channel indices in either order, each
+      readable by ``load_bandpower_window``;
+    - a single ``.npz`` with arrays ``ells``, shape ``(n_ells,)``, ``window``,
+      shape ``(n_pairs, n_bins, n_ells)``, and integer ``freq_pairs``, shape
+      ``(n_pairs, 2)``.
 
     Args:
-        spec: Directory path / glob, or path to a single ``.npz``.
+        spec: Directory path, glob, or path to a single ``.npz``.
 
     Returns:
-        ``(ells, by_pair)`` where ``ells`` is shape ``(n_ells,)`` and
-        ``by_pair`` is ``{(i_ch, j_ch): W}`` with each W shape
-        ``(n_bins, n_ells)``. Pass directly as
-        ``SignalModel(bandpower_window=by_pair,
-        bandpower_window_ells=ells, ...)``.
+        ``(ells, by_pair)`` with ``by_pair = {(i_ch, j_ch): W}``, i ≤ j, each W
+        of shape ``(n_bins, n_ells)``, for
+        ``SignalModel(bandpower_window=by_pair, bandpower_window_ells=ells)``.
 
     Raises:
-        FileNotFoundError: If ``spec`` does not exist or yields no
-            matching files.
-        ValueError: For malformed npz contents, inconsistent ell grids
-            across files, or duplicate canonicalised pair indices.
+        FileNotFoundError: If no matching file is found.
+        ValueError: For malformed contents, ell grids that differ between
+            files, or duplicate pairs.
     """
     spec = Path(spec)
 
-    # Tensor .npz path.
     if spec.is_file() and spec.suffix.lower() == ".npz":
         return _load_set_from_npz(spec)
 
-    # Directory / glob path.
     if spec.is_dir():
         candidates = [
             p for p in sorted(spec.iterdir())
@@ -265,7 +200,6 @@ def load_bandpower_window_set(spec: str | Path) -> tuple[
             and _BPWF_FILENAME.match(p.stem)
         ]
     else:
-        # Treat ``spec`` as a glob pattern (e.g. ``runs/.../bpwf_*.npy``).
         parent = spec.parent if spec.parent != Path("") else Path(".")
         if not parent.exists():
             raise FileNotFoundError(

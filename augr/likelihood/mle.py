@@ -1,37 +1,14 @@
-"""mle.py — L-BFGS maximum-likelihood point estimate + dithered multistart.
+"""L-BFGS maximum-a-posteriori estimate, with a dithered multistart.
 
-Port of ``bk_jax.likelihood.mle`` (itself a port of MATLAB ``MLsearch.m``),
-adapted to augr's :class:`~augr.likelihood.posterior.Posterior`:
+Works on any scalar ``log_prob(u)`` of the unconstrained free-parameter vector, such as
+:attr:`augr.likelihood.posterior.Posterior.log_prob`, and maximizes it. The result is a robust
+centre for NUTS starts and for :func:`augr.likelihood.profile.compute_profile_sigma`.
 
-* augr's ``log_prob(u)`` already works in the **unconstrained** free-parameter
-  space (the bijector is folded into :func:`make_log_posterior`) and is a
-  quantity to **maximize**, so :func:`run_mle` minimizes ``-log_prob(u)``
-  internally and stores the maximized ``log_prob`` at the optimum. (bk-jax's
-  ``_from_posterior`` convenience wrappers are therefore unnecessary —
-  ``Posterior.log_prob`` is already the closed-over callable, so
-  ``run_mle(post.log_prob, ...)`` is the equivalent.)
-* :func:`run_mle_search` takes pre-built ``init_positions`` ``(n_starts, n_free)``
-  — mirroring :func:`augr.likelihood.nuts.run_nuts_chains` — so it consumes
-  either :func:`make_dithered_starts` or the existing
-  :func:`~augr.likelihood.nuts.draw_fisher_inits`.
+Asimov data put the mode at the fiducial, where the multi-field Hamimeche-Lewis gradient is NaN
+(see :mod:`augr.likelihood.hl`). Such a fit stops on the loss-change criterion and can report a
+NaN ``grad_norm``; that is expected.
 
-The MLE serves three roles: a robust NUTS init (dither around the located mode
-instead of ~1σ draws at the fiducial, which occasionally freezes a chain in the
-foreground-index banana — see :func:`~augr.likelihood.nuts.draw_fisher_inits`),
-the foundation for profile-likelihood σ, and bk-jax parity ahead of the shared
-inference core.
-
-``optax`` is imported lazily inside :func:`run_mle` (behind the ``[sampling]``
-extra), mirroring the lazy ``blackjax`` import in :mod:`augr.likelihood.nuts`, so
-importing this module does not require the extra.
-
-Note on Asimov data: the posterior peaks at the fiducial, so the MLE trivially
-recovers it. For the Hamimeche-Lewis likelihood the gradient is NaN *exactly* at
-the fiducial (degenerate per-bin ``eigh``; see :mod:`augr.likelihood.hl`), so an
-HL :func:`run_mle` converges via the loss-change criterion with ``grad_norm``
-reading NaN — expected, not a failure. The Gaussian likelihood is smooth there.
-The MLE's value is for off-fiducial / real data, robust sampler inits (which sit
-off the exact mode), and profile-σ.
+Requires ``optax`` (the ``[sampling]`` extra), imported inside :func:`run_mle`.
 """
 
 from __future__ import annotations
@@ -44,27 +21,21 @@ import jax.numpy as jnp
 
 
 class MLEResult(eqx.Module):
-    """Result of a single L-BFGS optimization run.
+    """Result of one L-BFGS run.
 
     Attributes
     ----------
     x : ``(n_free,)``
-        MLE point, in the unconstrained free-parameter ordering of
-        ``Posterior.free_names`` (map back with
+        Mode in unconstrained space, ordered as ``Posterior.free_names`` (map back with
         :func:`augr.likelihood.nuts.constrain`).
     log_prob : scalar
-        Maximized log-posterior at ``x`` (``= -final_loss``).
+        Log-posterior at ``x``.
     grad_norm : scalar
-        ``||∇log_prob(x)||_∞`` at ``x`` (sign-independent, so identical to the
-        loss gradient norm). The primary convergence criterion; values
-        ``<= g_tol`` indicate a clean local optimum. May be NaN at the exact
-        Hamimeche-Lewis Asimov optimum (see module docstring).
+        Infinity norm of the gradient at ``x``; per unit of ``scale`` if that was passed.
     n_iter : scalar int
-        Number of L-BFGS update steps taken (``<= max_iter``).
+        Number of L-BFGS updates.
     converged : scalar bool
-        True if ``grad_norm <= g_tol`` or
-        ``|log_prob_change| <= f_tol * (1 + |log_prob|)`` triggered exit; False
-        if ``max_iter`` was hit.
+        True if the gradient or loss-change tolerance was met, False if ``max_iter`` was reached.
     """
 
     x: jax.Array
@@ -84,49 +55,33 @@ def run_mle(
     f_tol: float = 1e-12,
     memory_size: int = 10,
 ) -> MLEResult:
-    """Maximize a scalar JAX-traceable ``log_prob`` via :func:`optax.lbfgs`.
+    """Maximize a scalar JAX-traceable ``log_prob`` with :func:`optax.lbfgs`.
 
-    Minimizes ``loss = -log_prob`` over the unconstrained free vector. Uses
-    ``optax.value_and_grad_from_state`` so the per-iteration value and gradient
-    are reused from the line search rather than recomputed; the default
-    ``optax.lbfgs`` includes a zoom (Hager–Zhang style) line search robust on
-    non-quadratic objectives.
-
-    Termination is tested at the START of each iteration on the value/gradient at
-    the *current* iterate. The loop exits when either
-
-    - ``||∇loss(x)||_∞ <= g_tol`` (gradient near zero), or
-    - ``|loss(x) - loss(x_prev)| <= f_tol * (1 + |loss(x)|)`` (small relative
-      change), or
-    - ``n_iter >= max_iter``.
+    With ``loss = -log_prob``, stops when the gradient infinity norm is at most ``g_tol``, when the
+    loss changes by at most ``f_tol * (1 + |loss|)``, or after ``max_iter`` updates.
 
     Parameters
     ----------
     log_prob
-        Scalar log-posterior of a flat unconstrained free vector, e.g.
-        ``Posterior.log_prob``. Must be ``jax.value_and_grad``-able.
+        Scalar log-posterior of a flat unconstrained vector, e.g. ``Posterior.log_prob``.
     init_position
-        Initial unconstrained free vector ``(n_free,)``.
+        Starting point ``(n_free,)``, unconstrained.
     scale
-        Typical width of each parameter, ``(n_free,)``, e.g. ``sqrt(diag(fisher_cov))``.
-        The search then runs in ``(x - init_position) / scale``. Pass it for any
-        foreground posterior: the parameter widths span three decades, and without it
-        L-BFGS stops at ``max_iter`` short of the mode. ``g_tol`` and ``grad_norm`` are
-        then per unit of ``scale``. ``None`` searches in the raw parameters.
+        Typical width of each parameter ``(n_free,)``, e.g. ``sqrt(diag(fisher_cov))``. The search
+        then runs in ``(x - init_position) / scale``. Pass it for any foreground posterior: the
+        widths span three decades, and the unscaled search reaches ``max_iter`` short of the mode.
     max_iter
-        Hard upper bound on L-BFGS update steps.
+        Maximum number of L-BFGS updates.
     g_tol
-        Gradient infinity-norm tolerance.
+        Tolerance on the gradient infinity norm, per unit of ``scale`` if given.
     f_tol
-        Relative loss-change tolerance (relative to ``1 + |loss|`` so it also
-        bounds absolute change near zero).
+        Tolerance on the loss change, relative to ``1 + |loss|``.
     memory_size
-        L-BFGS history length (number of past (s, y) pairs retained).
+        L-BFGS history length.
 
     Returns
     -------
-    :class:`MLEResult`. A JAX pytree (equinox Module); safe to ``vmap`` over and
-    to return from a ``jax.jit``-ed function.
+    :class:`MLEResult`, a pytree that can be returned from ``jax.jit`` and ``jax.vmap``.
     """
     import optax
 
@@ -150,8 +105,6 @@ def run_mle(
     init_converged = init_gnorm <= g_tol
 
     # Carry: (x, opt_state, loss, grad_norm, prev_loss_for_ftol, n_iter, converged).
-    # The carry stays in loss space to mirror the MATLAB-validated bk-jax
-    # reference exactly; we negate only at the boundaries.
     init_carry = (
         init_position,
         init_state,
@@ -209,20 +162,15 @@ def make_dithered_starts(
     *,
     log_prob: Callable[[jax.Array], jax.Array] | None = None,
 ) -> jax.Array:
-    """Generate ``n_starts`` dithered starting points around ``center``.
+    """Draw starting points ``center + N(0, dither^2)``; returns ``(n_starts, n_free)``.
 
-    ``x0[j] = center + N(0, dither**2)`` (the ``MLsearch.m:464`` recipe), one
-    independent draw per start. Operates in the **unconstrained** free space:
-    ``center`` is unconstrained (e.g. ``mle.best.x`` or
-    ``Posterior.fiducial_unconstrained(transform)``) and ``dither`` is per-param
-    unconstrained widths (e.g. ``sqrt(diag(fisher_cov))`` under the default
-    identity transform). Reproducible from the JAX ``key``.
+    ``center`` and ``dither`` are ``(n_free,)`` in unconstrained space, e.g. ``mle.best.x`` and
+    ``sqrt(diag(fisher_cov))``.
 
-    With ``log_prob``, a start where it is not finite is redrawn (the others keep their
-    draw). Pass it when starting a sampler: a chain cannot leave a point of zero
-    probability, and the HL posterior has such a region ~1σ below its mode in ``r``.
-
-    Returns ``(n_starts, n_free)``.
+    With ``log_prob``, a start where it is not finite is redrawn and the others keep their draw.
+    Pass it when starting a sampler: a chain cannot leave a point of zero probability, and the
+    Hamimeche-Lewis posterior has such a region ~1 sigma below its mode in ``r``. Raises
+    ``ValueError`` if 100 draws of one start all fail.
     """
     if center.shape != dither.shape:
         raise ValueError(f"center.shape {center.shape} != dither.shape {dither.shape}")
@@ -250,25 +198,18 @@ def make_dithered_starts(
 
 
 class MLESearchResult(eqx.Module):
-    """Multi-start dithered MLE result, plus a best-of-n selection.
+    """Result of a multistart search.
 
     Attributes
     ----------
     best : :class:`MLEResult`
-        The start whose optimization reached the highest ``log_prob``. Use
-        ``best.x`` for the MLE estimate.
+        The run with the highest finite ``log_prob``.
     all_x : ``(n_starts, n_free)``
-        End-point per start.
-    all_log_prob : ``(n_starts,)``
-        Maximized log-posterior per start.
-    all_grad_norm : ``(n_starts,)``
-        Final ``||grad||_∞`` per start.
-    all_n_iter : ``(n_starts,)``
-        Iteration count per start.
-    all_converged : ``(n_starts,)``
-        Convergence flag per start.
+        End point of each run.
+    all_log_prob, all_grad_norm, all_n_iter, all_converged : ``(n_starts,)``
+        The :class:`MLEResult` fields of each run.
     init_positions : ``(n_starts, n_free)``
-        The starting points fed in.
+        The starting points.
     """
 
     best: MLEResult
@@ -290,37 +231,19 @@ def run_mle_search(
     f_tol: float = 1e-12,
     memory_size: int = 10,
 ) -> MLESearchResult:
-    """Multi-start dithered MLE: maximize ``log_prob`` from each start, keep the best.
+    """Run :func:`run_mle` from each row of ``init_positions`` and keep the best.
 
-    ``init_positions`` is ``(n_starts, n_free)`` (see :func:`make_dithered_starts`
-    or :func:`augr.likelihood.nuts.draw_fisher_inits`). The best-of-n is selected
-    by ``nanargmax(all_log_prob)`` (NaN-safe; see Notes) regardless of per-start
-    ``converged`` flags (non-convergence is a downstream diagnostic, not a filter
-    — matches MATLAB MLsearch). ``scale`` is forwarded to :func:`run_mle`; pass
-    ``sqrt(diag(fisher_cov))`` for a foreground posterior.
+    ``init_positions`` is ``(n_starts, n_free)``, from :func:`make_dithered_starts` or
+    :func:`augr.likelihood.nuts.draw_fisher_inits`. ``scale`` and the tolerances go to
+    :func:`run_mle`. Returns a :class:`MLESearchResult`.
 
-    The starts run in a **Python loop**, not under ``jax.vmap``: each
-    :func:`run_mle` is a ``jax.lax.while_loop`` whose vmapped iterates would sync
-    to the slowest-converging start (the same synchronization that makes
-    :func:`augr.likelihood.nuts.run_nuts_chains` serial). For batched production
-    runs, ``vmap`` over the outer (e.g. sim) axis instead.
+    The best run is the highest ``log_prob`` ignoring NaN, whether or not it converged, so check
+    ``best.converged``. NaN arises when a start or line search makes an unbounded foreground
+    amplitude negative, because the dust-synchrotron cross-spectrum takes its square root. Use
+    modest dither, or bound the amplitudes with :class:`~augr.likelihood.prior.PositivityTransform`.
 
-    Returns a :class:`MLESearchResult`.
-
-    Notes
-    -----
-    Under the default identity transform augr's foreground amplitudes are
-    unbounded, and the BK15 dust-sync cross-spectrum takes ``sqrt`` of the
-    amplitudes — so a start (or L-BFGS line search) that wanders to a negative
-    amplitude yields a NaN ``log_prob`` that poisons *that* run. The best-of-n
-    therefore uses ``nanargmax`` to keep the best *finite* mode, which makes the
-    multistart robust as long as at least one start stays in the valid region
-    (use modest dither, e.g. ``draw_fisher_inits(..., scale=0.3)``, so most do).
-    bk-jax's equivalent uses plain ``argmin`` because its priors have bounded
-    support and never reach an invalid region. To remove the NaN regions entirely
-    (rather than dodge them), bound the amplitudes via
-    :class:`~augr.likelihood.prior.PositivityTransform`, at some cost in
-    optimizer conditioning from the softplus geometry.
+    The starts run in a Python loop: under ``jax.vmap`` every ``while_loop`` would run as long as
+    the slowest start.
     """
     if init_positions.ndim != 2:
         raise ValueError(
@@ -342,8 +265,6 @@ def run_mle_search(
     all_n_iter = jnp.stack([r.n_iter for r in results], axis=0)
     all_converged = jnp.stack([r.converged for r in results], axis=0)
 
-    # NaN-safe: a start that wandered into an invalid region (negative foreground
-    # amplitude -> sqrt -> NaN log_prob) is skipped; keep the best finite mode.
     best_idx = jnp.nanargmax(all_log_prob)
     best = MLEResult(
         x=all_x[best_idx],

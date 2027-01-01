@@ -1,20 +1,9 @@
 """hit_maps.py - HEALPix hit-map generator for L2 scan strategies.
 
-Produces full-sky relative-exposure maps N_hit(n_hat) for an L2-orbiting
-satellite with boresight spinning at angle alpha from the spin axis,
-the spin axis precessing at angle beta from the anti-sun direction.
-The underlying year-averaged ergodic scan-depth density comes from
-`augr.crosslinks.yearavg_depth_1d` (the k=0 case of the spin-coefficient
-machinery); this module lifts it to a 2-D HEALPix grid in any of the
-standard coordinate frames (galactic, ecliptic, celestial).
-
-Intended consumer: map-based CMB component-separation simulators
-(e.g. BROOM) that accept a per-channel hit map and scale pixel noise
-by 1 / sqrt(N_hit).
-
-See `mean_pixel_rescale_factor` for the sky-average-normalization
-helper used when the instrument depth spec should describe the
-average surveyed pixel rather than the best pixel (BROOM's default).
+Lifts the year-averaged scan depth of ``augr.crosslinks.yearavg_depth_1d``
+onto a HEALPix grid in galactic, ecliptic, or celestial coordinates, for
+component-separation simulators (e.g. BROOM) that scale pixel noise by
+1 / sqrt(N_hit).
 """
 
 from __future__ import annotations
@@ -39,35 +28,13 @@ def l2_hit_map(
 ) -> np.ndarray:
     """HEALPix hit map for an L2-spinning satellite.
 
-    Year-averaged ergodic scan-depth density at each ecliptic colatitude,
-    computed via :func:`augr.crosslinks.yearavg_depth_1d` (the k=0 case
-    of the spin-coefficient closed form). Built in the ecliptic frame,
-    optionally rotated to galactic or celestial.
+    Year-averaged ergodic scan depth, a function of ecliptic colatitude only
+    (:func:`augr.crosslinks.yearavg_depth_1d`). Averaging over the year
+    smooths the sharp Deep Field ring at theta_ecl ~ |beta - alpha| (Maris et
+    al. 2006, Sec. 2) into a broader peak. One map describes the boresight;
+    feedhorn offsets, which shift the ring by ~1 deg, are not modelled.
 
-    The depth is a 1-D function of ecliptic colatitude only (azimuthally
-    symmetric around the ecliptic pole by construction of the L2 scan).
-
-    Relation to Maris et al. 2006, Sec. 2 ("Polar Holes and Deep
-    Fields"):
-
-    * The closed form captures the precession-band caustics in the
-      bulk of the support but NOT the sharp Deep Field ring at
-      theta_ecl ~ |beta - alpha| where overlapping circles
-      concentrate over short timescales. The real DF ring has
-      angular size ~300 deg^2; the year-averaged ergodic limit
-      smooths it into a broader peak.
-    * Per-detector feedhorn offsets shift each channel's DF ring
-      location by ~1 degree (Maris Sec. 2). This function returns
-      one common map for all channels; see the ``feedhorn_offsets``
-      hook reserved in ``make_hit_maps.py`` for future per-channel
-      differentiation.
-
-    Example (alpha, beta) pairs:
-        (50, 45)  - LiteBIRD-like (augr default).
-        (65, 30)  - wider precession cone; fuller mid-latitude band.
-        (85, 7.5) - Planck-like precessed SS (Maris Sec. 2: boresight
-                    at 85 deg from spin axis, small precession up to
-                    10 deg).
+    Example (alpha, beta): (50, 45) LiteBIRD-like; (85, 7.5) Planck-like.
 
     Args:
         nside: HEALPix nside (power of 2).
@@ -77,10 +44,9 @@ def l2_hit_map(
                or "C" (celestial / equatorial J2000).
 
     Returns:
-        Float64 array of length npix = 12 * nside**2 (RING ordering).
-        Unnormalized relative integration time. Units are arbitrary;
-        the consumer is expected to rescale (see
-        :func:`mean_pixel_rescale_factor`).
+        Float64 array of length 12 * nside**2 (RING ordering): relative
+        integration time in arbitrary units, 0 where unsurveyed. See
+        :func:`mean_pixel_rescale_factor` for the normalization.
     """
     if coord not in _ALLOWED_COORDS:
         raise ValueError(
@@ -104,38 +70,21 @@ def l2_hit_map(
 
 
 def mean_pixel_rescale_factor(hits: np.ndarray) -> float:
-    """Depth rescale factor for sky-average-matched noise normalization.
+    """Factor relating best-pixel depth to sky-average depth, in noise amplitude.
 
-    BROOM normalizes an input hit map internally to max=1 and applies
-    pixel noise variance V(p) = sigma^2 / h_norm(p). Without a
-    rescale, spec `depth_P` describes the best pixel (ecliptic pole);
-    dividing `depth_P` by the factor returned here makes `depth_P`
-    describe the *sky-average* surveyed pixel, with the polar DFs
-    correspondingly deeper and the ecliptic equator shallower.
-
-    Which convention matches an instrument spec is a calibration
-    choice -- LiteBIRD PTEP Table 3 quotes sky-effective sensitivity,
-    so the sky-average convention is the faithful one here; other
-    specs may quote peak-pixel or something else.  Changing
-    convention is ~k^2 on per-pixel noise variance (k ~ 3 for the
-    L2 defaults), so it's worth being explicit in whatever the
-    consuming spec documents.
-
-        V_avg = sigma^2 * max(H) * mean_surveyed(1/H)
-              = sigma^2 * k
-        sigma_use = sigma_spec / sqrt(k)
+    BROOM normalizes a hit map to max = 1 and gives pixel p the noise variance
+    sigma^2 / h_norm(p), so its ``depth_P`` describes the best pixel. Divide
+    ``depth_P`` by this factor when the instrument spec quotes a sky-average
+    depth (as the LiteBIRD PTEP sensitivities do): the mean noise variance
+    over surveyed pixels then matches the spec.
 
     Args:
-        hits: HEALPix hit map (any normalization). Unsurveyed pixels
-              should be exactly zero; they are excluded from the
-              surveyed-sky average.
+        hits: HEALPix hit map (any normalization). Unsurveyed pixels must be
+              exactly zero; they are excluded from the average.
 
     Returns:
-        sqrt(max(H) * mean_surveyed(1/H)). Dimensionless, >= 1. The
-        precise value depends on the (alpha, beta) configuration --
-        for the L2 default (alpha=50, beta=45) the rigorous
-        scan-depth density peaks just inside the support boundaries
-        and the rescale factor is O(few).
+        sqrt(max(H) * mean_surveyed(1/H)), >= 1. About 2 for the default scan
+        (alpha=50, beta=45); it depends on nside through max(H).
 
     Raises:
         ValueError: if all pixels are unsurveyed (hits == 0).

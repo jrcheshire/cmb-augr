@@ -1,28 +1,14 @@
-"""nuts.py — BlackJAX window-adaptation + NUTS over an augr log-posterior.
+"""NUTS sampling of an augr log-posterior, with convergence diagnostics.
 
-Behind the optional ``[sampling]`` extra (blackjax). Samples the *unconstrained*
-free-parameter posterior built by :func:`augr.likelihood.posterior.make_log_posterior`,
-returning the unconstrained draws; :func:`constrain` maps them back to parameter
-space and :func:`marginal_sigma` reads off a parameter's posterior width.
+Samples the unconstrained posterior from :func:`augr.likelihood.posterior.make_log_posterior`.
+:func:`constrain` maps the draws back to parameters and :func:`marginal_sigma` gives a width.
 
-The sampler MUST start off the Asimov fiducial — the Hamimeche-Lewis gradient is
-NaN there (degenerate per-bin ``eigh``; see :mod:`augr.likelihood.hl`).
-:func:`draw_fisher_init` draws a well-scaled start from the Fisher Gaussian
-approximation, which sits inside the posterior's typical set (a plain
-"fiducial + 1σ in every parameter" lands deep in the tail because the marginal
-σ's overshoot the well-constrained directions when applied jointly).
+Start every chain off the fiducial, where the multi-field Hamimeche-Lewis gradient is NaN (see
+:mod:`augr.likelihood.hl`). :func:`draw_fisher_inits` draws starts from the Fisher Gaussian, which
+respects the parameter correlations; adding 1 sigma to every parameter at once would land far in
+the tail. Quote a sampled width only if :func:`converged` passes.
 
-Multi-chain sampling (:func:`run_nuts_chains`, started from the over-dispersed
-:func:`draw_fisher_inits`) plus convergence diagnostics (:func:`chain_rhat`,
-:func:`chain_ess`, :func:`chain_e_bfmi`, aggregated by
-:func:`diagnostics_summary`) turn a single *indicative* run into a *checkable*
-one: R-hat ≈ 1 across chains, healthy ESS, and E-BFMI ≳ 0.3 are the gates for
-quoting a sampled σ(r). The diagnostic function names mirror
-``bk_jax.likelihood.nuts`` so the eventual shared core (bk-jax importing this
-layer, Phase 3) reconciles without renames.
-
-blackjax is imported lazily inside :func:`run_nuts` / the diagnostics so
-importing this module (and the package) does not require the ``[sampling]`` extra.
+Requires ``blackjax`` (the ``[sampling]`` extra), imported inside the functions that use it.
 """
 
 from __future__ import annotations
@@ -38,12 +24,11 @@ def draw_fisher_init(
     key: jax.Array,
     scale: float = 1.0,
 ) -> jax.Array:
-    """One unconstrained init drawn from ``N(fiducial_free, scale² · fisher_cov)``.
+    """One unconstrained start drawn from ``N(fiducial_free, scale^2 fisher_cov)``.
 
-    ``fiducial_free`` and ``fisher_cov`` are in free-parameter order
-    (``Posterior.free_names``). The constrained draw is mapped to unconstrained
-    space by ``transform.inverse`` (which floors non-negative parameters, so a
-    draw that pushes an amplitude to ≤0 still yields a finite start).
+    ``fiducial_free`` ``(n_free,)`` and ``fisher_cov`` ``(n_free, n_free)`` are in constrained
+    space, ordered as ``Posterior.free_names``. ``transform.inverse`` floors the bounded parameters,
+    so a negative amplitude draw still gives a finite start.
     """
     chol = jnp.linalg.cholesky(fisher_cov)
     z = jax.random.normal(key, (fiducial_free.shape[0],))
@@ -60,24 +45,11 @@ def draw_fisher_inits(
     *,
     scale: float = 1.0,
 ) -> jax.Array:
-    """``n_chains`` unconstrained starts from ``N(fiducial_free, scale² · fisher_cov)``.
+    """``n_chains`` independent draws of :func:`draw_fisher_init`; returns ``(n_chains, n_free)``.
 
-    Returns ``(n_chains, n_free)``. Defaults to ``scale=1`` (as the single-chain
-    :func:`draw_fisher_init`): the ``n_chains`` *independent* multivariate draws
-    already start in different ~1σ directions across the posterior bulk, which is
-    enough between-chain dispersion for :func:`chain_rhat` to detect
-    failure-to-mix (measured: 4 chains agree to R-hat(r) ≈ 1.00 from distinct
-    starts).
-
-    Do **not** over-disperse aggressively here. At ``scale=2`` the
-    foreground-index directions (β_dust / β_sync exponents) put the start deep in
-    the banana tail where NUTS freezes: every transition diverges, the chain never
-    moves, ``Var(E)=0`` and E-BFMI is NaN (measured: 2 of 4 chains frozen at
-    ``scale=2`` on the ℓ≤50 bump config; R-hat blows up to ~3). ``scale`` is left
-    tunable for posteriors well-conditioned in every direction. Each draw maps
-    through ``transform.inverse`` (flooring the non-negative slots) so an amplitude
-    pushed ≤0 still yields a finite start, off the Asimov fiducial where the
-    Hamimeche-Lewis gradient is defined.
+    Keep ``scale`` near 1 for foreground posteriors. Independent 1-sigma draws are dispersed enough
+    for :func:`chain_rhat`, while at ``scale=2`` chains can start in the tail of the spectral-index
+    degeneracy and never move.
     """
     chol = jnp.linalg.cholesky(fisher_cov)
     z = jax.random.normal(key, (n_chains, fiducial_free.shape[0]))
@@ -94,11 +66,10 @@ def run_nuts(
     num_samples: int = 2000,
     target_acceptance_rate: float = 0.8,
 ):
-    """Window-adapted NUTS over ``log_prob``.
+    """Window-adapted NUTS over ``log_prob`` from one start ``(n_free,)``.
 
-    Returns ``(positions, info)`` where ``positions`` is ``(num_samples, n_free)``
-    unconstrained draws and ``info`` is the per-sample blackjax ``NUTSInfo``
-    (acceptance rate, divergences, ...).
+    Returns ``(positions, info)``: unconstrained draws ``(num_samples, n_free)`` and the per-sample
+    blackjax ``NUTSInfo``.
     """
     import blackjax
 
@@ -128,28 +99,18 @@ def run_nuts_chains(
     num_samples: int = 2000,
     target_acceptance_rate: float = 0.8,
 ):
-    """Run ``n_chains`` independent NUTS chains, each with its own warmup.
+    """Run independent NUTS chains, each with its own warmup.
 
-    ``init_positions`` is ``(n_chains, n_free)`` (see :func:`draw_fisher_inits`).
-    Returns ``(positions, info)`` where ``positions`` is
-    ``(n_chains, num_samples, n_free)`` and ``info`` is the per-sample blackjax
-    ``NUTSInfo`` stacked on a leading chain axis — i.e. the single-chain return of
-    :func:`run_nuts` with one extra axis, so ``info.energy`` /
-    ``info.is_divergent`` are ``(n_chains, num_samples)`` and feed the diagnostics
-    directly.
+    ``init_positions`` is ``(n_chains, n_free)`` (see :func:`draw_fisher_inits`). Returns
+    ``(positions, info)``: unconstrained draws ``(n_chains, num_samples, n_free)`` and the blackjax
+    ``NUTSInfo`` with leading axes ``(n_chains, num_samples)``.
 
-    The chains run in a **Python loop**, not under ``jax.vmap``: NUTS expands each
-    trajectory with ``jax.lax.while_loop``, so vmapped chains would advance in
-    lockstep to the slowest-converging trajectory at every step (the well-known
-    NUTS-vmap synchronization). At augr-scale posteriors a chain is seconds, so a
-    serial loop over a handful of chains is cheaper than that synchronization
-    overhead. (Mirrors ``bk_jax.likelihood.nuts.run_nuts_chains``.)
+    Check the result with :func:`converged`. A chain occasionally freezes in the spectral-index
+    degeneracy; use another seed, or priors on the weakly constrained parameters, and do not drop
+    the chain.
 
-    Always gate the result through :func:`converged` (or inspect
-    :func:`diagnostics_summary`): at hard configs ~1 in 10 fresh runs has a single
-    chain freeze in the foreground-index banana (every transition diverges → NaN
-    E-BFMI, inflated R-hat), which the gate catches; the fix is a different seed or
-    proper priors on the weakly-constrained nuisance directions, not a silent drop.
+    The chains run in a Python loop: under ``jax.vmap`` each step would wait for the longest
+    trajectory.
     """
     if init_positions.ndim != 2:
         raise ValueError(
@@ -178,41 +139,30 @@ def run_nuts_chains(
 
 
 def constrain(positions: jax.Array, transform) -> jax.Array:
-    """Map unconstrained draws to constrained parameters.
-
-    Accepts any leading batch shape ``(..., n_free)`` (single-chain ``(n, n_free)``
-    or multi-chain ``(n_chains, num_samples, n_free)``); ``transform.forward`` is
-    applied over the flattened batch and the original shape is restored.
-    """
+    """Map unconstrained draws ``(..., n_free)`` to constrained parameters, same shape."""
     flat = positions.reshape(-1, positions.shape[-1])
     return jax.vmap(transform.forward)(flat).reshape(positions.shape)
 
 
 def marginal_sigma(constrained: jax.Array, free_names, name: str) -> float:
-    """Posterior std of a named free parameter, pooling any leading batch axes.
+    """Posterior standard deviation of parameter ``name``, pooled over the leading axes.
 
-    Works for single-chain ``(n, n_free)`` and multi-chain
-    ``(n_chains, num_samples, n_free)`` constrained draws alike.
+    ``constrained`` is ``(..., n_free)``, the output of :func:`constrain`.
     """
     flat = constrained.reshape(-1, constrained.shape[-1])
     return float(jnp.std(flat[:, list(free_names).index(name)]))
 
 
 # ---------------------------------------------------------------------------
-# Convergence diagnostics. Operate on the multi-chain outputs of
-# :func:`run_nuts_chains`: ``positions`` (n_chains, num_samples, n_free) for the
-# between/within-chain statistics, ``info.energy`` (n_chains, num_samples) for
-# E-BFMI. Names mirror ``bk_jax.likelihood.nuts``.
+# Convergence diagnostics
 # ---------------------------------------------------------------------------
 
 
 def chain_rhat(positions: jax.Array) -> jax.Array:
-    """Gelman-Rubin R-hat per parameter from ``(n_chains, num_samples, n_free)``.
+    """Gelman-Rubin R-hat per parameter, ``(n_free,)``.
 
-    Wraps :func:`blackjax.diagnostics.potential_scale_reduction`. Returns
-    ``(n_free,)``. R-hat ≈ 1 means the chains agree; the usual non-convergence
-    flags are > 1.01 (Vehtari+ 2021) or the older > 1.05 (Stan). Needs ≥ 2
-    over-dispersed chains to be meaningful (see :func:`draw_fisher_inits`).
+    ``positions`` is ``(n_chains, num_samples, n_free)``, with at least 2 chains from dispersed
+    starts. Values above 1.01 (Vehtari+ 2021) flag non-convergence.
     """
     import blackjax.diagnostics as bjd
 
@@ -222,10 +172,7 @@ def chain_rhat(positions: jax.Array) -> jax.Array:
 def chain_ess(positions: jax.Array) -> jax.Array:
     """Cross-chain effective sample size per parameter, ``(n_free,)``.
 
-    Wraps :func:`blackjax.diagnostics.effective_sample_size` over
-    ``(n_chains, num_samples, n_free)`` draws. ESS as a fraction of the total
-    ``n_chains · num_samples`` is the sampling efficiency; low ESS flags high
-    autocorrelation (a marginal σ read off too few independent draws is noisy).
+    ``positions`` is ``(n_chains, num_samples, n_free)``.
     """
     import blackjax.diagnostics as bjd
 
@@ -233,26 +180,21 @@ def chain_ess(positions: jax.Array) -> jax.Array:
 
 
 def chain_e_bfmi(energy: jax.Array) -> jax.Array:
-    """Energy-Bayesian fraction of missing information per chain, ``(n_chains,)``.
+    """Energy Bayesian fraction of missing information per chain, ``(n_chains,)``.
 
-    Betancourt 2016 (arXiv:1604.00695) diagnostic, from the HMC ``energy`` trace
-    ``info.energy`` of shape ``(n_chains, num_samples)``:
-    ``Var(ΔE) / Var(E)`` along the sample axis. E-BFMI ≲ 0.3 means the momentum
-    resampling is not exploring the energy distribution efficiently — heavy tails
-    relative to the mass matrix — so the chain mixes slowly even without
-    divergences.
+    ``Var(Delta E) / Var(E)`` along the sample axis of ``info.energy`` ``(n_chains, num_samples)``
+    (Betancourt 2016, arXiv:1604.00695). Below ~0.3 a chain explores the energy distribution poorly
+    and mixes slowly, even without divergences.
     """
     e = jnp.asarray(energy)
     return jnp.var(jnp.diff(e, axis=-1), axis=-1, ddof=1) / jnp.var(e, axis=-1, ddof=1)
 
 
 def diagnostics_summary(positions: jax.Array, info, free_names) -> dict:
-    """Aggregate the multi-chain diagnostics into a plain, printable dict.
+    """Collect the diagnostics of a :func:`run_nuts_chains` result in a plain dict.
 
-    ``positions`` / ``info`` are the :func:`run_nuts_chains` outputs. Returns
-    per-parameter ``r_hat`` and ``ess`` dicts, per-chain ``e_bfmi`` (list),
-    ``n_divergent`` (summed over chains), and the chain/sample counts. Convenience
-    summaries — ``r_hat_max``, ``e_bfmi_min`` — make a pass/fail gate a one-liner.
+    Keys: ``r_hat`` and ``ess`` (dicts by parameter), ``e_bfmi`` (list by chain), ``n_divergent``
+    (total), ``n_chains``, ``n_samples`` (per chain), ``n_total``, ``r_hat_max``, ``e_bfmi_min``.
     """
     rhat = chain_rhat(positions)
     ess = chain_ess(positions)
@@ -280,23 +222,13 @@ def converged(
     e_bfmi_threshold: float = 0.3,
     max_divergent_fraction: float = 0.01,
 ) -> bool:
-    """Pass/fail the standard convergence gate from a :func:`diagnostics_summary` dict.
+    """True if a :func:`diagnostics_summary` dict passes every convergence check.
 
-    Returns ``True`` only if all of the following hold:
-
-    * **R-hat** below ``rhat_threshold`` (1.01, Vehtari+ 2021) for ``param`` — the
-      science parameter whose σ is being quoted (default ``"r"``). Pass
-      ``param=None`` to gate on the worst parameter (``r_hat_max``) instead, which
-      additionally demands the weakly-constrained foreground nuisances have mixed
-      (often ~1.05 even when ``r`` is fully converged, so reserve that for runs
-      with proper priors on every direction).
-    * **E-BFMI** above ``e_bfmi_threshold`` (0.3, Betancourt 2016) for *every*
-      chain — a frozen chain has ``e_bfmi_min`` NaN and ``nan > 0.3`` is ``False``,
-      so it fails here automatically.
-    * **divergences** below ``max_divergent_fraction`` of the total transitions.
-
-    This is the indicative-vs-publishable line: a σ read off a run that fails this
-    gate should not be quoted.
+    * R-hat of ``param`` is below ``rhat_threshold``. ``param=None`` tests the worst parameter;
+    weakly
+      constrained foreground parameters often fail it unless they have priors.
+    * E-BFMI of every chain is above ``e_bfmi_threshold``. A frozen chain has NaN and fails.
+    * Divergences are below ``max_divergent_fraction`` of all transitions.
     """
     rhat = diag["r_hat_max"] if param is None else diag["r_hat"][param]
     return bool(

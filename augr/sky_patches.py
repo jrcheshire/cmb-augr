@@ -1,13 +1,11 @@
-"""
-sky_patches.py — Sky patch definitions and scan strategy model.
+"""sky_patches.py — Sky patch definitions and per-patch noise weights.
 
-Divides the sky into patches defined by galactic latitude cuts, each with
-its own foreground amplitude scaling and noise depth from the scan strategy.
+Divides the sky into galactic-latitude bands, each with its own foreground
+amplitude scaling and scan-strategy noise depth.
 
-Foreground amplitude scalings are calibrated relative to the BK15 fiducial
-(BICEP field at |b| ~ 60°, f_sky ~ 0.01).  The "clean" patch with
-|b| > 50° has A_dust_scale ~ 1.0 by construction; dirtier patches scale
-up from there following Planck 353 GHz BB power spectrum measurements.
+Amplitude scalings are relative to the BK15 fiducial (BICEP field at
+|b| ~ 60°, f_sky ~ 0.01), for which A_dust_scale = 1, and follow the
+Planck 353 GHz BB power at lower latitudes.
 """
 
 from __future__ import annotations
@@ -29,12 +27,12 @@ class SkyPatch:
     """One region of sky with uniform properties for Fisher forecasting.
 
     Attributes:
-        name:           Human-readable label (e.g., "clean", "moderate").
+        name:           Label (e.g., "clean", "moderate").
         f_sky:          Sky fraction of this patch.
         A_dust_scale:   Multiplier on fiducial A_dust (BK15 reference).
         A_sync_scale:   Multiplier on fiducial A_sync.
-        noise_weight:   Relative integration time density vs uniform scanning.
-                        >1 means deeper (ecliptic poles); <1 means shallower.
+        noise_weight:   Integration time density relative to uniform scanning
+                        (>1 is deeper).
                         Normalization: Σ(f_sky_p × noise_weight_p) = f_sky_total.
     """
     name: str
@@ -52,10 +50,14 @@ class SkyModel:
 
     @property
     def total_f_sky(self) -> float:
+        """Sum of the patch sky fractions."""
         return sum(p.f_sky for p in self.patches)
 
     def validate(self) -> None:
-        """Check consistency of the sky model."""
+        """Raise ValueError on invalid f_sky, amplitude scales, or noise weights.
+
+        Σ(f_sky × noise_weight) must equal the total f_sky to 1%.
+        """
         total = self.total_f_sky
         if total <= 0.0 or total > 1.0:
             raise ValueError(f"total f_sky = {total}, must be in (0, 1]")
@@ -77,42 +79,21 @@ class SkyModel:
 # ---------------------------------------------------------------------------
 # L2 scan strategy model
 # ---------------------------------------------------------------------------
-# Per-patch noise-weight machinery for symmetric galactic-latitude
-# patch decompositions. The underlying scan-depth density comes from
-# ``augr.crosslinks.yearavg_depth_1d`` (the rigorous year-averaged
-# ergodic form, k=0 case of the spin-coefficient closed form).
-#
-# Limitation: the ``patch_noise_weights`` / ``_infer_lat_boundaries``
-# / ``_galactic_to_ecliptic_lat`` helpers below bake in the assumption
-# that patches are symmetric galactic-latitude bands ordered cleanest-
-# first. The Fisher math in ``augr.multipatch`` does not require this --
-# it only consumes per-patch (f_sky, A_dust_scale, A_sync_scale,
-# noise_weight) tuples -- but the convenience helper here breaks for
-# custom masks (BICEP-field-style RA/dec patches, fuzzy apodized Planck
-# masks, ecliptic-aligned patches, deep-field-within-survey). Users
-# with custom footprints can construct ``SkyPatch`` instances with
-# ``noise_weight`` set explicitly, bypassing this helper.
 
-# Galactic-ecliptic tilt: ecliptic pole is at galactic latitude ~30°,
-# or equivalently the ecliptic plane is tilted ~60° from the galactic plane.
+# Angle between the galactic and ecliptic poles.
 _ECLIPTIC_GALACTIC_TILT_DEG = 60.19
 
 
 def _galactic_to_ecliptic_lat(gal_lat_deg: float) -> np.ndarray:
-    """Map a galactic latitude to a range of ecliptic latitudes.
+    """Ecliptic latitudes [deg] at 360 points around the ring at ``gal_lat_deg``.
 
-    Due to the ~60° tilt, a ring at fixed galactic latitude |b|
-    spans a range of ecliptic latitudes.  Returns a 1-d array of
-    ecliptic latitudes sampled around the ring, for averaging.
+    The zero point of galactic longitude is arbitrary; use only for ring
+    averages.
     """
     b = np.radians(gal_lat_deg)
     tilt = np.radians(_ECLIPTIC_GALACTIC_TILT_DEG)
-    # Sample galactic longitudes around the ring
     gal_lon = np.linspace(0, 2 * np.pi, 360, endpoint=False)
-    # Convert (b, l) -> ecliptic latitude via rotation
-    # sin(beta_ecl) = sin(b)*cos(tilt) - cos(b)*sin(tilt)*sin(l - l_offset)
-    # Simplified: the ecliptic latitude of a point at galactic (b, l) is
-    # approximately given by rotating the coordinate frame by the tilt angle.
+    # sin(beta_ecl) = sin(b) cos(tilt) - cos(b) sin(tilt) sin(l - l_offset)
     sin_ecl_lat = (np.sin(b) * np.cos(tilt)
                    - np.cos(b) * np.sin(tilt) * np.sin(gal_lon))
     ecl_lat_deg = np.degrees(np.arcsin(np.clip(sin_ecl_lat, -1, 1)))
@@ -124,34 +105,34 @@ def patch_noise_weights(patches: tuple[SkyPatch, ...],
                         precession_angle_deg: float = 45.0,
                         n_lat_samples: int = 100,
                         ) -> tuple[float, ...]:
-    """Compute per-patch noise weights from the L2 scan strategy.
+    """Per-patch noise weights from the L2 scan strategy.
 
-    For each patch (defined by galactic latitude range), average the
-    rigorous year-averaged scan-depth density (from
-    :func:`augr.crosslinks.yearavg_depth_1d`) over the patch area,
-    accounting for the ecliptic-galactic tilt.
+    Averages :func:`augr.crosslinks.yearavg_depth_1d` over each patch.
+    Patches must be galactic-latitude bands symmetric in the two hemispheres,
+    contiguous from the pole, and ordered cleanest (highest |b|) first. For
+    other footprints, set ``SkyPatch.noise_weight`` directly.
 
-    Returns normalized weights satisfying Σ(f_sky_p × w_p) = Σ(f_sky_p).
+    Args:
+        patches:              Patches in order of decreasing |b|.
+        spin_angle_deg:       Boresight-to-spin-axis angle [deg].
+        precession_angle_deg: Spin-axis-to-antisun angle [deg].
+        n_lat_samples:        Galactic latitudes sampled per patch.
+
+    Returns:
+        Weights normalized to Σ(f_sky_p × w_p) = Σ f_sky_p.
     """
-    # Infer galactic latitude ranges from patch ordering
-    # Patches are ordered cleanest-first, which means highest |b| first
     lat_boundaries = _infer_lat_boundaries(patches)
 
     raw_weights = []
     for (b_lo, b_hi) in lat_boundaries:
-        # Sample galactic latitudes in this band (both hemispheres)
         b_samples = np.linspace(b_lo, b_hi, n_lat_samples)
         depths = []
         for b in b_samples:
-            # For each galactic latitude, get ecliptic latitudes around
-            # ring; convert to ecliptic colatitude (theta_ecl) for the
-            # rigorous depth call.
             ecl_lats = _galactic_to_ecliptic_lat(b)
             theta_ecl = jnp.deg2rad(90.0 - ecl_lats)
             d = np.array(yearavg_depth_1d(
                 theta_ecl, spin_angle_deg, precession_angle_deg,
             ))
-            # Southern hemisphere
             ecl_lats_s = _galactic_to_ecliptic_lat(-b)
             theta_ecl_s = jnp.deg2rad(90.0 - ecl_lats_s)
             d_s = np.array(yearavg_depth_1d(
@@ -160,7 +141,6 @@ def patch_noise_weights(patches: tuple[SkyPatch, ...],
             depths.append(0.5 * (float(np.mean(d)) + float(np.mean(d_s))))
         raw_weights.append(float(np.mean(depths)))
 
-    # Normalize: Σ(f_sky_p × w_p) = f_sky_total
     f_sky_total = sum(p.f_sky for p in patches)
     weighted = sum(p.f_sky * w for p, w in zip(patches, raw_weights, strict=False))
     if weighted <= 0:
@@ -171,18 +151,15 @@ def patch_noise_weights(patches: tuple[SkyPatch, ...],
 
 def _infer_lat_boundaries(patches: tuple[SkyPatch, ...],
                           ) -> list[tuple[float, float]]:
-    """Infer galactic latitude boundaries from patch f_sky values.
+    """(|b|_lo, |b|_hi) [deg] per patch from f_sky = sin(b_hi) - sin(b_lo).
 
-    Assumes patches are ordered from cleanest (highest |b|) to dustiest
-    (lowest |b|), and that each patch covers a symmetric band in both
-    hemispheres.  The sky fraction of a band from |b_lo| to |b_hi| is
-    f_sky = sin(b_hi) - sin(b_lo).
+    Assumes patches ordered from the pole down, symmetric in hemisphere.
     """
     boundaries = []
-    b_hi = 90.0  # start from the pole
+    b_hi = 90.0
     for p in patches:
         sin_hi = math.sin(math.radians(b_hi))
-        sin_lo = sin_hi - p.f_sky  # f_sky = sin(b_hi) - sin(b_lo)
+        sin_lo = sin_hi - p.f_sky
         sin_lo = max(sin_lo, 0.0)
         b_lo = math.degrees(math.asin(sin_lo))
         boundaries.append((b_lo, b_hi))
@@ -195,7 +172,7 @@ def _infer_lat_boundaries(patches: tuple[SkyPatch, ...],
 # ---------------------------------------------------------------------------
 
 def single_patch_model(f_sky: float = 0.7) -> SkyModel:
-    """Single-patch model for backward compatibility."""
+    """One patch with unit amplitude scales and noise weight."""
     return SkyModel(
         patches=(SkyPatch("full", f_sky, 1.0, 1.0, 1.0),),
         description=f"Single patch, f_sky={f_sky}",
@@ -205,8 +182,9 @@ def single_patch_model(f_sky: float = 0.7) -> SkyModel:
 def default_3patch_model(include_scan: bool = True) -> SkyModel:
     """Three-patch model: clean / moderate / dusty.
 
-    Based on galactic latitude cuts and Planck 353 GHz BB measurements.
-    A_dust_scale = 1.0 corresponds to the BK15 fiducial (|b| ~ 60°).
+    Galactic-latitude bands with boundaries |b| ≈ 62°, 43°, 29° (total
+    f_sky = 0.52) and dust scalings from Planck 353 GHz BB measurements.
+    ``include_scan=False`` keeps uniform noise weights.
     """
     patches_no_scan = (
         SkyPatch("clean",    f_sky=0.12, A_dust_scale=1.0,  A_sync_scale=1.0),
@@ -227,11 +205,11 @@ def default_3patch_model(include_scan: bool = True) -> SkyModel:
 
 
 def default_4patch_model(include_scan: bool = True) -> SkyModel:
-    """Four-patch model with finer slicing of the clean sky.
+    """Four-patch model with finer slicing of the clean sky (f_sky = 0.52).
 
-    Dust amplitude scalings from Planck Intermediate Results XXX
-    (Planck Collaboration 2016, A&A 586, A133; arXiv:1409.5738),
-    Table 1 (approximate).
+    Dust amplitude scalings approximate Planck Intermediate Results XXX
+    (Planck Collaboration 2016, A&A 586, A133; arXiv:1409.5738), Table 1.
+    ``include_scan=False`` keeps uniform noise weights.
     """
     patches_no_scan = (
         SkyPatch("cleanest", f_sky=0.07, A_dust_scale=0.5,  A_sync_scale=0.8),

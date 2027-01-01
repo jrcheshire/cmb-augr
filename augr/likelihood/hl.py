@@ -1,38 +1,15 @@
 """Hamimeche-Lewis bandpower log-likelihood.
 
-The non-Gaussian (offset-lognormal-ish) bandpower likelihood of Hamimeche &
-Lewis 2008 (arXiv:0801.0554). At low mode count the bandpower estimator is
-χ²-skewed; the HL transform ``g(x) = sign(x-1)·sqrt(2(x - log x - 1))`` maps the
-per-bin matrices so a single Gaussian quadratic form in the transformed residual
-``X_g`` captures that skew. Sampling this likelihood (Phase B) recovers the
-~few-% wider σ(r) that the Knox/Gaussian Fisher misses at the reionization bump.
+Hamimeche & Lewis 2008 (arXiv:0801.0554). At low mode count a bandpower estimate follows a skewed
+chi^2 distribution. The transform ``g(x) = sign(x - 1) sqrt(2 (x - ln x - 1))``, applied to the
+eigenvalues of the per-bin matrices, gives a residual ``X_g`` whose Gaussian quadratic form
+captures that skew. The covariance inverse ``M_f^-1`` is the full ``(n_data, n_data)`` matrix,
+because bins couple when bandpower windows overlap.
 
-The core (:func:`_eigh_sqrtm`, :func:`_eigh_inv_sqrtm`, :func:`_safe_g`,
-:func:`_per_bin_xg`, :func:`hamimeche_lewis_likelihood`) is lifted from the
-MATLAB-validated bk-jax implementation (``bk_jax.likelihood.hl``), de-coupled
-from BK structures: it takes plain per-bin matrices + a dense covariance inverse
-+ a :class:`~augr.likelihood.ordering.SpectrumLayout`, and flattens ``X_g`` in
-augr's ``spec``-slowest order via :func:`~augr.likelihood.ordering.matrices_to_spectra`
-(bk-jax used lag-major ``vecp``). Autodiff-safety patterns are preserved: the
-``g(1)=0`` differentiate-through-``where`` pattern (finite cotangents at the
-analytical zero) and a per-bin eigenvalue floor (real, finite likelihood on
-sampler boundaries).
-
-Architectural pin (from bk-jax): the **full** ``M_f^{-1}`` is used, not a
-per-bin block-diagonal approximation — off-block-diagonal bin coupling is real
-once BPWFs overlap. ``HLLikelihood`` sources it from
-``covariance.bandpower_covariance_full``.
-
-**Known edge — Asimov degeneracy (relevant to a Phase-B sampler).** At the
-*exact* Asimov fiducial the data equals the model, so every per-bin
-``M = R·Ĉ·R = I`` is the identity with fully-degenerate eigenvalues. ``eigh``'s
-eigenvector gradient diverges as ``1/(λ_i − λ_j)`` there, so ``jax.grad`` of
-``log_prob`` returns NaN exactly at the fiducial (and degrades for very small
-displacements, where ``M`` is still near I). The likelihood *value* is correct
-(peak = 0). A NUTS sampler started off the fiducial — by ~1σ in each free
-parameter, or by jittering the Asimov data — sits comfortably in the regime
-where the gradient is finite and accurate. This is the only known sharp edge in
-the autodiff path.
+**Gradient at the fiducial.** The data are the fiducial model, so there ``R C_hat R = I`` in every
+bin. With two or more fields the eigenvalues are degenerate and ``jax.grad`` of ``log_prob`` is
+NaN exactly at the fiducial, although the value (0) is correct. Start samplers and optimizers
+about 1 sigma away, for example with :func:`augr.likelihood.nuts.draw_fisher_inits`.
 """
 
 from __future__ import annotations
@@ -45,14 +22,12 @@ import numpy as np
 from augr.likelihood.ordering import SpectrumLayout, matrices_to_spectra, spectra_to_matrices
 from augr.likelihood.protocols import BinnedSpectra
 
-# Eigenvalue floor relative to the largest eigenvalue per bin: below this an
-# eigenvalue is treated as machine zero. 1e-12 is below fp64 condition for any
-# well-posed C_l covariance but well above the eigh cancellation noise.
+# Eigenvalue floor, multiplied by max(largest eigenvalue, 1).
 _EIG_FLOOR_REL = 1e-12
 
 
 def _eigh_sqrtm(m: jax.Array) -> jax.Array:
-    """``sqrtm(M)`` for symmetric PSD ``M`` via eigendecomposition (batched, differentiable)."""
+    """``sqrtm(M)`` for symmetric PSD ``M``; batched, eigenvalues floored."""
     d, u = jnp.linalg.eigh(m)
     d_max = jnp.max(d, axis=-1, keepdims=True)
     floor = _EIG_FLOOR_REL * jnp.maximum(d_max, 1.0)
@@ -61,7 +36,7 @@ def _eigh_sqrtm(m: jax.Array) -> jax.Array:
 
 
 def _eigh_inv_sqrtm(m: jax.Array) -> jax.Array:
-    """``inv(sqrtm(M))`` for symmetric PSD ``M``; the eigenvalue floor guards 1/0 and NaNs."""
+    """``inv(sqrtm(M))`` for symmetric PSD ``M``; batched, eigenvalues floored."""
     d, u = jnp.linalg.eigh(m)
     d_max = jnp.max(d, axis=-1, keepdims=True)
     floor = _EIG_FLOOR_REL * jnp.maximum(d_max, 1.0)
@@ -71,13 +46,10 @@ def _eigh_inv_sqrtm(m: jax.Array) -> jax.Array:
 
 
 def _safe_g(d: jax.Array) -> jax.Array:
-    """The H-L ``g(d) = sign(d-1)·sqrt(2(d - log d - 1))`` transform.
+    """``g(d) = sign(d - 1) sqrt(2 (d - ln d - 1))`` with finite gradients.
 
-    ``g(1) = 0`` analytically. Two autodiff snags are handled: ``log(d)`` for
-    ``d <= 0`` (clip to a tiny positive floor) and ``sqrt(0)`` at ``d == 1``
-    (gradient ``+inf``, ``0·inf = NaN``) — the argument is replaced by ``1.0``
-    inside ``where`` *before* the sqrt, then the output masked back to ``0``, so
-    ``jax.grad`` returns finite cotangents at the zero.
+    ``d`` is floored before the log. The square-root argument is replaced by 1 where it is 0, so
+    that the cotangent at ``d = 1`` is finite; autodiff gives 0 there, the analytic ``g'(1)`` is 1.
     """
     d_pos = jnp.maximum(d, _EIG_FLOOR_REL)
     arg = 2.0 * (d_pos - jnp.log(d_pos) - 1.0)
@@ -88,10 +60,10 @@ def _safe_g(d: jax.Array) -> jax.Array:
 
 
 def _per_bin_xg(c_l_b: jax.Array, c_l_hat_b: jax.Array, c_fl_12_b: jax.Array) -> jax.Array:
-    """Per-bin ``X_b`` from the H-L recipe (one ``(M, M)`` bin).
+    """``X_b`` for one ``(M, M)`` bin.
 
-    ``R = inv(sqrtm(C_l))``; ``[U, Λ] = eigh(R C_l_hat R)``;
-    ``X = C_fl_12 · U · diag(g(Λ)) · U.T · C_fl_12``.
+    ``R = C_l^(-1/2)``, ``R C_hat R = U diag(lambda) U^T``,
+    ``X = C_f^(1/2) U diag(g(lambda)) U^T C_f^(1/2)``.
     """
     r = _eigh_inv_sqrtm(c_l_b)
     m = r @ c_l_hat_b @ r
@@ -108,9 +80,9 @@ def _hl_xg_vector(
     c_l_hat: jax.Array,
     c_l: jax.Array,
 ) -> jax.Array:
-    """The flat H-L residual ``X_g`` ``(n_data,)`` in augr ``spec``-slowest order.
+    """Flat residual ``X_g`` ``(n_data,)``, spectrum slowest and bin fastest.
 
-    ``c_l_hat`` / ``c_l`` / ``c_fl_12`` are ``(n_field, n_field, n_bins)``.
+    ``c_l_hat``, ``c_l`` and ``c_fl_12`` are ``(n_field, n_field, n_bins)``.
     """
     c_l_t = jnp.moveaxis(c_l, 2, 0)
     c_l_hat_t = jnp.moveaxis(c_l_hat, 2, 0)
@@ -127,23 +99,22 @@ def hamimeche_lewis_likelihood(
     c_l_hat: jax.Array,
     c_l: jax.Array,
 ) -> jax.Array:
-    """Scalar H-L log-likelihood ``-½ X_gᵀ M_f^{-1} X_g``.
+    """Scalar log-likelihood ``-1/2 X_g^T M_f^-1 X_g``.
 
-    ``m_f_inv`` is the dense ``(n_data, n_data)`` fiducial bandpower-covariance
-    inverse (ordering matching ``layout`` / ``SignalModel.data_vector``);
-    ``c_fl_12[...,b]`` the per-bin ``sqrtm`` of the fiducial signal+noise
-    covariance; ``c_l_hat`` / ``c_l`` the per-bin data / model signal+noise
-    matrices ``(n_field, n_field, n_bins)``.
+    ``m_f_inv`` is the dense ``(n_data, n_data)`` inverse of the fiducial bandpower covariance,
+    ordered as ``SignalModel.data_vector``. ``c_fl_12`` is the per-bin matrix square root of the
+    fiducial signal + noise; ``c_l_hat`` and ``c_l`` are the data and model signal + noise matrices.
+    All three are ``(n_field, n_field, n_bins)``. Does not check that ``c_l`` is positive definite;
+    :meth:`HLLikelihood.log_prob` does.
     """
     x_g = _hl_xg_vector(c_fl_12, layout, c_l_hat, c_l)
     return -0.5 * x_g @ m_f_inv @ x_g
 
 
 def _dense_cov_inv(cov: jax.Array) -> jax.Array:
-    """Symmetrised dense inverse, computed on host (numpy) then moved to device.
+    """Dense inverse computed on the host and symmetrized.
 
-    Cross-vendor BLAS ``inv`` leaks asymmetry at ~1e-7; symmetrise so the
-    downstream quadratic forms are platform-stable.
+    BLAS ``inv`` leaves an asymmetry of order 1e-7 that differs between platforms.
     """
     inv_np = np.linalg.inv(np.asarray(cov))
     return jnp.asarray(0.5 * (inv_np + inv_np.T))
@@ -152,20 +123,14 @@ def _dense_cov_inv(cov: jax.Array) -> jax.Array:
 class HLLikelihood(eqx.Module):
     """Hamimeche-Lewis :class:`~augr.likelihood.protocols.Likelihood` over augr bandpowers.
 
-    Built once at the fiducial via :meth:`from_forecast`, which sources the
-    dense ``M_f`` from ``covariance.bandpower_covariance_full`` and the per-bin
-    fiducial signal+noise matrices from ``covariance._build_M`` /
-    ``_build_M_signal``. The noise is held at its fiducial value and added to the
-    parameter-dependent model signal each call (mirroring the MATLAB
-    ``like_hl(model, data, noise_bias, prep)`` convention).
-
-    For a *forecast* the "data" is Asimov — the model at the fiducial — so
-    ``log_prob`` peaks (=0) at the fiducial parameters.
+    Build it with :meth:`from_forecast` or :meth:`from_external`. The noise stays at its fiducial
+    value and is added to the model signal on each call. The data are the fiducial signal + noise
+    (Asimov), so ``log_prob`` peaks at 0 at the fiducial parameters.
     """
 
     m_f_inv: jax.Array  # (n_data, n_data)
     c_fl_12: jax.Array  # (n_field, n_field, n_bins)
-    data_matrices: jax.Array  # (n_field, n_field, n_bins) Ĉ = fiducial S+N (Asimov)
+    data_matrices: jax.Array  # (n_field, n_field, n_bins) fiducial S + N
     noise_matrices: jax.Array  # (n_field, n_field, n_bins) fiducial N (added to model)
     layout: SpectrumLayout = eqx.field(static=True)
 
@@ -173,15 +138,16 @@ class HLLikelihood(eqx.Module):
         return prediction.as_bin_matrices() + self.noise_matrices
 
     def residual_vector(self, prediction: BinnedSpectra) -> jax.Array:
-        """The flat H-L residual ``X_g`` for this prediction (=0 at the fiducial)."""
+        """Flat residual ``X_g`` ``(n_data,)``; 0 at the fiducial."""
         return _hl_xg_vector(
             self.c_fl_12, self.layout, self.data_matrices, self._model_matrices(prediction)
         )
 
     def log_prob(self, prediction: BinnedSpectra) -> jax.Array:
-        """``-X_gᵀ M_f⁻¹ X_g / 2``; ``-inf`` where the model matrix of any bin is not
-        positive definite, where HL is undefined. (:func:`_safe_g` keeps the residual finite
-        there, which would leave a plateau that a sampler can get stuck on.)"""
+        """``-1/2 X_g^T M_f^-1 X_g``, or ``-inf`` if any model matrix is not positive definite.
+
+        :func:`_safe_g` stays finite there, which would leave a plateau that traps a sampler.
+        """
         x_g = self.residual_vector(prediction)
         c_l = jnp.moveaxis(self._model_matrices(prediction), 2, 0)
         defined = jnp.all(jnp.linalg.eigvalsh(jax.lax.stop_gradient(c_l)) > 0.0)
@@ -194,9 +160,10 @@ class HLLikelihood(eqx.Module):
         instrument,
         fiducial_params: jax.Array,
     ) -> HLLikelihood:
-        """Build the Asimov HL likelihood at ``fiducial_params`` (flat, in ``parameter_names`` order)."""
-        # Private covariance builders are the plan-sanctioned reuse points for
-        # the per-bin S+N matrices and the dense M_f (see plan "Reuse points").
+        """Build from the analytic Knox covariance at ``fiducial_params``.
+
+        ``fiducial_params`` is the flat vector in ``signal_model.parameter_names`` order.
+        """
         from augr.covariance import (
             _build_M,
             _build_M_signal,
@@ -204,7 +171,7 @@ class HLLikelihood(eqx.Module):
         )
 
         fid = jnp.asarray(fiducial_params)
-        m_signal = _build_M_signal(signal_model, fid)  # (M, M, n_bins) signal-only S
+        m_signal = _build_M_signal(signal_model, fid)  # (M, M, n_bins) S
         m_full = _build_M(signal_model, instrument, fid)  # (M, M, n_bins) S + N
         noise = m_full - m_signal
         c_fl_12 = jnp.moveaxis(_eigh_sqrtm(jnp.moveaxis(m_full, 2, 0)), 0, 2)
@@ -226,32 +193,19 @@ class HLLikelihood(eqx.Module):
         total_bandpower: jax.Array,
         covariance: jax.Array,
     ) -> HLLikelihood:
-        """Build the Asimov HL likelihood from external MC bandpowers + covariance.
+        """Build from Monte-Carlo bandpowers and their covariance.
 
-        Mirrors :meth:`from_forecast` but sources the total (signal + noise +
-        residual) fiducial bandpower and the dense ``M_f`` from precomputed
-        Monte-Carlo outputs (e.g. ``augr.spectrum_stages.CutskyMC.mean_bandpower``
-        / ``.covariance``) rather than the analytic Knox builders.
-
-        The HL "data" ``Ĉ`` is the total Asimov bandpower ``total_bandpower``; the
-        fiducial noise floor is recovered as ``N_b = total - data_vector(fid)``.
-        This relies on the masked-Wiener debias *not* subtracting a noise bias, so
-        ``mean_bandpower`` is the total signal + noise + residual (see
-        ``augr.masking.debias_bandpower``). The model each call is
-        ``data_vector(theta) + N_b``, so at the fiducial ``model = total`` and the
-        HL residual ``X_g`` vanishes — the likelihood peaks at the fiducial by
-        construction, with **no change to the forward model**.
-
-        ``total_bandpower`` is the flat ``(n_data,)`` data vector in
-        ``signal_model.freq_pairs`` order (``n_data = n_bins`` for a single cleaned
-        field); ``covariance`` is the matching ``(n_data, n_data)`` bandpower
-        covariance.
+        ``total_bandpower`` is the flat ``(n_data,)`` fiducial bandpower in
+        ``signal_model.freq_pairs`` order and must be the total, signal + noise + residual, with no
+        noise bias subtracted (as in ``augr.spectrum_stages.CutskyMC.mean_bandpower``). The noise
+        floor is ``N_b = total_bandpower - data_vector(fid)``, so the likelihood peaks at the
+        fiducial. ``covariance`` is the matching ``(n_data, n_data)`` bandpower covariance.
         """
         fid = jnp.asarray(fiducial_params)
         total = jnp.asarray(total_bandpower)
         layout = SpectrumLayout.from_freq_pairs(signal_model.freq_pairs, signal_model.n_bins)
         noise_vec = total - signal_model.data_vector(fid)
-        data_matrices = spectra_to_matrices(total, layout)  # (M, M, n_bins): Ĉ = total S+N
+        data_matrices = spectra_to_matrices(total, layout)
         noise_matrices = spectra_to_matrices(noise_vec, layout)
         c_fl_12 = jnp.moveaxis(_eigh_sqrtm(jnp.moveaxis(data_matrices, 2, 0)), 0, 2)
         m_f_inv = _dense_cov_inv(jnp.asarray(covariance))

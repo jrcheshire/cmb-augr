@@ -1,27 +1,15 @@
-"""sbc.py -- simulation-based calibration / frequentist coverage of a sigma(r) interval.
+"""Simulation-based calibration: coverage of the r credible interval.
 
-The reusable core shared by the coverage drivers (``scripts/validate_hl_coverage*.py``).
-Given the real augr Gaussian + Hamimeche-Lewis likelihood objects built at a fiducial, a
-grid over ``r`` that marginalizes the ``A_lens`` / ``A_res`` nuisances against Gaussian
-priors, and an iterable of TOTAL-bandpower data realizations, it computes, per realization,
-the probability-integral transform ``PIT = F_post(r_true)`` and the frequentist coverage
-of the credible interval (two-sided central + one-sided upper limit).
+For each data realization of the total bandpower, the marginal posterior of ``r`` is evaluated on
+a grid for the Gaussian and Hamimeche-Lewis likelihoods, and the probability-integral transform
+``PIT = F_post(r_true)`` is recorded. For a calibrated interval ``PIT ~ Uniform(0, 1)``. The
+two-sided coverage at level ``L`` is the fraction with ``|PIT - 0.5| <= L/2``, and the one-sided
+upper-limit coverage at level ``u`` is the fraction with ``PIT <= u``. Both likelihoods see the
+same realizations, so their difference has less Monte-Carlo noise than either value.
 
-A calibrated interval has ``PIT ~ Uniform(0, 1)``; two-sided central-``L`` coverage =
-fraction with ``|PIT - 0.5| <= L/2``; one-sided upper-limit coverage at level ``u`` =
-fraction with ``PIT <= u``. The CRN-paired Gaussian-vs-HL difference is the clean statistic.
-
-The two drivers differ only in how the data realizations are produced -- the analytic
-``validate_hl_coverage.py`` draws them from an exact scaled-chi^2 oracle, the MC
-``validate_hl_coverage_mc.py`` takes them from a real cut-sky masked-Wiener ensemble -- and
-in how the likelihood prep (covariance, fiducial bandpower, residual template) is sourced.
-Everything common lives here.
-
-The single-cleaned-BB model is **linear** in ``(r, A_lens, A_res)`` (no foreground-index
-banana), so the prediction over the ``(r, A_lens, A_res)`` grid is one tensor contraction
-of three fixed basis spectra -- precomputed once, trial-independent.
-
-Dependency-light: numpy + jax + equinox only (no ``[sampling]`` extra).
+The single-cleaned-map model is linear in ``(r, A_lens, A_res)``, so the prediction grid is built
+once from fixed basis spectra. Drivers: ``scripts/validate_hl_coverage.py`` (analytic chi^2 draws)
+and ``scripts/validate_hl_coverage_mc.py`` (cut-sky simulations).
 """
 
 from __future__ import annotations
@@ -41,13 +29,13 @@ from augr.signal import flatten_params
 
 
 def _cumtrapz(y, x):
-    """Cumulative trapezoid with a leading 0 (same length as ``x``); numpy."""
+    """Cumulative trapezoid integral with a leading 0, same length as ``x``."""
     seg = 0.5 * (y[1:] + y[:-1]) * np.diff(x)
     return np.concatenate([[0.0], np.cumsum(seg)])
 
 
 def mode_counts(bin_edges, f_sky):
-    """nu_b = sum_{l in [lo, hi]} (2l + 1) * f_sky for each (lo, hi) bin (single field)."""
+    """Modes per bin, ``f_sky sum_{l=lo}^{hi} (2l + 1)``, for inclusive ``(lo, hi)`` bins."""
     return np.array([f_sky * np.sum(2.0 * np.arange(lo, hi + 1) + 1.0) for (lo, hi) in bin_edges])
 
 
@@ -59,7 +47,7 @@ def data_vector_at(signal_model, names, r, a_lens, a_res):
 
 
 def linear_basis(signal_model, names):
-    """The linear-model basis ``(base, t_r, t_L, t_res)`` (model = base + r t_r + A_lens t_L + A_res t_res)."""
+    """``(base, t_r, t_L, t_res)`` with model ``= base + r t_r + A_lens t_L + A_res t_res``."""
     base = data_vector_at(signal_model, names, 0.0, 0.0, 0.0)
     t_r = data_vector_at(signal_model, names, 1.0, 0.0, 0.0) - base
     t_l = data_vector_at(signal_model, names, 0.0, 1.0, 0.0) - base
@@ -69,10 +57,9 @@ def linear_basis(signal_model, names):
 
 @dataclass(frozen=True)
 class NuisanceGrid:
-    """Marginalization grid + Gaussian log-priors over ``(A_lens, A_res)``.
+    """Marginalization grid and Gaussian log-priors over ``(A_lens, A_res)``.
 
-    A nuisance not in ``floated`` collapses to a single grid point at its fiducial 1.0, so
-    the downstream ``logsumexp`` over its axis is a no-op (conditional case).
+    A parameter that is not floated has a single grid point at its fiducial value 1.
     """
 
     al_axis: np.ndarray  # (n_al,)
@@ -81,14 +68,21 @@ class NuisanceGrid:
 
     @property
     def n_al(self) -> int:
+        """Number of ``A_lens`` grid points."""
         return int(self.al_axis.size)
 
     @property
     def n_ar(self) -> int:
+        """Number of ``A_res`` grid points."""
         return int(self.ares_axis.size)
 
     @classmethod
     def build(cls, *, floated, prior_sig, n_nuis_grid, n_sigma_nuis) -> NuisanceGrid:
+        """Build the grid over ``1 +/- n_sigma_nuis * prior_sig[name]``.
+
+        ``floated`` names the parameters to marginalize over, from ``"A_lens"`` and ``"A_res"``;
+        ``prior_sig`` holds their 1-sigma prior widths.
+        """
         def axis(name):
             if name in floated:
                 s = prior_sig[name]
@@ -104,7 +98,7 @@ class NuisanceGrid:
 
 
 def build_pred_grid(base, t_r, t_l, t_res, *, r_grid, al_axis, ares_axis):
-    """Linear prediction grid flattened to ``(n_grid * n_al * n_ar, n_bins)`` (trial-independent)."""
+    """Linear predictions flattened to ``(n_grid * n_al * n_ar, n_bins)``, r slowest."""
     nnn = (None, None, None, slice(None))
     pred = (
         base[nnn]
@@ -116,10 +110,9 @@ def build_pred_grid(base, t_r, t_l, t_res, *, r_grid, al_axis, ares_axis):
 
 
 def marginal_sigma_r(*, t_r, t_l, t_res, cov_diag, floated, prior_sig) -> float:
-    """Fisher marginal sigma(r) over (r + floated nuisances) on a diagonal covariance.
+    """Fisher sigma(r) marginalized over the floated nuisances, for a diagonal covariance.
 
-    Used only to size the r-grid; the diagonal cov is the analytic Knox diagonal or
-    ``diag(MC covariance)``.
+    ``cov_diag`` is ``(n_bins,)``. Use it to size the r grid; it ignores bin correlations.
     """
     cov_diag = np.asarray(cov_diag)
     cols, prior_diag = [t_r], [0.0]
@@ -137,14 +130,13 @@ def marginal_sigma_r(*, t_r, t_l, t_res, cov_diag, floated, prior_sig) -> float:
 def make_marginal_logpost(
     *, gauss0, hl0, noise_floor, layout, pred_flat, logprior_grid, n_grid, n_al, n_ar
 ) -> Callable[[jax.Array], jax.Array]:
-    """Return a JITted ``trial_core(realization_total) -> (n_grid, 2)`` marginal r log-posterior.
+    """Return a jitted ``total (n_bins,) -> (n_grid, 2)`` marginal log-posterior of r.
 
-    ``realization_total`` is the TOTAL bandpower ``(n_bins,)`` (S + N + residual). The
-    realization is swapped into the pre-built likelihoods via ``eqx.tree_at`` -- the Gaussian
-    works on the noise-debiased signal estimate (``data = total - noise_floor``, matching its
-    signal-only mean), HL on the total (``data_matrices``). The marginal over the
-    ``(A_lens, A_res)`` grid is ``logsumexp`` against the Gaussian priors. Columns are
-    ``[Gaussian, HL]``.
+    Columns are ``[Gaussian, HL]``, unnormalized. The input is the total bandpower, signal + noise +
+    residual. ``gauss0`` and ``hl0`` are pre-built likelihoods whose data are replaced per
+    realization: the Gaussian gets ``total - noise_floor``, because its mean is signal only, and the
+    Hamimeche-Lewis likelihood gets the total. ``pred_flat`` comes from :func:`build_pred_grid` and
+    ``logprior_grid`` from :class:`NuisanceGrid`.
     """
     n_b_j = jnp.asarray(noise_floor)
 
@@ -165,8 +157,9 @@ def make_marginal_logpost(
 
 @dataclass(frozen=True)
 class CoverageResult:
+    """PIT values from :func:`run_coverage`, keyed by likelihood label."""
     pit: dict[str, np.ndarray]  # {label: (n_trials,)}
-    edge_hits: dict[str, int]  # grid-edge PIT pile-up counts per label
+    edge_hits: dict[str, int]  # number of PITs at the grid edge, per label
     r_grid: np.ndarray
     n_trials: int
     labels: tuple[str, ...]
@@ -182,9 +175,13 @@ def run_coverage(
     labels: tuple[str, ...] = ("gauss", "hl"),
     edge_tol: float = 1e-6,
 ) -> CoverageResult:
-    """The PIT loop: for each realization, normalize the marginal r log-post to a CDF and
-    record ``PIT = F_post(r_true)``. ``realizations`` is any iterable of ``(n_bins,)`` totals
-    (analytic chi^2 draws or real MC test bandpowers)."""
+    """Compute ``PIT = F_post(r_true)`` for each realization.
+
+    ``marginal_logpost`` comes from :func:`make_marginal_logpost`, built on the same ``r_grid``.
+    ``realizations`` must yield at least ``n_trials`` total bandpowers ``(n_bins,)``; ``labels``
+    name the columns. ``edge_hits`` counts PITs within ``edge_tol`` of 0 or 1; many of them mean
+    that the r grid is too narrow.
+    """
     pit = {tag: np.empty(n_trials) for tag in labels}
     edge_hits = {tag: 0 for tag in labels}
     for i, real in enumerate(realizations):
@@ -204,7 +201,7 @@ def run_coverage(
 
 
 def coverage_table(result: CoverageResult, *, levels=(0.68, 0.95), upper_level=0.95):
-    """Rows ``[(label, {tag: (coverage, mc_err)})]``: two-sided central + one-sided UL."""
+    """Rows ``(label, {tag: (coverage, mc_error)})``: central intervals, upper limit."""
     n = result.n_trials
 
     def mc_err(p):
@@ -220,7 +217,7 @@ def coverage_table(result: CoverageResult, *, levels=(0.68, 0.95), upper_level=0
 
 
 def print_coverage_table(rows, *, header=("Gaussian", "HL"), keys=("gauss", "hl")):
-    """Print the coverage table block (header + rule + rows), shared by both drivers."""
+    """Print the rows of :func:`coverage_table` for the two ``keys``."""
     print(f"\n  {'quantity':>26} | {header[0]:>17} | {header[1]:>17}")
     print(f"  {'-' * 26}-+-{'-' * 17}-+-{'-' * 17}")
     for label, cov in rows:
@@ -230,7 +227,7 @@ def print_coverage_table(rows, *, header=("Gaussian", "HL"), keys=("gauss", "hl"
 
 
 def make_coverage_plot(path, result: CoverageResult, *, title: str | None = None):
-    """Two-panel coverage-curve + PIT-histogram figure (optional suptitle)."""
+    """Save coverage curves and PIT histograms; needs labels ``gauss`` and ``hl``."""
     import matplotlib
 
     matplotlib.use("Agg")

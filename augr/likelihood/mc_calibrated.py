@@ -1,38 +1,13 @@
-"""mc_calibrated.py — a KS calibration of the cleaned-bandpower ensemble + a
-moment-matched offset-lognormal cross-check likelihood.
+"""Test of the bandpower distribution, and a likelihood calibrated to the ensemble.
 
-The analytic Hamimeche-Lewis likelihood (:mod:`augr.likelihood.hl`) assumes the
-per-bin bandpower estimator is a scaled chi-squared (offset by the noise) — the
-right low-mode-count shape *if* the cleaned bandpowers actually follow it. After
-masked-Wiener component separation that is an assumption, not a theorem: the
-mask-mode coupling and E->B leakage can distort the per-bin distribution. So
-rather than assume HL is adequate, this module **tests** it.
+The Hamimeche-Lewis likelihood assumes each bandpower is a scaled chi^2. Mask coupling and E->B
+leakage after component separation can break that. :func:`bandpower_ks` tests a Monte-Carlo
+ensemble against the Gaussian and scaled-chi^2 forms and recommends a likelihood.
+:class:`MCCalibratedLikelihood` is an offset-lognormal (Bond, Jaffe & Knox 2000) matched to the
+ensemble mean and covariance, for use when both forms are rejected.
 
-:func:`bandpower_ks` runs a per-bin Kolmogorov-Smirnov test of the Monte-Carlo
-debiased-bandpower ensemble (``CutskyMC.debiased_bandpowers``) against (a) the
-Gaussian ``N(mean_b, var_b)`` that the Knox/Fisher path assumes and (b) the
-scaled-chi-squared ``(mean_b / nu_b) * chi2_{nu_b}`` with ``nu_b = 2 mean_b^2 /
-var_b`` effective modes that the HL likelihood implies. Whichever has the smaller
-KS statistic per bin is the better-calibrated form; the low-ell (reionization
-bump) bins are where it matters for sigma(r). This is the *decider* for whether
-the analytic HL headline is adequate or the MC-calibrated form is needed
-(cf. the "show the PDF / run a KS test, don't compare means-vs-error-bar"
-discipline).
-
-:class:`MCCalibratedLikelihood` is the lightweight cross-check it decides on: a
-moment-matched per-bin offset-lognormal (Bond, Jaffe & Knox 2000) built directly
-from the ensemble's mean + covariance, with the noise floor as the offset. It is
-a genuine non-Gaussian likelihood (asymmetric in ``C_b``) but, unlike analytic
-HL, calibrated to the realized ensemble rather than the chi-squared idealization.
-It is *single-field* only (one cleaned BB map): the log transform of a per-bin
-cross-spectrum matrix is ill-defined for ``n_field > 1``.
-
-``mean_bandpower`` is the **total** debiased bandpower ``S + N + residual`` (the
-masked-Wiener debias does not subtract a noise bias — see
-``augr.masking.debias_bandpower``), so the debiased ensemble is the total
-bandpower and the chi-squared / lognormal reference needs no separate offset for
-the *distributional* (KS) test; the noise offset only enters the *likelihood*,
-where the model signal varies while the noise floor is held fixed.
+Both take total debiased bandpowers, signal + noise + residual, with no noise bias subtracted
+(see :func:`augr.masking.debias_bandpower`).
 """
 
 from __future__ import annotations
@@ -46,23 +21,20 @@ from augr.likelihood.hl import _dense_cov_inv
 from augr.likelihood.ordering import SpectrumLayout
 from augr.likelihood.protocols import BinnedSpectra
 
-# Floor on the model total inside the log: keeps log_prob + its gradient finite
-# if a sampler step pushes the modelled total bandpower non-positive (well away
-# from the bulk, where the model total = signal + noise floor is comfortably
-# positive). Mirrors the differentiate-through-floor pattern in hl._safe_g.
+# Keeps log_prob and its gradient finite where the model total is not positive.
 _LOG_FLOOR = 1e-30
 
-# The chi^2/HL shape counts as a *materially* better description of the bump only
-# when its summed KS statistic is at least this much smaller than the Gaussian's.
-# At high effective mode count the two shapes coincide (chi^2 -> Gaussian) and the
-# per-bin KS difference is pure draw noise (measured ratio 0.89-1.26 on Gaussian
-# ensembles vs 0.48 on a genuinely chi^2 ensemble), so the margin stops an unlucky
-# bin from escalating the verdict away from "gaussian".
+# chi^2 counts as clearly better when its summed KS statistic is below this fraction of the
+# Gaussian's. At high mode count the two forms coincide and the ratio scatters about 1 (measured
+# 0.89-1.26 on Gaussian ensembles, 0.48 on a chi^2 ensemble).
 _HL_BETTER_MARGIN = 0.7
 
 
 def bandpower_ks(ensemble, mean, cov, *, alpha: float = 0.05, n_bump_bins: int = 3) -> dict:
-    """Per-bin KS calibration of the cleaned-bandpower ensemble (Gaussian vs HL chi^2).
+    """Kolmogorov-Smirnov test of each bandpower against a Gaussian and a scaled chi^2.
+
+    The references are ``N(mean_b, var_b)`` and ``(mean_b / nu_b) chi^2_{nu_b}`` with
+    ``nu_b = 2 mean_b^2 / var_b``. Both use the ensemble's own moments, so p-values are approximate.
 
     Parameters
     ----------
@@ -71,33 +43,21 @@ def bandpower_ks(ensemble, mean, cov, *, alpha: float = 0.05, n_bump_bins: int =
     mean
         ``(n_bins,)`` ensemble-mean total bandpower (``CutskyMC.mean_bandpower``).
     cov
-        ``(n_bins, n_bins)`` bandpower covariance; only its diagonal (per-bin
-        variance) is used for the marginal KS tests.
+        ``(n_bins, n_bins)`` bandpower covariance; only the diagonal is used.
     alpha
-        Rejection level for the bump-band verdict (default 0.05), Bonferroni-corrected
-        to ``alpha / n_bump_bins`` so a single noisy bin cannot flip the headline.
+        Rejection level for the low-ell verdict, Bonferroni-corrected to ``alpha / n_bump_bins``.
     n_bump_bins
-        How many lowest-ell bins count as the reionization-bump band for the
-        headline verdict (default 3): these are the low-mode-count bins where the
-        non-Gaussian widening lives and where the HL-vs-Gaussian choice moves
-        sigma(r).
+        Number of lowest-ell bins (the reionization bump) that decide the verdict.
 
     Returns
     -------
-    dict with per-bin arrays ``ks_gauss`` / ``p_gauss`` / ``ks_chi2`` / ``p_chi2``
-    / ``nu_eff`` / ``hl_preferred`` (chi^2 KS < Gaussian KS), the bump-band
-    summaries, and a ``recommend`` string in ``{"gaussian", "hl",
-    "mc_calibrated"}``:
+    dict with per-bin arrays ``ks_gauss``, ``p_gauss``, ``ks_chi2``, ``p_chi2``, ``nu_eff`` and
+    ``hl_preferred`` (chi^2 KS below Gaussian KS), summaries over the low-ell bins, and
+    ``recommend``:
 
-    * ``"gaussian"`` — the Gaussian is *not* rejected in the bump band, or the
-      chi^2/HL form is no better there (high effective mode count): the
-      non-Gaussian widening is negligible and Knox/Fisher suffices.
-    * ``"hl"`` — the Gaussian is rejected, the chi^2/HL form is materially better
-      *and* survives (not rejected) in the bump band: the analytic HL headline is
-      the right call.
-    * ``"mc_calibrated"`` — the Gaussian is rejected, chi^2/HL is the better shape
-      but is *also* rejected in the bump band: the idealized HL shape is
-      inadequate, prefer the ensemble-calibrated :class:`MCCalibratedLikelihood`.
+    * ``"gaussian"``: the Gaussian is not rejected, or chi^2 is not clearly better.
+    * ``"hl"``: the Gaussian is rejected, and chi^2 is clearly better and not rejected.
+    * ``"mc_calibrated"``: chi^2 is clearly better, but both are rejected.
     """
     from scipy import stats
 
@@ -121,9 +81,7 @@ def bandpower_ks(ensemble, mean, cov, *, alpha: float = 0.05, n_bump_bins: int =
         sd = np.sqrt(var[b]) if var[b] > 0 else np.nan
         if np.isfinite(sd) and sd > 0:
             ks_gauss[b], p_gauss[b] = stats.kstest(ens[:, b], "norm", args=(m[b], sd))
-        # Scaled chi^2 with nu_b effective modes: mean m_b, var 2 m_b^2 / nu_b, so
-        # nu_b = 2 m_b^2 / var_b and scale = m_b / nu_b. The debiased ensemble is the
-        # total bandpower (debias does not subtract noise), so no loc offset.
+        # No loc offset: the bandpowers are totals, noise included.
         if var[b] > 0 and m[b] > 0:
             nu_b = 2.0 * m[b] ** 2 / var[b]
             nu_eff[b] = nu_b
@@ -132,26 +90,18 @@ def bandpower_ks(ensemble, mean, cov, *, alpha: float = 0.05, n_bump_bins: int =
     hl_preferred = ks_chi2 < ks_gauss
     n_bump = min(n_bump_bins, n_bins)
     bump = slice(0, n_bump)
-    # Bonferroni-correct the bump-band rejection so a single noisy bin can't flip the
-    # headline verdict (3 bump bins => a true-Gaussian ensemble rejects ~14% of the
-    # time at a naive per-bin alpha=0.05; alpha/n_bump protects against that).
     alpha_bump = alpha / max(n_bump, 1)
     gauss_rejected_bump = bool(np.nanmin(p_gauss[bump]) < alpha_bump)
     chi2_rejected_bump = bool(np.nanmin(p_chi2[bump]) < alpha_bump)
-    # chi^2/HL must be the materially-better description of the bump (clearly smaller
-    # summed KS) to escalate beyond Gaussian -- otherwise the two shapes coincide.
     sum_ks_gauss = float(np.nansum(ks_gauss[bump]))
     sum_ks_chi2 = float(np.nansum(ks_chi2[bump]))
     hl_better_bump = sum_ks_chi2 < _HL_BETTER_MARGIN * sum_ks_gauss
 
     if not (gauss_rejected_bump and hl_better_bump):
-        # Gaussian is adequate at the bump (or chi^2 is no better) -> Gaussian headline.
         recommend = "gaussian"
     elif chi2_rejected_bump:
-        # Both idealized forms fail -> use the ensemble-calibrated form.
         recommend = "mc_calibrated"
     else:
-        # Gaussian rejected, chi^2/HL is materially better and survives -> analytic HL.
         recommend = "hl"
 
     return {
@@ -174,36 +124,28 @@ def bandpower_ks(ensemble, mean, cov, *, alpha: float = 0.05, n_bump_bins: int =
 
 
 class MCCalibratedLikelihood(eqx.Module):
-    """Moment-matched per-bin offset-lognormal (BJK00) over a single cleaned BB map.
+    """Offset-lognormal likelihood matched to the ensemble, for a single cleaned field.
 
-    The Bond-Jaffe-Knox 2000 offset-lognormal: ``z_b = ln(C_b^total) `` is treated
-    as Gaussian, so the log-likelihood is a quadratic form in
-    ``z_b = ln(mean_b) - ln(model_total_b)`` with the log-space covariance
-    ``Sigma_z = diag(1/mean) Sigma diag(1/mean)`` (the delta-method covariance of
-    ``ln C`` at the fiducial). ``model_total_b = data_vector(theta)_b + N_b`` adds
-    the held-fixed noise floor to the modelled signal, exactly as
-    :class:`~augr.likelihood.hl.HLLikelihood` does, so at the fiducial
-    ``model_total = mean`` and ``z = 0`` — the likelihood peaks at the fiducial.
-
-    Unlike the analytic HL (which assumes a scaled chi^2 per bin), this is
-    calibrated to the realized ensemble's mean + covariance; it is the cross-check
-    that :func:`bandpower_ks` promotes to the headline only when the chi^2/HL form
-    is rejected. Single-field only (``n_field == 1``): ``ln`` of a cross-spectrum
-    matrix is ill-defined.
+    Gaussian in ``z_b = ln(mean_b) - ln(data_vector(theta)_b + N_b)`` with the log-space covariance
+    ``Sigma_z = diag(1/mean) Sigma diag(1/mean)``. The noise floor ``N_b`` is held fixed, so the
+    likelihood peaks at the fiducial. Requires ``n_field == 1``: the log of a cross-spectrum is
+    undefined where it is negative.
     """
 
-    mean: jax.Array  # (n_bins,) total Asimov bandpower
-    noise: jax.Array  # (n_bins,) fiducial noise floor N_b (offset added to the model)
+    mean: jax.Array  # (n_bins,) total fiducial bandpower
+    noise: jax.Array  # (n_bins,) fiducial noise floor N_b, added to the model
     cov_z_inv: jax.Array  # (n_bins, n_bins) inverse log-space covariance
-    log_mean: jax.Array  # (n_bins,) ln(mean), precomputed
+    log_mean: jax.Array  # (n_bins,) ln(mean)
     layout: SpectrumLayout = eqx.field(static=True)
 
     def residual_vector(self, prediction: BinnedSpectra) -> jax.Array:
+        """``z_b``, shape ``(n_bins,)``; 0 at the fiducial."""
         model_total = prediction.as_vector() + self.noise
         model_total = jnp.maximum(model_total, _LOG_FLOOR)
         return self.log_mean - jnp.log(model_total)
 
     def log_prob(self, prediction: BinnedSpectra) -> jax.Array:
+        """Scalar log-likelihood, up to a constant."""
         z = self.residual_vector(prediction)
         return -0.5 * z @ self.cov_z_inv @ z
 
@@ -215,11 +157,11 @@ class MCCalibratedLikelihood(eqx.Module):
         total_bandpower: jax.Array,
         covariance: jax.Array,
     ) -> MCCalibratedLikelihood:
-        """Build from external MC outputs (``CutskyMC.mean_bandpower`` / ``.covariance``).
+        """Build from ``CutskyMC.mean_bandpower`` and ``CutskyMC.covariance``.
 
-        ``total_bandpower`` is the total (S + N + residual) Asimov bandpower
-        ``(n_bins,)``; the noise floor is ``N_b = total - data_vector(fid)``
-        (see module docstring). Raises if the signal model is not single-field.
+        ``total_bandpower`` is the total (signal + noise + residual) fiducial bandpower
+        ``(n_bins,)``, and ``N_b = total_bandpower - data_vector(fid)``. Raises ``ValueError``
+        unless ``n_field == 1``.
         """
         fid = jnp.asarray(fiducial_params)
         total = jnp.asarray(total_bandpower)

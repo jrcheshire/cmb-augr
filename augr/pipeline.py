@@ -1,18 +1,12 @@
-"""pipeline.py — one config-driven driver for the in-house compsep → σ(r) spine.
+"""pipeline.py — config-driven driver: simulated sky → cleaner → spectra → σ(r) and Δr.
 
-The diagnostic/study scripts (``nilc_diagnostics`` / ``cmilc_diagnostics`` /
-``gnilc_diagnostics`` / the JPL aperture sweep) all re-implement the same spine:
-**sim sky → component-separation cleaner → spectra → Fisher σ(r)/Δr**. This
-collapses that spine into a single :func:`run_forecast` taking a frozen
-:class:`ForecastConfig`. The cleaner is a pluggable :class:`augr.cleaning.Cleaner`
-(build one with :func:`augr.cleaning.nilc_cleaner` / ``cmilc_cleaner``); the
-residual-foreground template — the one genuine branch in the spine — is selected
-by :class:`ResidualTemplateSource` (the oracle from the true ``fg_qu`` through the
-cleaner weights, or the data-driven GNILC template).
+:func:`run_forecast` runs one :class:`ForecastConfig`. The cleaner is any
+:class:`augr.cleaning.Cleaner` (``nilc_cleaner`` / ``cmilc_cleaner``),
+:class:`ResidualTemplateSource` selects the residual-foreground template, and
+:class:`SpectrumSource` selects how the bandpower covariance is formed.
 
-The sim path imports :mod:`augr.compsep_sims`, so this driver needs the
-``[compsep]`` extra (ducc0; pysm3 once ``fg_model`` is not ``None``).
-:func:`augr.forecast.forecast_from_spectra` itself stays on the light Fisher path.
+Needs the ``[compsep]`` extra (ducc0, plus pysm3 when ``fg_model`` is not ``None``). To
+forecast from existing spectra without it, call :func:`augr.forecast.forecast_from_spectra`.
 """
 
 from __future__ import annotations
@@ -37,17 +31,12 @@ if TYPE_CHECKING:
 
 
 class SpectrumSource(Enum):
-    """How the post-separation B-mode bandpower covariance is formed.
+    """How the bandpower covariance of the cleaned map is formed.
 
-    ``FULLSKY_SCALAR`` (default) is the in-house full-sky path: cleaned-map spectra via
-    ``alm2cl`` and an analytic Knox covariance with a scalar ``1/f_sky`` correction
-    (:func:`augr.nilc_forecast.nilc_spectra` → ``external_noise_bb``). ``CUTSKY_MC``
-    runs a spin-2 Q/U cleaner over a Monte-Carlo ensemble and estimates the cut-sky
-    ``C_ℓ^{BB}`` with the masked-Wiener filter, so the covariance — including the
-    mask-dependent E→B leakage variance — comes from the sim ensemble
-    (:func:`augr.spectrum_stages.mc_cutsky_bandpowers` → ``external_covariance``).
-    Both share the same residual-foreground template and Fisher Jacobian, so the σ(r)
-    difference isolates what the scalar-``1/f_sky`` approximation costs.
+    ``FULLSKY_SCALAR`` (default): full-sky spectra and an analytic Knox covariance with a scalar
+    ``1/f_sky`` (:func:`augr.nilc_forecast.nilc_spectra`). ``CUTSKY_MC``: the sample covariance
+    of masked-Wiener bandpowers over simulations, including the E→B leakage variance of the mask
+    (:func:`augr.spectrum_stages.mc_cutsky_bandpowers`).
     """
 
     FULLSKY_SCALAR = "fullsky_scalar"
@@ -55,15 +44,12 @@ class SpectrumSource(Enum):
 
 
 class ResidualTemplateSource(Enum):
-    """Where the residual-foreground template ``ΔC_ℓ`` (the ``A_res`` template) comes from.
+    """Source of the residual-foreground template ``ΔC_ℓ`` that ``A_res`` multiplies.
 
-    ``ORACLE`` projects the *true* ``fg_qu`` through the cleaner weights
-    (:attr:`augr.nilc_forecast.NILCSpectra.cl_residual_fg`) — exact, but needs the
-    ground-truth foreground map, so it is a forecasting diagnostic, not a data
-    estimator. ``GNILC`` builds the data-driven
-    :func:`augr.gnilc.gnilc_residual_template` from the total + (CMB+noise)
-    nuisance maps — what a real pipeline can compute. ``nl_post`` (the noise) always
-    comes from the configured cleaner regardless of the template source.
+    ``ORACLE`` projects the true foreground maps through the cleaner weights; a real analysis
+    cannot do this. ``GNILC`` estimates the template from the total maps and the CMB + noise
+    nuisance maps (:func:`augr.gnilc.gnilc_residual_template`). The noise spectrum comes from
+    the configured cleaner in both cases.
     """
 
     ORACLE = "oracle"
@@ -72,12 +58,15 @@ class ResidualTemplateSource(Enum):
 
 @dataclass(frozen=True)
 class ForecastConfig:
-    """Inputs for one :func:`run_forecast` run (sky → cleaner → spectra → forecast).
+    """Inputs of one :func:`run_forecast` run.
 
-    ``cleaner`` is any :class:`augr.cleaning.Cleaner` — typically
-    ``nilc_cleaner(...)`` or ``cmilc_cleaner(freqs, ...)``. ``w_inv`` is the per-band
-    polarization white-noise power [μK²·sr]. ``hit_map`` ``None`` → uniform exposure.
-    The forecast knobs mirror :func:`augr.forecast.forecast_from_spectra`.
+    ``w_inv`` is the per-band polarization white-noise power [μK²·sr]; ``hit_map`` is relative
+    exposure ``(npix,)``, ``None`` → uniform. ``ell_min`` through ``delensed_bb_ells`` are passed
+    to :func:`augr.forecast.forecast_from_spectra`. ``CUTSKY_MC`` ignores
+    ``apply_transfer``, and its covariance keeps full lensing even when ``delensed_bb`` is set.
+
+    ``CUTSKY_MC`` needs ``mask`` and a spin-2 cleaner (``clean_e=True``), and replaces
+    ``f_sky`` by the mean of the mask. ``FULLSKY_SCALAR`` ignores ``mask``.
     """
 
     # sky / instrument
@@ -92,18 +81,14 @@ class ForecastConfig:
     r_in: float = 0.0
     seed: int = 0
     hit_map: jax.Array | None = None
-    # per-band bandpass for foreground color correction (sky + cMILC SEDs); None →
-    # monochromatic band-center evaluation, byte-identical to before. Build from an
-    # Instrument via ForecastConfig.from_instrument (single source of truth).
+    # per-band bandpasses for the simulated foregrounds; None → band centres. A cMILC cleaner
+    # must be built with the same bandpasses.
     bandpasses: tuple[Bandpass | None, ...] | None = None
     # residual-template source
     residual_source: ResidualTemplateSource = ResidualTemplateSource.ORACLE
     gnilc_m_bias: int = 1
-    #: Ridge regularization for the GNILC template's channel covariances, a fraction of
-    #: each channel's own variance (see :func:`augr.nilc._ridge`; cmb-augr #50 -- the
-    #: pre-fix arithmetic-mean scaling made the ``1e-10`` default pathological at a wide
-    #: band set, which is why this path grew an override). Exposed so the GNILC
-    #: template can be regularized independently of the cleaner's own ``ridge``.
+    # ridge on the GNILC template's channel covariances, as a fraction of each channel's own
+    # variance; independent of the cleaner's ridge
     gnilc_ridge: float = 1e-10
     # forecast
     f_sky: float = 1.0
@@ -116,10 +101,7 @@ class ForecastConfig:
     apply_transfer: bool = False
     delensed_bb: jax.Array | None = None
     delensed_bb_ells: jax.Array | None = None
-    # spectrum stage (cut-sky masked-Wiener MC; CUTSKY_MC fields below are ignored for
-    # the default FULLSKY_SCALAR path). CUTSKY_MC requires a spin-2 cleaner
-    # (``nilc_cleaner(clean_e=True)`` / ``cmilc_cleaner(..., clean_e=True)``) and a mask;
-    # ``f_sky`` is overridden by the realized ``⟨mask⟩``.
+    # spectrum stage; the fields from mask to mc_workers are read by CUTSKY_MC only
     spectrum_source: SpectrumSource = SpectrumSource.FULLSKY_SCALAR
     mask: jax.Array | None = None
     n_sims_mc: int = 50
@@ -128,12 +110,9 @@ class ForecastConfig:
     cl_ee_prior: jax.Array | None = None
     cl_bb_prior: jax.Array | None = None
     mc_workers: int = 1
-    #: Opt in to the scalar-``1/f_sky`` full-sky approximation with NO sky cut: ILC
-    #: weights and the residual are then computed over the whole sky (Galactic plane
-    #: included) and every spectrum is divided by ``f_sky`` as if modes had been lost
-    #: to a mask. cmb-augr #51: that combination inflated the foreground residual
-    #: 2.4-3.8x in the JPL detector-count study, and ``from_instrument`` reaches it by
-    #: default because every probe preset ships ``f_sky=0.7``. Refused unless set.
+    # Allow f_sky < 1 on FULLSKY_SCALAR with no mask and no hit_map. The weights and the
+    # residual are then computed over the whole sky, Galactic plane included, and the spectra are
+    # still divided by f_sky, which overestimates the foreground residual. Refused unless set.
     allow_scalar_fsky_without_mask: bool = False
 
     def __post_init__(self) -> None:
@@ -167,28 +146,20 @@ class ForecastConfig:
         w_inv: tuple[float, ...] | None = None,
         **kwargs,
     ) -> ForecastConfig:
-        """Build a config from an :class:`augr.instrument.Instrument` (single source of truth).
+        """Build a config from an :class:`augr.instrument.Instrument`.
 
-        Derives ``freqs_ghz``, ``beam_fwhm_arcmin``, ``bandpasses`` (per
-        :func:`augr.instrument.bandpasses_from_instrument`), and ``w_inv`` (per
-        :func:`augr.instrument.white_noise_power`, so the bandwidth→NET→``w_inv``
-        link stays consistent) from the instrument's channels. ``f_sky`` defaults to
-        ``instrument.f_sky`` -- which sets the per-channel depth through ``w_inv`` *and*
-        the spectrum stage's ``1/f_sky``; on the default ``FULLSKY_SCALAR`` path with no
-        ``mask``/``hit_map`` a preset ``f_sky < 1`` is refused (cmb-augr #51), so pass a
-        ``mask`` (cut-sky MC), ``f_sky=1.0``, or ``allow_scalar_fsky_without_mask=True``.
-        Any other :class:`ForecastConfig` knob is forwarded via ``kwargs``.
+        Derives the frequencies, beams, bandpasses and ``w_inv`` (``white_noise_power``) from the
+        channels. ``f_sky`` defaults to ``instrument.f_sky`` and sets both the depth in ``w_inv``
+        and the spectrum stage's ``1/f_sky``. On ``FULLSKY_SCALAR`` a preset with ``f_sky < 1`` is
+        refused: pass ``f_sky=1.0``, use ``CUTSKY_MC`` with a ``mask``, or set
+        ``allow_scalar_fsky_without_mask=True``. Other fields go through ``kwargs``.
 
-        A fully-monochromatic instrument yields ``bandpasses=None`` → the byte-identical
-        legacy path. For a cMILC forecast, build the cleaner with the matching bandpasses
-        so the sky and the deprojection SEDs share one source, e.g.::
+        Build a cMILC cleaner with the matching bandpasses::
 
             bps = bandpasses_from_instrument(inst)
             freqs = tuple(c.nu_ghz for c in inst.channels)
             cfg = ForecastConfig.from_instrument(
                 inst, cmilc_cleaner(freqs, bandpasses=bps), nside=nside, lmax=lmax)
-
-        (NILC / GNILC are blind, so a plain ``nilc_cleaner()`` already matches.)
         """
         chans = instrument.channels
         fsky = float(instrument.f_sky) if f_sky is None else float(f_sky)
@@ -216,13 +187,10 @@ class ForecastConfig:
 
 @dataclass(frozen=True)
 class CleanedSky:
-    """Shared intermediates of one sim + clean: cleaner result, spectra, component maps.
+    """One simulated and cleaned sky: cleaner result, spectra, and the component maps.
 
-    The prefix of the :func:`run_forecast` spine (sky → cleaner → spectra) exposed so
-    diagnostic callers can read the intermediates they plot — post-separation noise,
-    residual FG, transfer, leakage — from a single sim+clean. ``cleaner_result.project``
-    and the component maps (``fg_qu`` etc.) drive those diagnostics; a second cleaner
-    (cMILC vs NILC) or a second template (GNILC vs oracle) reuses the same maps.
+    The maps are per-band Q/U ``(n_band, 2, npix)`` [μK], with
+    ``total_qu = cmb_qu + fg_qu + noise_qu``.
     """
 
     cleaner_result: CleanerResult
@@ -234,13 +202,9 @@ class CleanedSky:
 
 
 def clean_sky(config: ForecastConfig) -> CleanedSky:
-    """Build the sim, clean it, and project the post-separation spectra.
+    """Simulate the sky of ``config``, clean it, and form the post-separation spectra.
 
-    The sky → cleaner → ``nilc_spectra`` prefix of :func:`run_forecast`, exposed so
-    diagnostic scripts share one sim+clean and read the intermediates: 1.
-    ``generate_band_sky`` → beamed CMB + FG; 2. ``assemble_band_maps`` adds CRN
-    noise; 3. ``config.cleaner`` produces the cleaned-map result; 4. ``nilc_spectra``
-    projects noise/FG/CMB through the weights.
+    ``config.seed`` sets both the CMB and the noise realization.
     """
     sky = generate_band_sky(
         config.freqs_ghz,
@@ -282,12 +246,7 @@ def clean_sky(config: ForecastConfig) -> CleanedSky:
 
 
 def _residual_template(cleaned: CleanedSky, config: ForecastConfig):
-    """Select the residual-foreground template ``(ells, ΔC_ℓ)`` per ``residual_source``.
-
-    The oracle ``cl_residual_fg`` (true ``fg_qu`` through the cleaner weights) or the
-    data-driven GNILC template. Shared by the full-sky and cut-sky forecast tails so
-    both consume an identical ``A_res`` template (only the covariance differs).
-    """
+    """Residual-foreground template ``(ells, ΔC_ℓ)`` per ``config.residual_source``."""
     spectra = cleaned.spectra
     cl_residual_fg = spectra.cl_residual_fg
     if config.residual_source is ResidualTemplateSource.GNILC:
@@ -306,11 +265,9 @@ def _residual_template(cleaned: CleanedSky, config: ForecastConfig):
 
 
 def forecast_cleaned(cleaned: CleanedSky, config: ForecastConfig) -> ForecastResult:
-    """Forecast from an already-:func:`clean_sky` result (the spine's tail).
+    """``FULLSKY_SCALAR`` forecast from a :func:`clean_sky` result.
 
-    The full-sky-scalar tail: selects the residual-foreground template per
-    ``config.residual_source`` and feeds the cleaned-map spectra (with the analytic
-    Knox / scalar-``1/f_sky`` covariance) to :func:`augr.forecast.forecast_from_spectra`.
+    The covariance is the analytic Knox formula with ``config.f_sky``.
     """
     spectra = cleaned.spectra
     template_ells, cl_residual_fg = _residual_template(cleaned, config)
@@ -334,17 +291,12 @@ def forecast_cleaned(cleaned: CleanedSky, config: ForecastConfig) -> ForecastRes
 
 
 def cutsky_mc_bandpowers(cleaned: CleanedSky, config: ForecastConfig):
-    """Run the cut-sky masked-Wiener MC ensemble + select the residual template.
+    """Run the masked-Wiener MC ensemble of ``config``: ``(mc, template_ells, template_cl)``.
 
-    The shared front half of :func:`forecast_cleaned_cutsky_mc`: builds the
-    throwaway cleaned-map ``SignalModel`` (for the Fisher binning), the lensing
-    priors, and the realized-mask MC ensemble
-    (:func:`augr.spectrum_stages.mc_cutsky_bandpowers`), and selects the
-    residual-foreground template. Returns ``(mc, template_ells, template_cl)``, so
-    both the Gaussian-Fisher tail (:func:`forecast_cleaned_cutsky_mc`) and the
-    Bayesian HL tail (``examples/cutsky_hl_headline.py`` via
-    :func:`augr.likelihood.hl_forecast_from_cutsky_mc`) consume one identical
-    ensemble + template.
+    ``mc`` is a :class:`augr.spectrum_stages.CutskyMC` in the forecast's Fisher bins; the
+    template comes from ``cleaned``. The Wiener priors default to lensed EE and lensing BB.
+    Input to :func:`forecast_cleaned_cutsky_mc` and
+    :func:`augr.likelihood.hl_forecast_from_cutsky_mc`. Raises if ``config.mask`` is ``None``.
     """
     from . import masking as mk
     from .config import cleaned_map_instrument
@@ -358,8 +310,7 @@ def cutsky_mc_bandpowers(cleaned: CleanedSky, config: ForecastConfig):
 
     template_ells, cl_residual_fg = _residual_template(cleaned, config)
 
-    # Binning identical to the Fisher bins: take the bin matrix from a throwaway
-    # SignalModel built with the same ell knobs forecast_from_spectra uses.
+    # Same ell knobs as forecast_from_spectra, so the MC bins are the Fisher bins.
     inst = cleaned_map_instrument(f_sky=config.f_sky)
     sm = SignalModel(
         instrument=inst,
@@ -414,14 +365,11 @@ def cutsky_mc_bandpowers(cleaned: CleanedSky, config: ForecastConfig):
 
 
 def forecast_cleaned_cutsky_mc(cleaned: CleanedSky, config: ForecastConfig) -> ForecastResult:
-    """Cut-sky forecast tail: masked-Wiener MC covariance + the shared residual template.
+    """``CUTSKY_MC`` forecast, with the residual template taken from ``cleaned``.
 
-    Reuses ``cleaned`` only for the residual-foreground template (so the σ(r) here is
-    apples-to-apples with :func:`forecast_cleaned`: identical ``A_res`` template and
-    Fisher Jacobian). The covariance comes from a fresh spin-2-cleaner Monte-Carlo
-    ensemble through the masked-Wiener estimator
-    (:func:`augr.spectrum_stages.mc_cutsky_bandpowers`). ``config.f_sky`` is the realized
-    ``⟨mask⟩`` (set by :func:`run_forecast`).
+    ``config.f_sky`` must already be the mean of the mask, as :func:`run_forecast` sets it. The
+    r-Jacobian uses the top-hat bins, which ignores the multipole coupling of the sharp-mask
+    filter and can underestimate σ(r); :func:`augr.masking.debiased_window` gives the exact window.
     """
     mc, template_ells, cl_residual_fg = cutsky_mc_bandpowers(cleaned, config)
     return forecast_from_spectra(
@@ -441,12 +389,10 @@ def forecast_cleaned_cutsky_mc(cleaned: CleanedSky, config: ForecastConfig) -> F
 
 
 def run_forecast(config: ForecastConfig) -> ForecastResult:
-    """Run the full spine for ``config`` and return the σ(r) variants + Δr.
+    """Run ``config`` from sky simulation to forecast and return the σ(r) variants and Δr.
 
-    ``FULLSKY_SCALAR`` (default) is ``forecast_cleaned(clean_sky(config), config)``.
-    ``CUTSKY_MC`` reuses one representative clean for the residual template and swaps in
-    the masked-Wiener Monte-Carlo covariance; ``config.f_sky`` is forced to the realized
-    ``⟨mask⟩`` so the representative clean and the forecast share one sky fraction.
+    ``CUTSKY_MC`` sets ``config.f_sky`` to the mean of the mask, takes the residual template from
+    one clean at ``config.seed``, and the covariance from ``config.n_sims_mc`` simulations.
     """
     if config.spectrum_source is SpectrumSource.CUTSKY_MC:
         from . import masking as mk

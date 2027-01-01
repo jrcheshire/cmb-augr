@@ -1,34 +1,23 @@
-"""
-fisher.py -- Fisher matrix computation and parameter constraints.
+"""fisher.py -- Fisher matrix, parameter constraints and parameter bias.
 
-    F_{αβ} = Σ_b  J_b^T  Σ_b⁻¹  J_b   +   P
+    F_{αβ} = Σ_b  J_bᵀ Σ_b⁻¹ J_b  +  P,    P_{αα} = 1/σ_prior,α²
 
-where J_b is the Jacobian slice for bin b, Σ_b is the (n_spec, n_spec)
-Knox covariance block for that bin, and P is the diagonal Gaussian prior
-matrix: P_{αα} = 1/σ_prior_α².
+J_b is the Jacobian of bin b, Σ_b its (n_spec, n_spec) Knox covariance and P
+the diagonal Gaussian prior. Marginalized constraint σ_α = √(F⁻¹)_{αα},
+conditional constraint 1/√(F_{αα}). Fixed parameters are dropped from F before
+inversion.
 
-The covariance is block-diagonal across ℓ-bins (Knox approximation). Each
-block is the Gaussian 4-point function of the bin's channel covariance M_b,
-Σ_b[(ij),(kl)] = (M_ik M_jl + M_il M_jk)/ν_b, so cond(Σ_b) = cond(M_b)² --
-~1e28 at ℓ = 2 for a PICO-class 21-channel instrument, beyond fp64. The
-per-bin path therefore never forms Σ_b: it uses the exact identity
+Two solvers:
 
-    J_bᵀ Σ_b⁻¹ J_b = (ν_b/2) Tr[M_b⁻¹ ∂_αM_b M_b⁻¹ ∂_βM_b]
+- Synthetic bins (independent): Σ_b is the Gaussian 4-point function of the
+  channel covariance M_b, Σ_b[(ij),(kl)] = (M_ik M_jl + M_il M_jk)/ν_b, so
+  cond(Σ_b) = cond(M_b)², about 1e28 at ℓ = 2 for 21 PICO-like channels.
+  Σ_b is therefore never formed; ``_fisher_from_M_blocks`` uses the identity
 
-as a Gram matrix over a Cholesky factor of M_b (``_fisher_from_M_blocks``),
-which needs only cond(M_b) and is PSD by construction. Validated against
-mpmath (45 dps) of the Σ_b route at PICO ℓ = 2. The bias right-hand side
-Jᵀ Σ⁻¹ ΔD uses the same form (``_jt_cinv_d_from_M_blocks``).
+      J_bᵀ Σ_b⁻¹ J_b = (ν_b/2) Tr[M_b⁻¹ ∂_αM_b M_b⁻¹ ∂_βM_b]
 
-Measured-BPWF and external-covariance inputs couple bins, so they keep the
-full (n_data, n_data) prewhitened solve (``_fisher_from_full``).
-
-Fixed parameters are removed from the Fisher matrix entirely (their rows
-and columns are dropped before inversion), so they do not contribute to
-marginalization penalties.
-
-Marginalized constraint:  σ_α = √(F⁻¹)_{αα}
-Conditional constraint:   σ_α^{cond} = 1/√(F_{αα})
+- Measured bandpower windows or an external covariance (coupled bins): a
+  prewhitened solve of the full (n_data, n_data) system (``_fisher_from_full``).
 """
 
 from __future__ import annotations
@@ -54,46 +43,22 @@ from augr.signal import SignalModel, flatten_params
 @jax.jit
 def _fisher_from_blocks(J_blocks: jnp.ndarray,
                         cov_blocks: jnp.ndarray) -> jnp.ndarray:
-    """Compute F = sum_b J_b^T Sigma_b^{-1} J_b from per-bin Knox covariance blocks.
+    """F = Σ_b J_bᵀ Σ_b⁻¹ J_b from per-bin Knox covariance blocks.
 
-    Superseded by ``_fisher_from_M_blocks`` for all in-package callers: the
-    solve against Sigma_b (cond = cond(M_b)^2) loses the foreground block at
-    PICO-class conditioning and can return an indefinite F. Kept for
-    external callers that hold only Sigma_b.
+    Use ``_fisher_from_M_blocks`` whenever M_b is available: with many
+    channels cond(Σ_b) = cond(M_b)² exceeds fp64 and F from this solve can come
+    out indefinite.
+
+    Each block is whitened by sqrt(diag(Σ_b)) before the solve. The whitening
+    cancels algebraically, but without it gradients through the solve are
+    dominated by roundoff.
 
     Args:
         J_blocks:   (n_bins, n_spec, n_free) -- Jacobian reshaped per bin.
         cov_blocks: (n_bins, n_spec, n_spec) -- per-bin Knox covariance.
 
     Returns:
-        Fisher matrix of shape (n_free, n_free).
-
-    Each bin's contribution is computed via prewhitening (correlation-
-    matrix trick: ``D_b = sqrt(diag(cov_b))``, then
-    ``cov_w = D_b^{-1} cov_b D_b^{-1}``, ``J_w = D_b^{-1} J_b``) followed
-    by ``jnp.linalg.solve(cov_w, J_w)``. Mathematically equivalent to
-    ``J_b^T cov_b^{-1} J_b`` (the D_b's pair up algebraically): cov_b =
-    D_b cov_w D_b ⇒ cov_b^{-1} = D_b^{-1} cov_w^{-1} D_b^{-1}, and the
-    D_b's contract with the J_b's into J_w's. Forward F is unchanged
-    within fp64 roundoff (no ε ridge; no bias).
-
-    Why this matters numerically: cov_b at PICO 21-channel conditioning
-    has condition number ~10^28 with 84/231 fp64-rounded-negative
-    eigenvalues; ``jax.grad`` through ``solve(cov_b, J_b)`` amplifies
-    those rounding artifacts in the backward pass, drifting per-axis
-    gradients by 50-270% between jit and eager and giving random
-    sign agreement with finite-difference references. After whitening
-    by sqrt(diag(cov_b)), entries of cov_w are bounded by 1 in
-    magnitude (Cauchy-Schwarz) and the condition number drops to
-    ~10^15 at the same fixture -- still ill-conditioned, but well
-    within fp64 LU's stable regime for both the forward solve and the
-    autograd-traced backward solve. Empirically: post-fix per-axis
-    jit-vs-eager gradient agreement is rtol ~1e-4, and
-    ``cos(jax.grad, fd)`` is >0.99 at h=1e-2.
-
-    A final ``0.5 * (F + F^T)`` symmetrization absorbs accumulated
-    asymmetry from the per-bin scan; Fisher is mathematically symmetric
-    so this is the correct closure.
+        (n_free, n_free) Fisher matrix, without priors.
     """
     def _one_bin(carry, inputs):
         J_b, cov_b = inputs
@@ -148,6 +113,11 @@ def _fisher_from_M_blocks(dM_blocks: jnp.ndarray,
                           nu: jnp.ndarray) -> jnp.ndarray:
     """Per-bin Knox Fisher from the channel covariance, F = Σ_b (ν_b/2) Tr[M⁻¹∂_aM M⁻¹∂_cM].
 
+    Equal to Σ_b J_bᵀ Σ_b⁻¹ J_b with Σ_b the Knox covariance of the unique
+    cross-spectra (``covariance._knox_blocks``), but conditioned as cond(M_b)
+    and positive semi-definite by construction (a Gram matrix). Differentiable. Matches a
+    50-digit evaluation to 1e-5 at ℓ = 2 for 21 PICO-like channels.
+
     Args:
         dM_blocks: (n_bins, n_free, n_chan, n_chan) -- ∂M_b/∂θ_a, symmetric
                    (``spectra_to_channel_matrix`` of the Jacobian blocks).
@@ -156,14 +126,6 @@ def _fisher_from_M_blocks(dM_blocks: jnp.ndarray,
 
     Returns:
         (n_free, n_free) Fisher matrix, without priors.
-
-    Exactly equal to ``J_bᵀ Σ_b⁻¹ J_b`` with ``Σ_b`` the Knox covariance of
-    the unique cross-spectra (``covariance._knox_blocks``), but conditioned
-    as cond(M_b) instead of cond(Σ_b) = cond(M_b)². At PICO-class
-    conditioning (cond(M_b) ~ 1e14 at ℓ = 2) the ``Σ_b`` solve in
-    ``_fisher_from_blocks`` loses the foreground block entirely and F comes
-    out indefinite; this form is a Gram matrix, so F is PSD by construction.
-    Differentiable (Cholesky + triangular solves).
     """
     def one_bin(carry, inputs):
         dM, M_b, nu_b = inputs
@@ -205,13 +167,10 @@ def _jt_cinv_d_from_M_blocks(dM_blocks: jnp.ndarray,
 @jax.jit
 def _fisher_from_full(J: jnp.ndarray,
                       cov: jnp.ndarray) -> jnp.ndarray:
-    """Compute F = J^T cov^-1 J for the full (n_data, n_data) covariance.
+    """F = Jᵀ C⁻¹ J for a full (n_data, n_data) covariance (coupled bins).
 
-    Used for the BPWF-aware path where bins couple and the per-bin
-    block-diagonal solve is unavailable. Same prewhiten + solve
-    primitive as ``_fisher_from_blocks``: ``D = sqrt(diag(cov))``,
-    ``cov_w = D^{-1} cov D^{-1}``, ``J_w = D^{-1} J``, then
-    ``jnp.linalg.solve(cov_w, J_w)``. Symmetrised for the same reason.
+    The covariance is whitened by sqrt(diag(C)) before the solve, for
+    conditioning only.
     """
     d = jnp.sqrt(jnp.diag(cov))
     inv_d = 1.0 / d
@@ -224,25 +183,17 @@ def _fisher_from_full(J: jnp.ndarray,
 @jax.jit
 def _cinv_d_blocks(cov_blocks: jnp.ndarray,
                    dd_blocks: jnp.ndarray) -> jnp.ndarray:
-    """Per-bin C^{-1} · ΔD via the same sqrt(diag) prewhitening as
-    ``_fisher_from_blocks``.
+    """Per-bin Σ_b⁻¹ ΔD_b, whitened by sqrt(diag(Σ_b)) before the solve.
 
-    Superseded in-package by ``_jt_cinv_d_from_M_blocks`` (same conditioning
-    problem as ``_fisher_from_blocks``); kept for external callers.
+    Same conditioning limit as ``_fisher_from_blocks``; use
+    ``_jt_cinv_d_from_M_blocks`` whenever M_b is available.
 
     Args:
         cov_blocks: (n_bins, n_spec, n_spec) -- per-bin Knox covariance.
         dd_blocks:  (n_bins, n_spec)         -- per-bin ΔD residual.
 
     Returns:
-        (n_bins, n_spec) -- per-bin C_b^{-1} · ΔD_b.
-
-    Math: cov_b = D_b · cov_w · D_b with D_b = diag(sqrt(diag(cov_b)))
-    ⇒ cov_b^{-1} · ΔD_b = D_b^{-1} · cov_w^{-1} · D_b^{-1} · ΔD_b
-                       = D_b^{-1} · solve(cov_w, ΔD_b / d_b).
-    Conditioning benefit matches ``_fisher_from_blocks`` (cov_b cond
-    10^28 → cov_w cond ~10^15 at PICO bin 0), so bias gradients are
-    JIT-stable in the same regime where Fisher gradients are.
+        (n_bins, n_spec) -- per-bin Σ_b⁻¹ ΔD_b.
     """
     def _one_bin(carry, inputs):
         cov_b, dd_b = inputs
@@ -260,14 +211,14 @@ def _cinv_d_blocks(cov_blocks: jnp.ndarray,
 
 @jax.jit
 def _cinv_d_full(cov: jnp.ndarray, dd: jnp.ndarray) -> jnp.ndarray:
-    """BPWF-mode counterpart of ``_cinv_d_blocks``.
+    """C⁻¹ ΔD for a full covariance, whitened by sqrt(diag(C)) before the solve.
 
     Args:
         cov: (n_data, n_data) -- full covariance.
         dd:  (n_data,)        -- ΔD residual.
 
     Returns:
-        (n_data,) -- cov^{-1} · ΔD via prewhitening.
+        (n_data,) -- C⁻¹ ΔD.
     """
     d = jnp.sqrt(jnp.diag(cov))
     inv_d = 1.0 / d
@@ -281,41 +232,24 @@ class FisherForecast:
 
     Args:
         signal_model:   SignalModel defining the data vector and Jacobian.
-        instrument:     Instrument specification (for noise in covariance).
-        fiducial_params: Dict of all parameter fiducial values.
-        priors:         Dict mapping parameter name -> prior width sigma.
-                        Adds 1/sigma^2 to the diagonal of F.
-        fixed_params:   List of parameter names to hold fixed (not varied).
-                        These are excluded from the Fisher matrix.
-        external_noise_bb: Optional pre-computed noise N_ell^BB per channel,
-                        shape (n_channels, n_ells) on signal_model.ells. When
-                        provided, the analytic per-channel noise computation
-                        is bypassed and this array is used directly in the
-                        Knox covariance. Use for post-component-separation
-                        forecasts where the "channel" is a single cleaned map
-                        and the noise comes from a sim-based pipeline. The
-                        default (None) keeps the existing analytic behavior.
-
-                        **IMPORTANT: external_noise_bb must be beam-
-                        deconvolved.** The signal side of the covariance
-                        uses raw C_ell (no B_ell^2 factor), so a beam-
-                        convolved noise array will make the Fisher
-                        over-optimistic at every ell where B_ell^2 < 1
-                        (factor of ~2 at ell=300 for a LiteBIRD-scale beam).
-                        If the source pipeline returned a noise auto-
-                        spectrum from a beam-smoothed map, divide by
-                        B_ell^2 first (see augr.instrument.beam_bl).
-        external_covariance: Optional full (n_data, n_data) bandpower
-                        covariance, n_data = n_spec * n_bins. When provided,
-                        the Knox covariance assembly is bypassed entirely and
-                        this matrix is inverted directly (via the same
-                        prewhitened full solve as BPWF mode). Use for the
-                        cut-sky / masked-Wiener path where the covariance —
-                        including the mask-dependent E->B leakage variance — is
-                        estimated by Monte Carlo (see
-                        covariance.mc_bandpower_covariance). Mutually exclusive
-                        with external_noise_bb; supersedes the
-                        requires_external_noise / measured-BPWF guards.
+        instrument:     Instrument specification (noise and f_sky for the covariance).
+        fiducial_params: Fiducial values; must cover signal_model.parameter_names.
+        priors:         Parameter name -> 1σ Gaussian prior width; adds 1/σ² to
+                        the diagonal of F. Names that are fixed or not in the
+                        model are ignored.
+        fixed_params:   Names held fixed and excluded from the Fisher matrix.
+        external_noise_bb: Optional noise N_ℓ^BB [μK²], shape (n_channels, n_ells)
+                        on signal_model.ells, replacing the analytic per-channel
+                        noise. Must be beam-deconvolved: the signal side uses raw
+                        C_ℓ, so beam-convolved noise makes σ too small wherever
+                        B_ℓ² < 1 (see instrument.deconvolve_noise_bb). Required
+                        for instruments with requires_external_noise=True and for
+                        signal models with a measured bandpower window.
+        external_covariance: Optional (n_data, n_data) bandpower covariance,
+                        n_data = n_spec × n_bins in data-vector order (e.g. from
+                        covariance.mc_bandpower_covariance). Replaces the Knox
+                        covariance and lifts the external-noise requirements.
+                        Mutually exclusive with external_noise_bb.
     """
 
     def __init__(self,
@@ -332,10 +266,6 @@ class FisherForecast:
         self._priors = priors or {}
         self._fixed = set(fixed_params or [])
 
-        # external_covariance supplies the full (n_data, n_data) bandpower
-        # covariance directly (e.g. a Monte-Carlo sample covariance from the
-        # cut-sky masked-Wiener path), superseding the analytic Knox / external-
-        # noise paths and their guards. Mutually exclusive with external_noise_bb.
         self._external_covariance = None
         if external_covariance is not None:
             if external_noise_bb is not None:
@@ -362,12 +292,10 @@ class FisherForecast:
                     f"expected ({n_chan}, {n_ells}) to match the instrument "
                     f"channel count and the SignalModel ell grid.")
         elif self._external_covariance is not None:
-            # Full covariance supplied directly — no noise model or guard needed.
+            # The covariance is complete: no noise model needed.
             pass
         elif getattr(instrument, "requires_external_noise", False):
-            # Presets like cleaned_map_instrument carry placeholder NET / beam
-            # values and would silently produce a nonsensical analytic Fisher
-            # if dropped into this code path without external_noise_bb.
+            # Channel NET and beam are placeholders here; analytic noise would be meaningless.
             raise ValueError(
                 "This instrument was constructed with "
                 "requires_external_noise=True (e.g. cleaned_map_instrument); "
@@ -375,13 +303,8 @@ class FisherForecast:
                 "post-component-separation noise spectrum via "
                 "FisherForecast(external_noise_bb=...).")
         elif signal_model.has_measured_bpwf:
-            # Measured BPWFs released by analysis pipelines have the beam
-            # transfer function baked in (the BPWF maps underlying sky C_ℓ
-            # to estimated bandpowers, not beam-convolved C_ℓ). The signal
-            # side of M = S + N here is unbeamed, so a beam-convolved
-            # analytic noise from instrument.noise_nl would be inconsistent
-            # at every ℓ where B_ℓ² < 1. Force the user to supply the
-            # beam-deconvolved noise that paired with the BPWF release.
+            # A measured window comes from a real analysis, whose noise must be supplied
+            # beam-deconvolved to match the unbeamed signal in M = S + N.
             raise ValueError(
                 "signal_model was constructed with a measured BPWF "
                 "(has_measured_bpwf=True); BPWFs released by analysis "
@@ -407,10 +330,12 @@ class FisherForecast:
 
     @property
     def free_parameter_names(self) -> list[str]:
+        """Names of the varied parameters, in Fisher-matrix order."""
         return list(self._free_names)
 
     @property
     def n_free(self) -> int:
+        """Number of varied parameters."""
         return len(self._free_names)
 
     # ------------------------------------------------------------------
@@ -418,46 +343,31 @@ class FisherForecast:
     # ------------------------------------------------------------------
 
     def compute(self) -> jnp.ndarray:
-        """Compute the Fisher information matrix for free parameters.
-
-        Uses per-bin LU/solve on the block-diagonal covariance, avoiding
-        the need to invert the full (n_data, n_data) matrix.
+        """Compute and cache the Fisher matrix, priors included.
 
         Returns:
             Fisher matrix of shape (n_free, n_free).
         """
         params = flatten_params(self._fiducial, self._all_names)
 
-        # Full Jacobian: (n_data, n_all_params) where n_data = n_spec * n_bins
+        # (n_spec * n_bins, n_all_params)
         J_full = self._signal.jacobian(params)
 
-        # Select free parameter columns
         J = J_full[:, self._free_idx]   # (n_spec * n_bins, n_free)
 
-        # Two covariance / Fisher solve paths.
-        #
-        # BPWF mode: bins couple through Σ_ℓ W_b(ℓ) W_{b'}(ℓ) (2ℓ+1), so
-        # the per-bin block-diagonal solve is unavailable. Build the full
-        # (n_data, n_data) covariance via the per-ℓ Knox sum and do one
-        # eigh-based solve.
+        # Coupled bins need the full (n_data, n_data) solve; synthetic bins are independent.
         if self._external_covariance is not None:
-            # Full covariance supplied directly (e.g. MC sample covariance from
-            # the cut-sky masked-Wiener path); same full solve as BPWF mode.
             F = _fisher_from_full(J, self._external_covariance)
         elif self._signal.has_measured_bpwf:
-            # __init__ already enforced external_noise_bb is not None when
-            # has_measured_bpwf is True (the BPWF/beam-deconvolution
-            # contract).
+            # __init__ guarantees external_noise_bb in this mode.
             cov_full = bandpower_covariance_full_from_noise(
                 self._signal, self._external_noise_bb,
                 self._instrument.f_sky, params)
             F = _fisher_from_full(J, cov_full)
         else:
-            # Per-bin Knox Fisher in channel space (see _fisher_from_M_blocks).
             M_blocks, nu = self._per_bin_M(params)
             F = _fisher_from_M_blocks(self._dM_blocks(J), M_blocks, nu)
 
-        # Add Gaussian priors
         for name, sigma_prior in self._priors.items():
             if name in self._fixed:
                 continue
@@ -497,12 +407,14 @@ class FisherForecast:
 
     @property
     def fisher_matrix(self) -> jnp.ndarray:
+        """Fisher matrix including priors, (n_free, n_free); computed on first access."""
         if self._fisher_matrix is None:
             self.compute()
         return self._fisher_matrix
 
     @property
     def inverse(self) -> jnp.ndarray:
+        """Inverse Fisher matrix (marginalized parameter covariance), (n_free, n_free)."""
         if self._fisher_inverse is None:
             self._fisher_inverse = jnp.linalg.inv(self.fisher_matrix)
         return self._fisher_inverse
@@ -519,9 +431,8 @@ class FisherForecast:
     def min_correlation_eigenvalue(self) -> float:
         """Smallest eigenvalue of F normalized to unit diagonal (F_ij / √(F_ii F_jj)).
 
-        Negative means F is indefinite -- impossible for a true Fisher
-        matrix, so it signals a failed covariance solve. Scale-free, unlike
-        the eigenvalues of F itself.
+        A Fisher matrix is positive semi-definite, so a negative value signals a
+        failed covariance solve.
         """
         F = np.asarray(self.fisher_matrix)
         d = np.sqrt(np.abs(np.diag(F)))
@@ -534,7 +445,12 @@ class FisherForecast:
         return float(1.0 / jnp.sqrt(self.fisher_matrix[idx, idx]))
 
     def marginalized_2d(self, param_i: str, param_j: str) -> dict:
-        """2D marginalized sub-covariance and error ellipse parameters."""
+        """Marginalized 2D covariance and error-ellipse parameters.
+
+        Returns:
+            Dict with ``cov_2d`` (2, 2), ``sigma_i``, ``sigma_j``, the correlation
+            ``rho``, and ``angle_deg``, the major-axis angle from the param_i axis.
+        """
         idx_i = self._free_names.index(param_i)
         idx_j = self._free_names.index(param_j)
 
@@ -568,40 +484,21 @@ class FisherForecast:
                        ) -> dict[str, float]:
         """Linear parameter bias from a truth-vs-fit data-vector mismatch.
 
-        Given ΔD = D_truth − D_fit(θ_fid), the maximum-likelihood
-        estimate of the fit-model parameters shifts away from the fit
-        fiducial by
+        For ΔD = D_truth − D_fit(θ_fid) the maximum-posterior estimate shifts by
 
-            Δθ = (F + Λ)^{-1} · J^T · C^{-1} · ΔD
+            Δθ = (F + Λ)⁻¹ Jᵀ C⁻¹ ΔD,    Λ = diag(1/σ_prior²)
 
-        to linear order in ΔD, where F is the data Fisher matrix, Λ is
-        the diagonal prior matrix (1/σ²_prior), J is the Jacobian of
-        the fit data vector at the fit fiducial, and C is the
-        bandpower covariance. ``self.inverse`` already includes the
-        prior contribution because priors are added on the F diagonal
-        in :meth:`compute`, so the implementation just multiplies by
-        ``self.inverse``.
-
-        Sign convention: a positive ``Δr`` means the fit's MAP estimate
-        lies above the fit fiducial r; equivalently, the data wants
-        more tensor power than the fit-model fiducial provides.
+        (Amara & Refregier 2008, arXiv:0710.5171; Stompor et al. 2016,
+        arXiv:1609.03807). Positive Δr means the fit lies above the fiducial r.
+        Valid for |Δθ| up to a few σ_θ; beyond that use
+        :meth:`parameter_bias_iterative`.
 
         Args:
-            delta_data_vector: ΔD on the same ordering as
-                ``self._signal.data_vector(...)``; shape
+            delta_data_vector: ΔD in ``SignalModel.data_vector`` order, shape
                 ``(n_spectra * n_bins,)``.
 
         Returns:
-            Dict mapping free-parameter name to linear bias. Fixed
-            parameters are absent (they are held at their fiducial
-            values by construction).
-
-        Validity:
-            Linear approximation; valid when |Δθ| is at most a few
-            σ_θ. Outside that regime an iterative form (re-evaluate J
-            at θ_fid + Δθ_linear and re-solve) is needed. See
-            Stompor et al. 2016 (arXiv:1609.03807) and Amara & Refregier
-            2008 (arXiv:0710.5171) for the standard derivation.
+            Dict mapping each free parameter to its bias.
         """
         dd = jnp.asarray(delta_data_vector)
         n_data = self._signal.n_data
@@ -612,7 +509,6 @@ class FisherForecast:
                 f"(n_spectra={self._signal.n_spectra}, "
                 f"n_bins={self._signal.n_bins}).")
 
-        # Make sure F (and self.inverse) are up to date.
         if self._fisher_matrix is None:
             self.compute()
 
@@ -624,14 +520,12 @@ class FisherForecast:
             cinv_dd = _cinv_d_full(self._external_covariance, dd)  # (n_data,)
             u = J_free.T @ cinv_dd                        # (n_free,)
         elif self._signal.has_measured_bpwf:
-            # BPWF mode: bins couple, full covariance solve.
             cov_full = bandpower_covariance_full_from_noise(
                 self._signal, self._external_noise_bb,
                 self._instrument.f_sky, params)
             cinv_dd = _cinv_d_full(cov_full, dd)         # (n_data,)
             u = J_free.T @ cinv_dd                        # (n_free,)
         else:
-            # Block-diagonal mode: same channel-space form as compute().
             M_blocks, nu = self._per_bin_M(params)
             u = _jt_cinv_d_from_M_blocks(            # Σ_b J_bᵀ Σ_b⁻¹ ΔD_b
                 self._dM_blocks(J_free), self._to_bin_channel(dd), M_blocks, nu)
@@ -644,12 +538,7 @@ class FisherForecast:
                         signal_truth: SignalModel,
                         fiducial_truth: dict[str, float]
                         ) -> jnp.ndarray:
-        """Validate compatibility and return ΔD = D_truth − D_fit(θ_fid).
-
-        Shared by :meth:`bias_from_truth_model` and
-        :meth:`bias_from_truth_model_iterative` so the validation
-        contract is identical between the two entry points.
-        """
+        """Check that the two models share a data-vector layout; return D_truth − D_fit(θ_fid)."""
         fit_sig = self._signal
 
         if signal_truth.frequencies != fit_sig.frequencies:
@@ -684,27 +573,22 @@ class FisherForecast:
                               signal_truth: SignalModel,
                               fiducial_truth: dict[str, float]
                               ) -> dict[str, float]:
-        """Linear bias from a parametric truth ``SignalModel``.
+        """Linear bias from a truth ``SignalModel``.
 
-        Builds ΔD = D_truth − D_fit(θ_fid) from a second SignalModel
-        evaluated at its own fiducial, then delegates to
-        :meth:`parameter_bias`. The two models must produce
-        data vectors with matching layout (same Instrument frequencies,
-        same ℓ grid, same binning); they may have completely different
-        parameter lists (e.g. moment-truth vs Gaussian-fit).
+        Applies :meth:`parameter_bias` to ΔD = D_truth − D_fit(θ_fid).
 
         Args:
-            signal_truth: Truth ``SignalModel``. Typically built on the
-                same Instrument + ℓ binning as ``self._signal`` but with
-                a richer foreground model (e.g.
-                ``MomentExpansionModel``).
-            fiducial_truth: Dict of fiducial parameter values for the
-                truth model. Keys must cover
+            signal_truth: Truth model with the same frequencies, ℓ grid and
+                binning as the fit model; its parameters may differ (e.g. moment
+                foregrounds fitted with a Gaussian model).
+            fiducial_truth: Truth parameter values; must cover
                 ``signal_truth.parameter_names``.
 
         Returns:
-            Same shape as :meth:`parameter_bias` -- one entry per
-            free parameter of the *fit* model.
+            Dict mapping each free parameter of the fit model to its bias.
+
+        Raises:
+            ValueError: if the frequencies, ℓ grids or bin centers differ.
         """
         return self.parameter_bias(
             self._truth_delta_d(signal_truth, fiducial_truth))
@@ -717,52 +601,36 @@ class FisherForecast:
         tol: float = 1e-4,
         return_diagnostics: bool = False,
     ) -> dict[str, float] | tuple[dict[str, float], dict]:
-        """Iterative (Gauss-Newton) version of :meth:`parameter_bias`.
+        """Gauss-Newton version of :meth:`parameter_bias`, for |Δθ| ≳ a few σ_θ.
 
-        Useful when the linear approximation breaks (|Δθ| ≳ few σ_θ).
-        At iteration k starting from θ₀ = θ_fid:
+        Starting from θ₀ = θ_fid, with D_truth = D_fit(θ_fid) + ΔD:
 
             r_k     = D_truth − D_fit(θ_k)
-                      (D_truth ≡ D_fit(θ_fid) + ΔD, reconstructed
-                      internally)
             F_k     = J(θ_k)ᵀ C⁻¹ J(θ_k)
-            δθ_k    = (F_k + Λ)⁻¹ · [J(θ_k)ᵀ C⁻¹ r_k − Λ·(θ_k − θ_fid)]
+            δθ_k    = (F_k + Λ)⁻¹ [J(θ_k)ᵀ C⁻¹ r_k − Λ (θ_k − θ_fid)]
             θ_{k+1} = θ_k + δθ_k
 
-        The covariance ``C`` is held at θ_fid throughout, matching the
-        :meth:`sigma` convention; the iterate is then the MAP under a
-        fixed-cov Gaussian likelihood plus Gaussian priors centered at
-        θ_fid. The first iteration's step equals the linear
-        :meth:`parameter_bias` result by construction, so this method
-        reduces to the linear formula in the linear regime (1-2
-        iterations) and continues to refine where the linear
-        approximation breaks.
+        C is held at θ_fid, as in :meth:`sigma`, and priors are centered on
+        θ_fid. The first step equals the linear result. Steps are undamped.
 
         Args:
-            delta_data_vector: ΔD on the same layout as
-                ``self._signal.data_vector(...)``; shape
+            delta_data_vector: ΔD in ``SignalModel.data_vector`` order, shape
                 ``(n_spectra * n_bins,)``.
-            max_iter: Hard cap on iteration count. Default 20.
-            tol: Convergence on ``max_i |δθ_i / σ_i| < tol`` where σ_i
-                is the fiducial marginalized 1-σ from :meth:`sigma`.
-                Default 1e-4 (step shrinks below 0.01% of σ).
-            return_diagnostics: If True, return a
-                ``(biases, diagnostics)`` tuple. ``diagnostics`` has
-                keys ``converged`` (bool), ``n_iter`` (int), and
-                ``step_history`` (list of float; per-iteration
-                ``max |δθ_i / σ_i|``).
+            max_iter: Maximum number of iterations.
+            tol: Converged when ``max_i |δθ_i / σ_i| < tol``, with σ_i the
+                fiducial marginalized 1σ.
+            return_diagnostics: Also return a dict with ``converged`` (bool),
+                ``n_iter`` (int) and ``step_history`` (``max_i |δθ_i / σ_i|``
+                per iteration).
 
         Returns:
-            Dict of bias per *free* parameter; or
-            ``(biases, diagnostics)`` if ``return_diagnostics``.
+            Dict mapping each free parameter to its bias, or
+            ``(biases, diagnostics)``.
 
-        Notes:
-            Emits a ``UserWarning`` (rather than raising) when
-            ``max_iter`` is exhausted without convergence: divergence
-            is itself a forecasting signal -- it usually means the
-            truth data vector is not fittable by this fit model at
-            this fiducial -- and inspecting the partial result is
-            often useful.
+        Warns:
+            UserWarning: if ``max_iter`` is reached or a step is non-finite; the
+                last finite iterate is returned. Usually the fit model cannot
+                describe the truth near this fiducial.
         """
         dd = jnp.asarray(delta_data_vector)
         n_data = self._signal.n_data
@@ -784,12 +652,12 @@ class FisherForecast:
                                  "step_history": []}
             return biases
 
-        # Implied D_truth = D_fit(θ_fid) + ΔD, held fixed across the loop.
+        # D_truth = D_fit(θ_fid) + ΔD, fixed across the loop.
         params_fid_full = flatten_params(self._fiducial, self._all_names)
         d_fid = self._signal.data_vector(params_fid_full)
         d_obs = d_fid + dd
 
-        # Diagonal prior matrix on free params (Λ_{ii} = 1/σ_prior_i²).
+        # Prior precision, Λ_ii = 1/σ_prior,i².
         lam = jnp.zeros(n_free)
         for name, sigma_p in self._priors.items():
             if name in self._fixed or name not in self._free_names:
@@ -798,7 +666,6 @@ class FisherForecast:
             lam = lam.at[idx].set(1.0 / sigma_p ** 2)
         Lam_diag = jnp.diag(lam)
 
-        # Fiducial σ for the convergence test.
         sigma_fid = jnp.sqrt(jnp.diag(self.inverse))   # (n_free,)
 
         # Covariance held at fiducial; build once.
@@ -816,13 +683,12 @@ class FisherForecast:
             M_blocks, nu = self._per_bin_M(params_fid_full)
             cov_full = None
 
-        # Gauss-Newton loop. delta_free is the cumulative Δθ on free params.
+        # delta_free is the cumulative Δθ on the free parameters.
         delta_free = jnp.zeros(n_free)
         converged = False
         step_history: list[float] = []
 
         for _ in range(max_iter):
-            # θ_k: fixed params stay at fiducial; free params get δ.
             delta_full = jnp.zeros_like(params_fid_full).at[
                 self._free_idx].set(delta_free)
             theta_k = params_fid_full + delta_full
@@ -846,11 +712,8 @@ class FisherForecast:
             # (F_k + Λ) δθ = Jᵀ C⁻¹ r_k − Λ·(θ_k − θ_fid)
             step = jnp.linalg.solve(F_k + Lam_diag, u - lam * delta_free)
 
-            # Bail out cleanly if the step has gone non-finite: Gauss-
-            # Newton without damping can overshoot into a region where
-            # the FG SED (or other nonlinear pieces) produces inf/NaN.
-            # Return the last finite iterate rather than silently
-            # propagating NaNs through the caller's analysis.
+            # An undamped step can leave the region where the model is finite;
+            # keep the last finite iterate.
             if not bool(jnp.all(jnp.isfinite(step))):
                 warnings.warn(
                     "parameter_bias_iterative produced a non-finite "
@@ -896,10 +759,7 @@ class FisherForecast:
     ) -> dict[str, float] | tuple[dict[str, float], dict]:
         """Iterative analogue of :meth:`bias_from_truth_model`.
 
-        Builds ΔD = D_truth − D_fit(θ_fid) via :meth:`_truth_delta_d`,
-        then delegates to :meth:`parameter_bias_iterative` with any
-        forwarded keyword arguments (``max_iter``, ``tol``,
-        ``return_diagnostics``).
+        ``kwargs`` are passed to :meth:`parameter_bias_iterative`.
         """
         return self.parameter_bias_iterative(
             self._truth_delta_d(signal_truth, fiducial_truth), **kwargs)
@@ -909,11 +769,12 @@ class FisherForecast:
     # ------------------------------------------------------------------
 
     def summary(self, name: str = "") -> str:
-        """Human-readable summary of all assumptions and results.
+        """Human-readable summary of the inputs and, once computed, the results.
 
-        Includes instrument channels, efficiency factors, foreground model,
-        fiducial parameters, priors, fixed parameters, ℓ-binning,
-        and (if computed) sigma(r).
+        Lists channels, efficiencies, foreground model, fiducials, priors, ℓ
+        binning and mode counts, then σ for every free parameter. Warns when a
+        bin has fewer than 10 modes (the Gaussian likelihood is a poor
+        approximation), when cond(F) > 1e14, and when F is indefinite.
         """
         lines: list[str] = []
         sep = "-" * 70
@@ -928,13 +789,12 @@ class FisherForecast:
         inst = self._instrument
         sig = self._signal
 
-        # Foreground model
         fg_name = type(sig.foreground_model).__name__
         lines.append(f"Foreground model:  {fg_name}")
         lines.append(f"Mission:           {inst.mission_duration_years:.1f} yr, "
                       f"f_sky = {inst.f_sky:.2f}")
 
-        # Efficiency factors (from first channel — assumed same for all)
+        # Efficiency of the first channel only
         eff = inst.channels[0].efficiency
         lines.append(f"Efficiency:        yield={eff.detector_yield:.2f}, "
                       f"obs_eff={eff.observing_efficiency:.2f}, "
@@ -949,18 +809,12 @@ class FisherForecast:
         lines.append(f"Cross-spectra:     {len(sig.freq_pairs)} "
                       f"({len(inst.channels)} channels)")
 
-        # ν_b = effective number of independent modes per bin; below ~10
-        # the Knox Gaussian likelihood breaks down and Fisher sigma(r) is
-        # structurally narrower than a Hamimeche-Lewis or Wishart
-        # posterior. For synthetic top-hat / Gaussian binning,
-        # ν_b = f_sky × Σ_{ℓ in bin}(2ℓ+1). For measured BPWFs, the
-        # coupling-aware analogue is f_sky × Σ_ℓ W_b(ℓ)² (2ℓ+1).
+        # Below ~10 modes per bin the Gaussian likelihood is narrower than a
+        # Hamimeche-Lewis or Wishart one. Synthetic bins: ν_b = f_sky Σ_{ℓ in b}(2ℓ+1).
+        # Measured windows: f_sky Σ_ℓ W_b(ℓ)² (2ℓ+1).
         if sig.has_measured_bpwf:
             ells_arr = np.asarray(sig.ells)
-            # First-pair-representative for diagnostics. In per-spectrum
-            # mode the BPWFs differ across cross-spectra; bin_centers
-            # follows the same first-pair convention so the two
-            # diagnostics agree.
+            # Per-spectrum windows are represented by the first pair, as in bin_centers.
             W_arr = np.asarray(sig.bin_matrix_per_spectrum[0])
             nu_b = inst.f_sky * (W_arr ** 2 * (2.0 * ells_arr + 1.0)
                                  ).sum(axis=1)
@@ -977,10 +831,7 @@ class FisherForecast:
         nu_b_med = float(np.median(nu_b))
 
         def _fmt_nu(x: float) -> str:
-            # Synthetic top-hats at f_sky~0.7 give ν_b ~ 10²-10⁴; measured
-            # BPWFs at small f_sky (BK-style ~0.01) can give ν_b << 1 for
-            # bins with low row-sums. Switch to scientific below 1 so the
-            # number stays readable instead of collapsing to "0.0".
+            # Scientific notation below 1 (small f_sky), where .1f would print 0.0.
             if abs(x) >= 1.0:
                 return f"{x:.1f}"
             return f"{x:.2e}"
@@ -1030,9 +881,7 @@ class FisherForecast:
             lines.append("Results:")
             lines.append(f"  Free parameters:  {self.n_free}")
 
-            # Fisher condition number: cond(F) > ~1e14 indicates
-            # near-degenerate parameter directions, where the sigmas below
-            # may be dominated by numerical noise rather than data + priors.
+            # Above ~1e14 the sigmas may be dominated by numerical noise.
             try:
                 cond_F = float(jnp.linalg.cond(self._fisher_matrix))
                 cond_line = f"  cond(F):          {cond_F:.2e}"
@@ -1044,9 +893,7 @@ class FisherForecast:
             except Exception:
                 pass
 
-            # Indefiniteness: a Fisher matrix is PSD, so a negative
-            # eigenvalue of the correlation-normalized F means the
-            # covariance solve failed (cond(F) alone does not flag it).
+            # cond(F) does not flag an indefinite F.
             min_eig = self.min_correlation_eigenvalue()
             eig_line = f"  min eig(corr F):  {min_eig:+.2e}"
             if min_eig < 0:

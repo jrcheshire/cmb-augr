@@ -1,29 +1,11 @@
-"""JAX port of bk_analysis/pipeline/util/chi2alpha.m.
+"""Polarization angle on the sky in the BICEP/Keck ``chi2alpha`` convention.
 
-Polarization angle on sky for a BICEP-style detector, given:
+JAX implementation of the BICEP/Keck ``chi2alpha`` routine. alpha does not
+depend on ``ra``. For a detector at the boresight (r = 0) it reduces to
 
-* ``ra``, ``dec`` -- boresight pointing (deg).
-* ``r``, ``theta`` -- detector focal-plane offset: ``r`` is angular distance
-  from the boresight, ``theta`` is the bearing within the focal plane (deg).
-* ``chi`` -- polarization-sensitive direction relative to a fiducial focal-
-  plane direction (deg).
-* ``thetaref`` -- fiducial reference direction for ``chi``. The telescope
-  deck angle enters here: a deck rotation of Delta increments ``thetaref``
-  by Delta uniformly across all detectors; ``theta`` and ``chi`` are
-  intrinsic and don't change. Sign convention: clockwise rotation of the
-  projected boresight on sky = positive deck.
+    alpha = -90 + chi + thetaref
 
-At lat = -90 deg, ``alpha`` is a function of ``(dec, r, theta, chi,
-thetaref)`` only -- not ``ra`` -- because ``reckon`` and ``azimuth`` are
-both equivariant under a common ra shift on the sphere.
-
-For r = 0 (boresight detector) the formula collapses to the closed form
-
-    alpha(boresight) = -90 + chi + thetaref
-
-i.e. ``const + deck`` as derived in ``scripts/southpole_derivation/01_geometry.md``.
-
-Output is wrapped to ``[-180, 180)``.
+(derivation in ``scripts/southpole_derivation/01_geometry.md``).
 """
 from __future__ import annotations
 
@@ -67,12 +49,18 @@ def chi2alpha(
 ) -> jnp.ndarray:
     """Polarization angle on sky, in degrees, wrapped to ``[-180, 180)``.
 
-    JAX-port of ``bk_analysis/pipeline/util/chi2alpha.m``. All angle inputs
-    in degrees. Inputs broadcast to a common shape.
+    All inputs in degrees; they broadcast to a common shape. The r = 0 limit
+    is a separate branch because the off-axis bearing is undefined there; for
+    the same reason gradients in ``dec``, ``r``, and ``theta`` need r > 0.
 
-    The ``r == 0`` branch uses the closed-form Taylor limit of the off-axis
-    formula (``alpha = -90 + theta + chi`` before the fiducial correction)
-    so that the calculation stays well-defined at the boresight.
+    Args:
+        ra, dec: boresight pointing.
+        r: angular distance of the detector from the boresight.
+        theta: bearing of the detector within the focal plane.
+        chi: polarization-sensitive direction relative to ``thetaref``.
+        thetaref: reference direction for ``chi``. The deck angle enters
+            here: a deck rotation of Delta adds Delta for all detectors.
+            Positive is clockwise on the projected boresight.
     """
     ra_r = jnp.deg2rad(ra)
     dec_r = jnp.deg2rad(dec)

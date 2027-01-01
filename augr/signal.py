@@ -1,24 +1,20 @@
-"""
-signal.py — Total signal model and JAX-autodiff Jacobian.
+"""signal.py — Total signal model and JAX-autodiff Jacobian.
 
-Combines CMB BB spectra and foreground spectra into a data vector μ(θ)
-of binned bandpowers across all unique frequency cross-spectra, and
-computes ∂μ/∂θ exactly via jax.jacfwd (forward-mode autodiff, optimal
-since n_params ~ 10 << n_data ~ hundreds).
+Combines CMB and foreground BB spectra into a data vector μ(θ) of binned
+bandpowers over all unique frequency cross-spectra, with ∂μ/∂θ from
+jax.jacfwd.
 
 Data vector ordering:
     [(ν₁×ν₁, b₁), ..., (ν₁×ν₁, bN), (ν₁×ν₂, b₁), ..., (νM×νM, bN)]
 
-where (νᵢ×νⱼ) runs over unique pairs with i ≤ j, and bₖ runs over
-bandpower bins.
+where (νᵢ×νⱼ) runs over unique pairs with i ≤ j, and bₖ over bandpower bins.
 
-Parameter vector ordering (standard mode):
-    [r, A_lens, <foreground parameters in model order>]
+Parameter vector ordering:
+    [r, A_lens, <foreground parameters in model order>]   standard
+    [r, <foreground parameters in model order>]           delensed
 
-In delensed mode, A_lens is replaced by a precomputed residual lensing
-BB spectrum from the iterative QE delensing procedure (see delensing.py),
-and the parameter vector becomes:
-    [r, <foreground parameters in model order>]
+In delensed mode a precomputed residual lensing BB spectrum (see
+delensing.py) replaces A_lens times the lensing template.
 """
 
 from __future__ import annotations
@@ -40,45 +36,18 @@ from augr.spectra import CMBSpectra
 # -----------------------------------------------------------------------
 # Binning helpers (executed once at init, not during JAX tracing)
 # -----------------------------------------------------------------------
-#
-# Two binning paths are supported:
-#
-# 1. Synthetic top-hat / Gaussian over contiguous integer (lo, hi) bin
-#    ranges -- ``_make_bin_edges`` + ``_build_bin_matrix`` below. This
-#    is the analytic-forecast default and supports the per-bin Knox
-#    block-diagonal covariance fast path in ``covariance.py``.
-#
-# 2. Measured bandpower window functions (BICEP/Keck releases, NaMaster
-#    output, bk-jax outputs) -- ``_bandpower_window_to_bin_matrix``
-#    below. The user supplies a (n_bins, n_ells) matrix W with mask-mode
-#    coupling, beam smoothing, apodization, and transfer-function
-#    corrections already baked in. BPWFs typically overlap between
-#    adjacent bins, so the bandpower covariance is no longer
-#    block-diagonal: see ``covariance.bandpower_covariance_full`` for the
-#    overlap-aware Knox sum. ``FisherForecast`` dispatches to the full
-#    path automatically when ``signal_model.has_measured_bpwf`` is True.
-#
-# Sibling contract: BPWFs released by analysis pipelines have the beam
-# baked in, so the noise spectrum that goes alongside them must be
-# beam-deconvolved. ``FisherForecast`` enforces this by requiring
-# ``external_noise_bb`` whenever ``has_measured_bpwf`` is True.
-#
-# Phase 2 (deferred): per-spectrum BPWFs. BICEP/Keck-style releases give
-# one BPWF per cross-spectrum (i, j); the current API applies one
-# ``bin_matrix`` to every spectrum. Generalizing to a (n_bins, n_ells,
-# n_pairs) tensor will require updates to ``data_vector`` and
-# ``_build_M_*``.
 
 def _make_bin_edges(ell_min: int,
                     ell_max: int,
                     ell_per_bin_below: int,
                     delta_ell: int,
                     ell_bins: np.ndarray | None = None) -> list[tuple[int, int]]:
-    """Generate (lo, hi) bin edge pairs.
+    """Inclusive (lo, hi) multipole pairs of the synthetic bins.
 
-    If ell_bins is provided, it is an array of bin edges and we use those.
-    Otherwise: per-ℓ bins for [ell_min, ell_per_bin_below), then uniform
-    Δℓ bins from ell_per_bin_below to ell_max.
+    With ``ell_bins``, bin i covers ell_bins[i] to ell_bins[i+1] - 1, so the
+    last edge is exclusive. Otherwise: per-ℓ bins for
+    [ell_min, ell_per_bin_below), then bins of width delta_ell up to and
+    including ell_max (the last may be narrower).
     """
     if ell_bins is not None:
         edges = np.asarray(ell_bins, dtype=int)
@@ -86,10 +55,8 @@ def _make_bin_edges(ell_min: int,
                 for i in range(len(edges) - 1)]
 
     bins = []
-    # Per-ℓ bins below threshold
     for ell in range(ell_min, min(ell_per_bin_below, ell_max + 1)):
         bins.append((ell, ell))
-    # Uniform Δℓ bins above
     lo = max(ell_per_bin_below, ell_min)
     while lo <= ell_max:
         hi = min(lo + delta_ell - 1, ell_max)
@@ -101,18 +68,16 @@ def _make_bin_edges(ell_min: int,
 def _build_bin_matrix(ells: np.ndarray,
                       bin_edges: list[tuple[int, int]],
                       window: str) -> tuple[jnp.ndarray, jnp.ndarray]:
-    """Build the binning weight matrix W and bin centers.
-
-    W has shape (n_bins, n_ells). Each row is normalized to sum to 1.
-    Multiplying W @ C_ℓ gives the binned bandpowers.
+    """Binning weight matrix W (rows sum to 1) and bin centers.
 
     Args:
         ells:      1-D integer array of all multipoles in the grid.
         bin_edges: List of (lo, hi) pairs from _make_bin_edges.
-        window:    'tophat' or 'gaussian'.
+        window:    'tophat' or 'gaussian' (σ = half the bin width, cut at the
+                   bin edges).
 
     Returns:
-        (W, bin_centers) as JAX arrays.
+        (W, bin_centers), shapes (n_bins, n_ells) and (n_bins,).
     """
     n_ells = len(ells)
     n_bins = len(bin_edges)
@@ -147,27 +112,22 @@ def _bandpower_window_to_bin_matrix(
         target_ells: np.ndarray,
         ell_min: int,
         ell_max: int) -> tuple[jnp.ndarray, jnp.ndarray]:
-    """Interpolate a measured BPWF onto target ell grid; compute bin centers.
+    """Interpolate a measured window onto the target ℓ grid; compute bin centers.
 
-    The user-supplied BPWF is *not* re-normalised: BICEP/Keck-style
-    pipelines release windows already-normalised so that
-    <C_b> = Σ W_bℓ C_ℓ matches the bandpower estimator, and forcing
-    row-sum=1 here would corrupt that calibration.
+    Rows are not renormalized: <C_b> = Σ_ℓ W_b(ℓ) C_ℓ must keep the
+    calibration of the pipeline that released the window.
 
     Args:
         bpwf:        (n_bins, n_ells_in) array of W_b(ell) values.
-        bpwf_ells:   (n_ells_in,) array of multipoles for ``bpwf``.
-                     Must be strictly increasing and cover
-                     [ell_min, ell_max].
+        bpwf_ells:   (n_ells_in,) multipoles, strictly increasing and
+                     covering [ell_min, ell_max].
         target_ells: (n_ells_target,) ell grid of the SignalModel.
-        ell_min, ell_max: SignalModel ell range; used only for the
-                     coverage check.
+        ell_min, ell_max: SignalModel ell range, for the coverage check.
 
     Returns:
-        (W, centers): JAX arrays of shape (n_bins, n_ells_target) and
-        (n_bins,). ``centers[b] = Σ_ℓ ℓ W_b(ℓ) / Σ_ℓ W_b(ℓ)``; for rows
-        whose weight sums to ~zero, falls back to the |W_b| argmax to
-        keep the array finite.
+        (W, centers), shapes (n_bins, n_ells_target) and (n_bins,), with
+        ``centers[b] = Σ_ℓ ℓ W_b(ℓ) / Σ_ℓ W_b(ℓ)``, or the |W_b| peak if the
+        weights sum to zero.
     """
     bpwf = np.asarray(bpwf, dtype=float)
     bpwf_ells = np.asarray(bpwf_ells, dtype=float)
@@ -192,11 +152,7 @@ def _bandpower_window_to_bin_matrix(
         raise ValueError(
             "bandpower_window_ells must be strictly increasing.")
     lo, hi = float(bpwf_ells[0]), float(bpwf_ells[-1])
-    # Mirror the delensed_bb invariant: zero-extrapolation at the
-    # reionization bump (or high-ell tail) would silently null the
-    # BPWF response at multipoles where sigma(r) is most sensitive
-    # for a space mission. Force the user to supply a window that
-    # spans the SignalModel range.
+    # Zero-extrapolating at low ℓ or in the high-ℓ tail would silently drop signal.
     if lo > ell_min or hi < ell_max:
         raise ValueError(
             f"bandpower_window_ells range [{lo:g}, {hi:g}] must cover "
@@ -206,11 +162,6 @@ def _bandpower_window_to_bin_matrix(
     n_ells_target = target_ells.shape[0]
     W_out = np.zeros((n_bins, n_ells_target))
     for b in range(n_bins):
-        # Linear interp on the supplied grid; outside [bpwf_ells[0],
-        # bpwf_ells[-1]] zero-extrapolate (we already enforced the
-        # supplied range covers [ell_min, ell_max], so this is only
-        # exercised when target_ells extends outside that range, which
-        # shouldn't happen for a SignalModel-derived grid).
         W_out[b] = np.interp(target_ells, bpwf_ells, bpwf[b],
                              left=0.0, right=0.0)
 
@@ -218,10 +169,7 @@ def _bandpower_window_to_bin_matrix(
     for b in range(n_bins):
         wsum = W_out[b].sum()
         if abs(wsum) < 1e-15:
-            # Pathological row (e.g. a BPWF whose support is entirely
-            # outside [ell_min, ell_max] after interpolation). Fall back
-            # to the |W| peak position so bin_centers stays finite; the
-            # row will contribute negligibly to the data vector anyway.
+            # No weight inside [ell_min, ell_max]: use the |W| peak to keep the center finite.
             centers[b] = float(target_ells[int(np.argmax(np.abs(W_out[b])))])
         else:
             centers[b] = float((target_ells * W_out[b]).sum() / wsum)
@@ -236,30 +184,20 @@ def _pack_per_spectrum_bpwfs(
         ell_min: int,
         ell_max: int,
         freq_pairs: list[tuple[int, int]]) -> tuple[jnp.ndarray, jnp.ndarray]:
-    """Pack a dict of measured BPWFs into the (n_pairs, n_bins, n_ells) tensor.
-
-    Per-spectrum BPWFs: BICEP/Keck-style multi-frequency analyses produce
-    one bandpower window per (i, j) cross-spectrum because per-channel
-    masks, transfer functions, and beam scales differ. The dict keys are
-    `(i_ch, j_ch)` channel-index tuples; either ordering `(i, j)` or
-    `(j, i)` is accepted and canonicalised to `(min, max)`.
+    """Pack a dict of measured windows into an (n_pairs, n_bins, n_ells) tensor.
 
     Args:
-        bpwf_by_pair: ``{(i_ch, j_ch): W}`` with each W shape
-                      ``(n_bins, n_ells_in)``. Every pair listed in
-                      ``freq_pairs`` must be present; no extras allowed.
-        bpwf_ells:    Shared ℓ grid for every BPWF in the dict.
+        bpwf_by_pair: ``{(i_ch, j_ch): W}`` with each W of shape
+                      ``(n_bins, n_ells_in)``, in either channel order.
+                      Must hold exactly the pairs in ``freq_pairs``.
+        bpwf_ells:    ℓ grid shared by every window.
         target_ells:  SignalModel ℓ grid.
         ell_min, ell_max: SignalModel ell range.
-        freq_pairs:   Canonical (i ≤ j) pair list from SignalModel,
-                      defining the order along the leading axis of the
-                      output tensor.
+        freq_pairs:   (i ≤ j) pairs setting the order of the leading axis.
 
     Returns:
-        ``(W_3d, centers_first_pair)`` -- W_3d shape
-        ``(n_pairs, n_bins, n_ells_target)``; centers_first_pair shape
-        ``(n_bins,)`` derived from ``freq_pairs[0]`` (mode-agnostic
-        first-pair representative consumed by ``bin_centers``).
+        ``(W_3d, centers)``, shapes ``(n_pairs, n_bins, n_ells_target)`` and
+        ``(n_bins,)``; the centers are those of ``freq_pairs[0]``.
     """
     if not isinstance(bpwf_by_pair, dict):
         raise TypeError(
@@ -268,7 +206,6 @@ def _pack_per_spectrum_bpwfs(
     if len(bpwf_by_pair) == 0:
         raise ValueError("bandpower_window dict is empty.")
 
-    # Canonicalise keys to (min, max) and detect collisions.
     canonical: dict[tuple[int, int], np.ndarray] = {}
     for key, W in bpwf_by_pair.items():
         if not (isinstance(key, tuple) and len(key) == 2
@@ -297,9 +234,6 @@ def _pack_per_spectrum_bpwfs(
             f"{sorted(extra)}. Channel indices must be in "
             f"[0, n_channels).")
 
-    # Build the per-pair (n_bins, n_ells_target) blocks via the existing
-    # 2-D helper (validates shape, finiteness, range, monotonicity), then
-    # stack in freq_pairs order.
     rows: list[jnp.ndarray] = []
     centers_first: jnp.ndarray | None = None
     n_bins_ref: int | None = None
@@ -328,10 +262,7 @@ def _pack_per_spectrum_bpwfs(
 
 def flatten_params(params_dict: dict[str, float],
                    names: list[str]) -> jnp.ndarray:
-    """Convert a parameter dict to a flat JAX array in the given order.
-
-    Missing keys raise KeyError so mismatches are caught early.
-    """
+    """Flat JAX array of ``params_dict`` values in the order of ``names`` (KeyError if missing)."""
     return jnp.array([params_dict[n] for n in names])
 
 
@@ -348,50 +279,37 @@ def unflatten_params(params_array: jnp.ndarray,
 class SignalModel:
     """Total signal model: CMB + foregrounds → binned bandpower data vector.
 
-    The data vector μ(θ) stacks all unique (i ≤ j) cross-frequency spectra
-    across all bandpower bins. It is differentiable in all parameters via
-    jax.jacfwd.
+    Spectra are C_ℓ in μK² (CMB thermodynamic), without beams.
 
     Args:
-        instrument:        Instrument specification (defines channels, f_sky).
+        instrument:        Instrument specification (defines the channels).
         foreground_model:  Any object satisfying the ForegroundModel Protocol.
         cmb_spectra:       CMBSpectra instance with loaded templates.
-        ell_bins:          Optional array of bin edges (overrides auto-binning).
-        ell_min:           Minimum multipole (default 2).
-        ell_max:           Maximum multipole (default 300).
+        ell_bins:          Optional bin edges, the last one exclusive; replaces
+                           delta_ell and ell_per_bin_below. Keep the bins
+                           inside [ell_min, ell_max].
+        ell_min:           Minimum multipole.
+        ell_max:           Maximum multipole (inclusive).
         delta_ell:         Bin width for uniform bins above ell_per_bin_below.
-        ell_per_bin_below: Per-ℓ bins for ℓ < this value (default 30).
+        ell_per_bin_below: Per-ℓ bins for ℓ < this value.
         window:            Bin window function: 'tophat' or 'gaussian'.
-        bandpower_window:  Optional measured BPWF. Two modes:
-
-                           * Shared (Phase 1): a 2-D array of shape
-                             ``(n_bins, n_ells)`` applied identically
-                             to every cross-frequency spectrum.
-                           * Per-spectrum (Phase 2): a dict
-                             ``{(i_ch, j_ch): W}`` with one
-                             ``(n_bins, n_ells)`` BPWF per cross-
-                             spectrum -- captures per-channel mask /
-                             transfer-function / beam differences in
-                             multi-frequency releases (BICEP/Keck,
-                             bk-jax). Either key ordering ``(i, j)``
-                             or ``(j, i)`` is accepted; entries are
-                             canonicalised to ``(min, max)``. Every
-                             pair in ``freq_pairs`` must be supplied.
-
-                           When supplied (either mode), ``ell_bins`` /
-                           ``delta_ell`` / ``ell_per_bin_below`` /
-                           ``window`` are ignored and ``has_measured_bpwf``
-                           becomes True so that downstream consumers
-                           (FisherForecast, the covariance routines)
-                           take the overlap-aware full-covariance path.
-        bandpower_window_ells: 1-D array of multipoles for
-                           ``bandpower_window``; must span
-                           [ell_min, ell_max]. Required when
-                           ``bandpower_window`` is supplied. In
-                           per-spectrum mode this is a single shared
-                           grid for every BPWF in the dict; pre-
-                           interpolate if your sources used different
-                           grids.
+        use_jit:           JIT-compile the Jacobian.
+        delensed_bb:       Optional residual lensing BB spectrum; removes
+                           A_lens from the parameters.
+        delensed_bb_ells:  Multipoles of delensed_bb; must span
+                           [ell_min, ell_max].
+        residual_template_cl, residual_template_ells: Deprecated; use a
+                           ResidualTemplateForegroundModel as foreground_model.
+        bandpower_window:  Optional measured bandpower window function, which
+                           replaces all synthetic binning options. Either a
+                           ``(n_bins, n_ells)`` array shared by all
+                           cross-spectra, or a dict ``{(i_ch, j_ch): W}`` with
+                           one such array for every pair in ``freq_pairs``
+                           (either channel order). Rows are not renormalized.
+                           Overlapping windows couple bins, so covariances use
+                           the full (n_data, n_data) form.
+        bandpower_window_ells: 1-D multipoles of ``bandpower_window``, shared
+                           by all windows; must span [ell_min, ell_max].
     """
 
     def __init__(self,
@@ -417,11 +335,7 @@ class SignalModel:
         self._instrument = instrument
         self._cmb = cmb_spectra
 
-        # Back-compat: the residual template used to be a SignalModel
-        # keyword; it now lives in the foreground models. Route the
-        # deprecated keyword through ResidualTemplateForegroundModel so the
-        # rest of __init__ sees a single foreground model and A_res is just
-        # another (trailing) foreground parameter.
+        # Deprecated keyword: convert to an equivalent foreground model.
         if residual_template_cl is not None:
             warnings.warn(
                 "SignalModel(residual_template_cl=..., "
@@ -446,13 +360,9 @@ class SignalModel:
                 foreground_model = residual_model
         self._fg_model = foreground_model
 
-        # Delensed mode: precomputed residual lensing BB replaces A_lens
         self._delensed = delensed_bb is not None
 
-        # Slice bounds for the foreground-parameter block within the full
-        # flat parameter vector. Using explicit (start, end) avoids relying
-        # on "everything after r/A_lens" and lets extra trailing params
-        # (e.g. A_res from a residual template) coexist cleanly.
+        # Foreground-parameter block of the flat parameter vector.
         n_fg = len(foreground_model.parameter_names)
         self._fg_start = 1 if self._delensed else 2
         self._fg_end = self._fg_start + n_fg
@@ -462,34 +372,24 @@ class SignalModel:
         else:
             base_names = ["r", "A_lens", *list(foreground_model.parameter_names)]
 
-        # A_res (when a residual template is used) is now an ordinary
-        # trailing foreground parameter carried by the foreground model, so
-        # it is already included in base_names above — no special handling.
         self._param_names = base_names
 
-        # Frequency pairs: unique (i ≤ j), stored as (channel_index, channel_index)
         n_chan = len(instrument.channels)
         self._freq_pairs: list[tuple[int, int]] = [
             (i, j)
             for i in range(n_chan)
             for j in range(i, n_chan)
         ]
-        # Store frequencies as plain Python floats (not traced by JAX)
+        # Plain Python floats, so JAX does not trace them.
         self._freqs: tuple[float, ...] = tuple(
             ch.nu_ghz for ch in instrument.channels
         )
 
-        # Ell grid: all integer multipoles from ell_min to ell_max
         ells_np = np.arange(ell_min, ell_max + 1, dtype=float)
         self._ells = jnp.array(ells_np)
 
-        # Pre-interpolate delensed BB onto our ell grid (not JAX-traced).
-        # The supplied array must cover [ell_min, ell_max] in full;
-        # zero-extrapolation outside that range would silently null the
-        # residual lensing BB (critical at the reionization bump where
-        # sigma(r) is most sensitive for a space mission, and equally
-        # bad at high ell where the residual rises toward the lensing
-        # peak).
+        # The input must cover [ell_min, ell_max]: extrapolating with zeros would
+        # silently remove residual lensing power.
         if self._delensed:
             if delensed_bb_ells is None:
                 raise ValueError(
@@ -515,11 +415,8 @@ class SignalModel:
         else:
             self._delensed_bb = None
 
-        # Binning. Three paths converge into a single internal 3-D
-        # tensor ``_bin_matrix_3d`` of shape (n_pairs, n_bins, n_ells)
-        # that the covariance / data-vector code consumes uniformly.
-        # Shared / synthetic modes also keep a 2-D ``_bin_matrix`` for
-        # backward-compat reads via the public ``bin_matrix`` property.
+        # Every mode fills _bin_matrix_3d, (n_pairs, n_bins, n_ells); _bin_matrix is
+        # the shared 2-D form where one exists.
         if (bandpower_window is None) != (bandpower_window_ells is None):
             raise ValueError(
                 "bandpower_window and bandpower_window_ells must be "
@@ -535,9 +432,6 @@ class SignalModel:
                     np.asarray(bandpower_window_ells),
                     ells_np, ell_min, ell_max,
                     self._freq_pairs))
-            # The 2-D shared bin_matrix is undefined in per-spectrum
-            # mode; access raises with a pointer to the 3-D / accessor
-            # API.
             self._bin_matrix = None
             self._bin_edges = None
         elif self._has_measured_bpwf:
@@ -546,15 +440,9 @@ class SignalModel:
                     np.asarray(bandpower_window),
                     np.asarray(bandpower_window_ells),
                     ells_np, ell_min, ell_max))
-            # broadcast_to is a view (no extra memory); JAX handles
-            # ``W_3d[s]`` indexing without materialising.
             self._bin_matrix_3d = jnp.broadcast_to(
                 self._bin_matrix,
                 (n_pairs, *self._bin_matrix.shape))
-            # bin_edges has no meaningful definition for an arbitrary
-            # BPWF (a Gaussian wing extends to infinity at any
-            # tolerance). Downstream consumers gate on
-            # has_measured_bpwf before reading it.
             self._bin_edges = None
         else:
             bin_edges = _make_bin_edges(ell_min, ell_max,
@@ -567,8 +455,6 @@ class SignalModel:
                 (n_pairs, *self._bin_matrix.shape))
             self._bin_edges = bin_edges
 
-        # JIT-compiled Jacobian: traced once, cached for same-shape inputs.
-        # data_vector itself stays un-JIT'd so jacfwd can trace through it.
         _jacfwd = jax.jacfwd(self.data_vector)
         self._jacobian_fn = jax.jit(_jacfwd) if use_jit else _jacfwd
 
@@ -578,15 +464,17 @@ class SignalModel:
 
     @property
     def parameter_names(self) -> list[str]:
-        """All model parameters in data-vector order."""
+        """All model parameters, in parameter-vector order."""
         return list(self._param_names)
 
     @property
     def n_params(self) -> int:
+        """Length of the parameter vector."""
         return len(self._param_names)
 
     @property
     def n_bins(self) -> int:
+        """Number of bandpower bins."""
         return len(self._bin_centers)
 
     @property
@@ -616,14 +504,10 @@ class SignalModel:
 
     @property
     def bin_matrix(self) -> jnp.ndarray:
-        """Shared bandpower-binning weight matrix W, shape (n_bins, n_ells).
+        """Shared binning matrix W, shape (n_bins, n_ells); bandpowers are W @ C_ℓ.
 
-        Applied to a C_ℓ vector on the ``ells`` grid, W @ C yields the
-        bandpowers on the ``bin_centers`` grid. Available in synthetic
-        binning and shared-BPWF modes; raises in per-spectrum BPWF mode
-        (where W differs per cross-spectrum) -- use
-        ``bin_matrix_per_spectrum`` or ``bandpower_window_for(i, j)``
-        instead.
+        Raises ValueError with per-spectrum windows; use
+        ``bin_matrix_per_spectrum`` or ``bandpower_window_for(i, j)`` there.
         """
         if self._is_per_spectrum_bpwf:
             raise ValueError(
@@ -637,22 +521,17 @@ class SignalModel:
 
     @property
     def bin_matrix_per_spectrum(self) -> jnp.ndarray:
-        """Per-spectrum BPWF tensor of shape (n_pairs, n_bins, n_ells).
+        """Binning matrices per cross-spectrum, shape (n_pairs, n_bins, n_ells).
 
-        Always defined: in synthetic and shared-BPWF modes this is a
-        broadcast view of the 2-D ``bin_matrix``; in per-spectrum BPWF
-        mode it carries one window per cross-spectrum, ordered to match
-        ``freq_pairs``.
+        Defined in every binning mode, ordered as ``freq_pairs``.
         """
         return self._bin_matrix_3d
 
     def bandpower_window_for(self, i_ch: int,
                              j_ch: int) -> jnp.ndarray:
-        """Return the BPWF for cross-spectrum (i_ch, j_ch), shape (n_bins, n_ells).
+        """Binning matrix of cross-spectrum (i_ch, j_ch), shape (n_bins, n_ells).
 
-        Mode-agnostic accessor: works in synthetic, shared-BPWF, and
-        per-spectrum BPWF modes. Channel-index ordering is canonicalised
-        to ``(min, max)``.
+        Defined in every binning mode; the channel order does not matter.
         """
         a, b = sorted((int(i_ch), int(j_ch)))
         try:
@@ -666,39 +545,29 @@ class SignalModel:
 
     @property
     def bin_edges(self) -> list[tuple[int, int]] | None:
-        """Bandpower bin edges as a list of (lo, hi) multipole pairs.
+        """Inclusive (lo, hi) multipole pairs of the bins.
 
-        Returns ``None`` when the bin matrix was supplied as a measured
-        BPWF, where (lo, hi) intervals are not a meaningful description
-        of the bin support. Use ``bin_centers`` for the per-bin
-        characteristic multipole and ``bin_matrix`` for the full window.
+        ``None`` with a measured bandpower window; use ``bin_centers`` or the
+        window itself there.
         """
         return self._bin_edges
 
     @property
     def has_measured_bpwf(self) -> bool:
-        """True if ``bin_matrix`` was supplied as measured BPWFs.
+        """True if a measured bandpower window was supplied.
 
-        Downstream consumers (``FisherForecast``, the covariance
-        routines) gate on this to take the overlap-aware full-covariance
-        path: the per-bin block-diagonal Knox approximation breaks for
-        BPWFs that overlap between adjacent bins.
+        Its bins may overlap, so the covariance is not block-diagonal in bins.
         """
         return self._has_measured_bpwf
 
     @property
     def is_per_spectrum_bpwf(self) -> bool:
-        """True iff a per-spectrum (dict-of-pairs) BPWF was supplied.
-
-        Implies ``has_measured_bpwf`` is also True. Steers the
-        covariance Knox sum onto the 3-D einsum that picks up
-        per-pair BPWF differences.
-        """
+        """True if one window per cross-spectrum (a dict) was supplied."""
         return self._is_per_spectrum_bpwf
 
     @property
     def frequencies(self) -> tuple[float, ...]:
-        """Channel frequencies in GHz, in the same order as freq_pairs."""
+        """Channel frequencies in GHz, indexed by the channel indices of ``freq_pairs``."""
         return self._freqs
 
     @property
@@ -711,22 +580,18 @@ class SignalModel:
     # ------------------------------------------------------------------
 
     def data_vector(self, params: jnp.ndarray) -> jnp.ndarray:
-        """Compute the model bandpower data vector μ(θ).
+        """Model bandpower data vector μ(θ).
 
         Args:
-            params: Flat JAX array of length n_params.
-                    Order: [r, (A_lens), <foreground params>].
-                    A_lens is present only in non-delensed mode. A_res, when
-                    a ResidualTemplateForegroundModel is used, is the final
-                    foreground parameter.
+            params: Flat JAX array of length n_params, ordered as
+                    ``parameter_names``: [r, (A_lens), <foreground params>].
 
         Returns:
-            Flat JAX array of length n_data = n_spectra × n_bins.
+            Flat JAX array of length n_data = n_spectra × n_bins [μK²].
             Ordering: spectra vary slowest, bins vary fastest.
         """
         r = params[0]
         if self._delensed:
-            # CMB BB = r × tensor + precomputed residual lensing
             cl_cmb = (r * self._cmb.cl_tensor_r1(self._ells)
                       + self._delensed_bb)
         else:
@@ -735,10 +600,6 @@ class SignalModel:
 
         fg_params = params[self._fg_start:self._fg_end]
 
-        # Build bandpowers for each frequency pair. In per-spectrum BPWF
-        # mode the bin matrix differs per pair; in shared / synthetic
-        # modes ``_bin_matrix_3d`` is a broadcast view of the 2-D matrix
-        # so the same code path works without extra memory.
         bandpowers = []
         for s, (i_ch, j_ch) in enumerate(self._freq_pairs):
             nu_i = self._freqs[i_ch]
@@ -754,10 +615,7 @@ class SignalModel:
         return jnp.concatenate(bandpowers)
 
     def jacobian(self, params: jnp.ndarray) -> jnp.ndarray:
-        """Compute ∂μ/∂θ via JAX forward-mode automatic differentiation.
-
-        Forward mode (jacfwd) is optimal here because n_params (~10)
-        is much smaller than n_data (~hundreds).
+        """∂μ/∂θ by forward-mode automatic differentiation.
 
         Args:
             params: Flat JAX array of length n_params.
@@ -774,18 +632,13 @@ class SignalModel:
     def cmb_bb_unbinned(self, params: jnp.ndarray,
                         delensed_bb_override: jnp.ndarray | None = None
                         ) -> jnp.ndarray:
-        """CMB BB spectrum on the ell grid, from parameters.
+        """CMB BB spectrum [μK²] on the ``ells`` grid.
 
-        Handles both standard (r, A_lens) and delensed (r only) modes.
-
-        In delensed mode, ``delensed_bb_override`` (on ``self._ells``, same
-        grid as the construction-time ``delensed_bb``) replaces the frozen
-        residual lensing spectrum.  This lets the differentiable design
-        forward substitute a design-dependent residual (self-consistent
-        delensing) without rebuilding the SignalModel -- the residual is
-        additive in r, so it changes only the fiducial CMB BB (hence the
-        covariance), never the Jacobian.  Ignored/None reproduces the frozen
-        spectrum exactly.
+        ``delensed_bb_override`` (on ``ells``) replaces the residual lensing
+        spectrum given at construction, so a design-dependent residual can be
+        traced without rebuilding the model. The residual is additive, so it
+        changes the covariance but not the Jacobian. Raises ValueError if the
+        model is not in delensed mode.
         """
         r = params[0]
         if self._delensed:
@@ -801,13 +654,7 @@ class SignalModel:
         return self._cmb.cl_bb(self._ells, r, A_lens)
 
     def fg_params_from(self, params: jnp.ndarray) -> jnp.ndarray:
-        """Extract the foreground-parameter block from the full vector.
-
-        Slices exactly the block consumed by ``foreground_model.cl_bb``.
-        When a ResidualTemplateForegroundModel (or a composite containing
-        one) is used, ``A_res`` is the trailing foreground parameter and is
-        therefore included here.
-        """
+        """Foreground block of the full parameter vector, as ``foreground_model.cl_bb`` takes it."""
         return params[self._fg_start:self._fg_end]
 
     # ------------------------------------------------------------------
@@ -815,14 +662,9 @@ class SignalModel:
     # ------------------------------------------------------------------
 
     def spectrum_slice(self, i_ch: int, j_ch: int) -> slice:
-        """Return the slice of the data vector for cross-spectrum (i, j).
-
-        Useful for extracting a single cross-spectrum's bandpowers from
-        the full data vector.
-        """
+        """Slice of the data vector holding cross-spectrum (i_ch, j_ch), in either order."""
         try:
             idx = self._freq_pairs.index((i_ch, j_ch))
         except ValueError:
-            # Try swapped order
             idx = self._freq_pairs.index((j_ch, i_ch))
         return slice(idx * self.n_bins, (idx + 1) * self.n_bins)

@@ -1,39 +1,11 @@
-"""augr.parallel -- process-pool helpers.
+"""Process-pool helpers.
 
-Consolidates the multiprocessing + BLAS-env + AUGR_DELENS_WORKERS
-boilerplate that augr scripts (and external callers like
-JPL_CMBprobe_2026's `sweep_dmirror.py` / `aperture_sweep.py`)
-reimplement piecewise. Two entry points:
+:func:`process_pool` is a spawn-context ``multiprocessing.Pool`` that limits BLAS threads and
+sets ``AUGR_DELENS_WORKERS`` for its workers; :func:`parallel_map` and
+:func:`parallel_imap_unordered` map a function over it, or serially for one worker.
 
-* :func:`process_pool` -- context manager yielding a spawn-context
-  ``multiprocessing.Pool``, or ``None`` when ``n_workers <= 1`` so the
-  caller can fall back to a serial loop without a parallel branch in
-  outer code.
-* :func:`parallel_map` -- convenience wrapping :func:`process_pool` for
-  the "just map a callable over args" case; always returns a list.
-
-Plus helpers callers reach for directly: :func:`cpu_count`,
-:func:`workers_for_outer`, :func:`pin_blas_env`,
-:func:`kill_orphan_workers`.
-
-When this module is enough on its own:
-
-* ``scripts/broom_residual_template.py`` MC sim loop.
-* ``scripts/validate_pico.py`` per-case forecast sweeps.
-* JPL-side ``aperture_sweep.py`` / ``sweep_dmirror.py``.
-
-When this module is **not** the right tool:
-
-* The per-L Wigner-3j parallelism in ``iterate_delensing`` and
-  ``compute_n0_mv``. That one is a module-level lazy
-  ``concurrent.futures.ProcessPoolExecutor`` rather than a
-  context-managed Pool, because the outer routine calls into it from
-  many call sites within a single forecast and the pool's startup cost
-  is non-trivial. ``augr/delensing.py`` imports :func:`cpu_count` from
-  here for its env-policy default but keeps its own pool object.
-* Anything inside a ``jax.jit``-traced compute graph -- use
-  ``jax.vmap`` / ``jax.pmap``. See :mod:`augr.sweep` for ready-made
-  vmap wrappers over the differentiable forward path.
+For traced JAX code use ``jax.vmap`` (see :mod:`augr.sweep`). The per-L Wigner pool of
+:mod:`augr.delensing` is separate and is sized by ``AUGR_DELENS_WORKERS``.
 """
 
 from __future__ import annotations
@@ -50,17 +22,14 @@ _BLAS_ENV_VARS = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS")
 
 
 def cpu_count() -> int:
-    """``os.cpu_count()`` with a 1-fallback."""
+    """``os.cpu_count()``, or 1 when it is unknown."""
     return os.cpu_count() or 1
 
 
 def workers_for_outer(n_outer: int) -> int:
-    """Inner worker count for a nested-pool caller.
+    """Inner workers per process, ``max(1, cpu_count() // n_outer)``, under ``n_outer`` processes.
 
-    Returns ``max(1, cpu_count() // n_outer)`` -- the recurring math
-    when an outer ``multiprocessing.Pool`` wants each child to run
-    with N inner workers without oversubscribing all-cores × N.
-    ``n_outer <= 0`` returns the full ``cpu_count()``.
+    ``n_outer <= 0`` returns ``cpu_count()``.
     """
     if n_outer <= 0:
         return cpu_count()
@@ -68,28 +37,19 @@ def workers_for_outer(n_outer: int) -> int:
 
 
 def resolve_delens_workers(n_outer: int) -> int:
-    """Recommended ``AUGR_DELENS_WORKERS`` value for a parent with pool size ``n_outer``.
+    """Default ``AUGR_DELENS_WORKERS`` for a pool of size ``n_outer``.
 
-    Identical math to :func:`workers_for_outer`; named for clarity at
-    call sites that read like "compute the delens-workers env value".
-    Used by :func:`process_pool` as the default when the caller does
-    not pass ``delens_workers`` explicitly.
+    Same as :func:`workers_for_outer`.
     """
     return workers_for_outer(n_outer)
 
 
 def pin_blas_env() -> dict[str, str | None]:
-    """Set BLAS thread counts to 1 in the parent process env.
+    """Set ``OMP_`` / ``MKL_`` / ``OPENBLAS_NUM_THREADS`` to 1 in this process's environment.
 
-    Sets ``OMP_NUM_THREADS`` / ``MKL_NUM_THREADS`` /
-    ``OPENBLAS_NUM_THREADS`` via :func:`os.environ.setdefault`, so
-    values the user already configured are preserved. Spawn-context
-    children inherit the parent env at process creation, so this
-    pinning propagates into pool workers.
-
-    Returns the prior values (``None`` for vars that were unset
-    before the call) for any caller that wants to restore them.
-    Idempotent: a second call is a no-op.
+    Variables that are already set keep their value. Spawned children inherit the
+    environment. Returns the prior values (``None`` where unset), for a caller that wants to
+    restore them.
     """
     prior: dict[str, str | None] = {}
     for var in _BLAS_ENV_VARS:
@@ -106,65 +66,33 @@ def process_pool(
     delens_workers: int | None = None,
     maxtasksperchild: int | None = None,
 ) -> Iterator[Pool | None]:
-    """Spawn-context :class:`multiprocessing.pool.Pool` with BLAS + delens-workers policy.
+    """Context manager for a spawn-context :class:`multiprocessing.pool.Pool`.
 
-    Yields a ``Pool`` when ``n_workers > 1``, or ``None`` when
-    ``n_workers <= 1`` so callers can branch on a single ``with`` block
-    rather than maintaining two parallel code paths.
+    Yields ``None`` when ``n_workers <= 1``; the caller then loops serially.
 
     Parameters
     ----------
     n_workers
-        Number of pool workers. Values ``<= 1`` disable the pool.
+        Number of pool workers.
     pin_blas
-        If True (default), calls :func:`pin_blas_env` before pool
-        creation so spawn children inherit OMP/MKL/OPENBLAS=1. Set
-        False if you know your worker is JAX-only and the pinning is
-        unwanted; in practice pinning is harmless either way.
+        Call :func:`pin_blas_env` before creating the pool. The setting stays in the parent's
+        environment after exit.
     delens_workers
-        Sets ``AUGR_DELENS_WORKERS`` in the parent env before pool
-        creation so workers inherit it. ``None`` (default) means:
-        leave the parent's existing value alone if it is already set,
-        else use ``resolve_delens_workers(n_workers)`` so
-        outer × inner ≈ ``cpu_count()``. Explicit ``int`` always wins.
-        Restored on exit to the prior state.
+        ``AUGR_DELENS_WORKERS`` for the workers. ``None`` keeps the parent's value if set, else
+        uses ``resolve_delens_workers(n_workers)``. The parent's value is restored on exit.
     maxtasksperchild
-        Forwarded to :class:`multiprocessing.pool.Pool`. ``None``
-        (default) keeps the standard behaviour: each worker lives for
-        the whole pool and is reused for every task it pulls. A finite
-        value recycles a worker (clean ``exit`` + fresh ``spawn``)
-        after it has completed that many tasks, which **bounds RSS
-        growth across tasks** -- the failure mode that OOM-kills a
-        long-lived worker when per-task allocations (JAX/XLA
-        retention, ducc0 buffers, large transient arrays) accumulate
-        over hundreds of tasks. Set ``1`` for the tightest ceiling (a
-        fresh process per task) at the cost of re-paying per-process
-        import / warm-up; a small value (2-4) amortises that.
-        Recycling happens on *clean* task completion only -- a worker
-        SIGKILLed mid-task (e.g. by the OS OOM-killer) is not recycled
-        and will hang ``map`` / ``imap``; see
-        :func:`parallel_imap_unordered`'s ``result_timeout`` watchdog
-        for the fail-fast on that path.
-
-    Yields
-    ------
-    multiprocessing.pool.Pool or None
-        Use as ``with process_pool(n) as pool:``. If ``pool`` is
-        ``None``, fall back to a serial Python loop; else call
-        ``pool.map(fn, args)``.
+        Tasks a worker completes before it is replaced by a fresh process; bounds memory that
+        accumulates across tasks, at the cost of repeated imports. ``None`` never replaces
+        workers. A worker killed mid-task (e.g. out of memory) loses its task and ``map``
+        waits forever; see ``result_timeout`` in :func:`parallel_imap_unordered`.
 
     Notes
     -----
-    Worker functions must be picklable for spawn semantics:
-    module-level (not closures), with module-level globals re-bound
-    inside the worker if the worker reads them (see
-    ``scripts/broom_residual_template.py:_run_one_sim``).
+    Worker functions must be picklable: defined at module level, and not reliant on globals
+    set at run time in the parent.
 
-    On normal exit the pool is closed and joined; on exception inside
-    the ``with`` it is terminated and joined before the exception
-    propagates. Worker subprocesses outliving a hard parent kill
-    (Ctrl-C that bypasses ``__exit__``, SIGKILL) need
-    :func:`kill_orphan_workers`.
+    The pool is closed and joined on normal exit, terminated and joined on an exception. If
+    the parent is killed outright, its workers can survive; see :func:`kill_orphan_workers`.
     """
     if n_workers <= 1:
         yield None
@@ -208,11 +136,10 @@ def parallel_map(
     delens_workers: int | None = None,
     maxtasksperchild: int | None = None,
 ) -> list:
-    """``pool.map`` convenience: serial when ``workers <= 1``, parallel otherwise.
+    """``[fn(a) for a in args]``, in input order, on :func:`process_pool` when ``workers > 1``.
 
-    Always returns a list in input order. Wraps :func:`process_pool`
-    so the BLAS-pin / ``AUGR_DELENS_WORKERS`` / ``maxtasksperchild``
-    policy is identical to the context-manager path.
+    ``chunksize`` is that of ``Pool.map``; the other arguments are those of
+    :func:`process_pool`.
     """
     with process_pool(
         workers,
@@ -236,38 +163,23 @@ def parallel_imap_unordered(
     maxtasksperchild: int | None = None,
     result_timeout: float | None = None,
 ) -> Iterator:
-    """Streaming ``pool.imap_unordered``: yields results **as they complete**.
+    """Yield ``fn(a)`` for each ``a`` in ``args`` as the results complete.
 
-    Unlike :func:`parallel_map` (which blocks until every task is done and
-    returns one list), this is a generator: each result is yielded the moment
-    a worker finishes it. That lets the caller act on partial progress --
-    checkpoint each completed task to disk, print a heartbeat, update an ETA --
-    so a crash or kill loses at most the in-flight tasks rather than the whole
-    run. Results arrive in **completion order, not input order**; the worker
-    must therefore return enough identity in its payload for the caller to
-    place it (e.g. return ``(key, value)``).
-
-    Serial fallback (``workers <= 1``) yields in input order, one ``fn(a)`` at
-    a time, so the streaming-consumer code path is identical with and without a
-    pool.
+    Lets the caller save or report partial progress. With ``workers > 1`` the results come in
+    completion order, so ``fn`` should return enough to identify its input; serially they come
+    in input order.
 
     Parameters
     ----------
-    fn, args, workers, chunksize, pin_blas, delens_workers, maxtasksperchild
+    fn, args, workers, pin_blas, delens_workers, maxtasksperchild
         As for :func:`parallel_map` / :func:`process_pool`.
+    chunksize
+        Must be 1 when ``workers > 1``.
     result_timeout
-        Watchdog, in seconds. ``None`` (default) waits indefinitely for the
-        next result (standard ``imap_unordered`` behaviour). A finite value is
-        the maximum time to wait for *any* one task to complete; if no result
-        arrives within it, a :class:`multiprocessing.TimeoutError` is raised
-        and the pool is terminated. This is the fail-fast for a deadlocked
-        pool -- e.g. a worker SIGKILLed by the OS OOM-killer, which leaves
-        ``imap_unordered`` waiting forever on a result that will never arrive
-        while the surviving workers go idle. Size it well above a single
-        task's wall time (it also bounds the gap between the *last* few
-        results, when fewer tasks than workers remain) so a slow-but-live task
-        does not trip it. Pairs with caller-side checkpointing: a tripped
-        watchdog becomes a clean, resumable stop instead of a silent hang.
+        Maximum wait [s] for the next result; ``None`` waits forever. On expiry the pool is
+        terminated and :class:`multiprocessing.TimeoutError` is raised. This is the only
+        protection against a worker killed by the operating system, whose result never
+        arrives. Set it well above the longest single task.
     """
     with process_pool(
         workers,
@@ -279,10 +191,7 @@ def parallel_imap_unordered(
             for a in args:
                 yield fn(a)
             return
-        # IMapUnorderedIterator.next(timeout) raises multiprocessing.TimeoutError
-        # if no result lands within `timeout`, and StopIteration when drained.
-        # Letting the TimeoutError propagate out of this `with` triggers
-        # process_pool's `except BaseException: pool.terminate()` path.
+        # A TimeoutError from next() leaves the `with` block, which terminates the pool.
         it = pool.imap_unordered(fn, args, chunksize)
         while True:
             try:
@@ -292,42 +201,23 @@ def parallel_imap_unordered(
 
 
 def kill_orphan_workers(name_filter: str = "spawn_main") -> int:
-    """SIGKILL processes whose command line matches ``name_filter``.
+    """SIGKILL every process whose command line matches ``name_filter``, except this one.
 
-    Recipe for the case documented in
-    ``feedback_pool_workers_orphan_on_kill``: after a parent holding a
-    :class:`multiprocessing.Pool` (spawn) is hard-killed (external
-    SIGKILL, Ctrl-C that bypasses ``__exit__``), spawn worker
-    subprocesses can survive and keep ~2 GB of JAX memory each.
-
-    This function is intentionally narrow: it only kills processes
-    whose ``pgrep -f`` output matches the user-supplied pattern,
-    minus the calling process itself. It deliberately does **not**
-    auto-include ``multiprocessing.resource_tracker`` -- the
-    resource tracker is a singleton owned by the active Python
-    process and killing it from inside a live program breaks any
-    further multiprocessing use. If you want to clean up dead
-    parents' resource trackers separately, call
-    ``kill_orphan_workers(name_filter="multiprocessing.resource_tracker")``
-    explicitly after you've verified the trackers in question are
-    orphans (parent PID is 1 / init).
+    For cleaning up spawn workers left behind by a parent that was killed outright. It does
+    not check that a process is an orphan: the default pattern also matches the live workers
+    of this and any other Python program of the user, so run it only when none are active.
 
     Parameters
     ----------
     name_filter
-        ``pgrep -f`` pattern matching worker processes. Default
-        ``"spawn_main"`` matches Python multiprocessing spawn-mode
-        worker entry points.
+        ``pgrep -f`` pattern. ``"spawn_main"`` matches ``multiprocessing`` spawn workers. Do
+        not match ``multiprocessing.resource_tracker`` while a program is using
+        multiprocessing.
 
     Returns
     -------
     int
-        Number of processes killed.
-
-    Notes
-    -----
-    POSIX only (uses ``pgrep`` + ``SIGKILL``). On platforms without
-    ``pgrep`` this returns 0 silently.
+        Number of processes killed; 0 where ``pgrep`` is not available (POSIX only).
     """
     try:
         out = subprocess.run(

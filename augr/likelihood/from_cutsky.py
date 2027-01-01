@@ -1,31 +1,15 @@
-"""from_cutsky.py — bridge the cut-sky masked-Wiener MC forecast into the inference layer.
+"""sigma(r) from the cut-sky Monte-Carlo bandpowers with a non-Gaussian likelihood.
 
-The cut-sky map-based forecast (:func:`augr.pipeline.run_forecast` ``CUTSKY_MC`` ->
-:func:`augr.spectrum_stages.mc_cutsky_bandpowers`) reports sigma(r) via a
-Gaussian-Fisher on the Monte-Carlo bandpower covariance — carrying the documented
-Knox/Gaussian few-to-ten-percent optimism at the reionization bump
-(``reference_knox_gaussian_likelihood_bias``). This module feeds the *same* MC
-outputs into augr's Bayesian inference layer (:mod:`augr.likelihood`) to get the
-**honest non-Gaussian Hamimeche-Lewis posterior sigma(r)** at a fixed design, plus
-the sampling-free profile-likelihood sigma(r) as the cheap cross-check.
+Connects the output of :func:`augr.spectrum_stages.mc_cutsky_bandpowers` to
+:mod:`augr.likelihood`. :func:`posterior_from_cutsky_mc` builds the log-posterior for one design;
+:func:`hl_forecast_from_cutsky_mc` runs the full forecast (Fisher, NUTS and profile widths).
 
-It is built as a **reusable primitive**: :func:`posterior_from_cutsky_mc` is the
-per-design log-posterior builder, and the profile-sigma path is the per-design
-objective, that an experimental-design (EIG) loop reuses without a map forward in
-its inner loop — the covariance ``Sigma_hat(xi)`` is design-dependent but
-cosmology-parameter-independent, so one map forward per design produces
-``(Sigma_hat, N_b)`` and the cheap analytic ``data_vector(theta)`` carries the
-parameter dependence.
+``CutskyMC.mean_bandpower`` is the total debiased bandpower, signal + noise + residual, because
+:func:`augr.masking.debias_bandpower` subtracts no noise bias. The noise floor is therefore
+``N_b = mean_bandpower - data_vector(fid)``, and every likelihood peaks at the fiducial.
 
-The bridge needs no change to the forward: ``CutskyMC.mean_bandpower`` is the
-**total** debiased bandpower ``S + N + residual`` (the masked-Wiener debias does
-not subtract a noise bias — ``augr.masking.debias_bandpower``), so the noise floor
-is ``N_b = mean_bandpower - data_vector(fid)`` and the HL likelihood peaks at the
-fiducial by construction (see :meth:`augr.likelihood.hl.HLLikelihood.from_external`).
-
-The NUTS / MLE paths import blackjax / optax lazily (the ``[sampling]`` extra), so
-importing this module does not require the extra; the constructors + KS calibration
-do not need it.
+The covariance depends on the design but not on the cosmological parameters, so one map-based
+forward per design is enough; ``data_vector(theta)`` carries the parameter dependence.
 """
 
 from __future__ import annotations
@@ -59,20 +43,10 @@ from augr.likelihood.protocols import SignalSpectrumModel
 from augr.signal import SignalModel, flatten_params
 from augr.spectra import CMBSpectra
 
-# Single cleaned BB map: r + A_lens + A_res, no foreground-index banana. This was
-# once `frozenset()` (everything unbounded) on the argument that "the model is linear
-# in r / A_lens / A_res with no sqrt — no NaN region". That is true of the *model* and
-# of the *Gaussian* likelihood, but NOT of HL: HL eigendecomposes and takes a matrix
-# square root of the model covariance, so it is only defined where C_model ≻ 0, and
-# its log-prob is −inf elsewhere. Unbounded amplitudes put that boundary inside the
-# sampled region; bounding them moves it out. In r it stays ~1.1 sigma below the mode,
-# so chain starts are redrawn until they are valid (make_dithered_starts(log_prob=)).
-#
-# r deliberately stays UNBOUNDED: it is the parity-relevant parameter, and bounding it
-# both breaks the apples-to-apples comparison with the symmetric Fisher sigma(r) and
-# shifts the profile sigma by 23% (2.20e-2 → 2.72e-2). Gaussian-NUTS == Gaussian-Fisher
-# parity survives bounding the amplitudes (measured 0.92–1.07 across seeds, vs the
-# 12% bar), so the original rationale's cost does not actually materialise.
+# The HL log-prob is -inf where the model matrix is not positive definite. Bounding the
+# amplitudes keeps that boundary out of the sampled region. r stays unbounded, because a bound
+# would change its width and break the comparison with the symmetric Fisher sigma(r). The boundary
+# can then lie ~1 sigma below the mode in r, so chain starts are redrawn until log_prob is finite.
 _DEFAULT_POSITIVE: frozenset[str] = DEFAULT_POSITIVE_PARAMS
 
 
@@ -88,20 +62,17 @@ def build_cutsky_signal_model(
     delensed_bb=None,
     delensed_bb_ells=None,
 ):
-    """Build the cleaned-map residual-template ``SignalModel`` + instrument.
+    """Build ``(signal_model, instrument)`` for one cleaned map with a residual template.
 
-    Mirrors :func:`augr.forecast.forecast_from_spectra`'s ``with_template=True``
-    signal so the Bayesian sigma(r) here is apples-to-apples with the Gaussian-Fisher
-    number: identical ``A_res`` template, binning, and Jacobian. Returns
-    ``(signal_model, instrument)``.
+    Uses the same template, binning and Jacobian as the ``A_res`` variant of
+    :func:`augr.forecast.forecast_from_spectra`, so the widths are directly comparable.
 
-    ``delensed_bb`` / ``delensed_bb_ells`` default to ``None``, i.e. the full lensing
-    B floor (``A_lens = 1``). In the **design** forward that default is a modelling
-    choice, not a neutral one: it gives a design no credit for its own delensing. Pass
-    :attr:`augr.optimize.DelensCoupling.cl_bb_res0` (and its ``ls``) to put the model
-    on the reference design's residual, matching the sims that
-    :func:`augr.eig.design_objective` ``delens=`` produces -- the two halves of the
-    coupling have to agree or the fit is biased against its own data.
+    ``template_cl`` is the residual ``C_ell^BB`` [uK^2] on ``template_ells``. ``delensed_bb`` [uK^2]
+    on ``delensed_bb_ells`` replaces the lensing B spectrum (and drops ``A_lens``); ``None`` keeps
+    the full lensing B with ``A_lens = 1``. If the simulations are delensed (``delens=`` in
+    :func:`augr.eig.design_objective`), pass the matching
+    :attr:`augr.optimize.DelensCoupling.cl_bb_res0` and its ``ls``, or the fit is biased against its
+    own data.
     """
     inst = cleaned_map_instrument(f_sky=f_sky)
     kw = dict(
@@ -123,10 +94,10 @@ def build_cutsky_signal_model(
 
 
 def build_likelihood(kind: str, signal_model, fiducial_vec, mc):
-    """Build a likelihood of ``kind`` in ``{"gaussian", "hl", "mc_calibrated"}`` from MC outputs.
+    """Build the ``kind`` likelihood, one of ``"gaussian"``, ``"hl"``, ``"mc_calibrated"``.
 
-    ``mc`` is a :class:`augr.spectrum_stages.CutskyMC` (or any object exposing
-    ``covariance`` and ``mean_bandpower``). All three peak at the fiducial.
+    ``mc`` is a :class:`augr.spectrum_stages.CutskyMC` or any object with ``covariance``
+    ``(n_data, n_data)`` and ``mean_bandpower`` ``(n_data,)``. All three peak at the fiducial.
     """
     if kind == "gaussian":
         return GaussianLikelihood.from_external(signal_model, fiducial_vec, mc.covariance)
@@ -151,12 +122,11 @@ def posterior_from_cutsky_mc(
     fixed: tuple[str, ...] | list[str] = (),
     positive_params: frozenset[str] = _DEFAULT_POSITIVE,
 ) -> tuple[Posterior, PositivityTransform, list[str], object]:
-    """Assemble the cut-sky-MC log-posterior over the free parameters.
+    """Assemble the log-posterior over the free parameters for one cut-sky MC ensemble.
 
-    The per-design log-posterior builder (the reusable primitive for an EIG/design
-    loop): chooses the likelihood from the MC outputs (:func:`build_likelihood`),
-    wraps the ``signal_model`` as the forward model, and attaches the Gaussian prior
-    + positivity bijector. Returns ``(posterior, transform, free_names, likelihood)``.
+    ``priors`` maps parameter names to 1-sigma Gaussian widths (flat where absent), ``fixed`` lists
+    the parameters held at ``fiducial``, and ``positive_params`` are sampled through a softplus.
+    Returns ``(posterior, transform, free_names, likelihood)``.
     """
     fid_vec = flatten_params(fiducial, signal_model.parameter_names)
     likelihood = build_likelihood(likelihood_kind, signal_model, fid_vec, mc)
@@ -171,14 +141,11 @@ def posterior_from_cutsky_mc(
 
 
 def _fisher_cov(signal_model, instrument, fiducial, mc, priors, fixed):
-    """Free-parameter Fisher covariance on the MC covariance — for sampler inits + profile grid.
+    """``(covariance, FisherForecast)`` of the free parameters on the MC bandpower covariance.
 
-    Uses a floored eigendecomposition inverse (mirroring ``FisherForecast.sigma``'s
-    eigh-clipping) so a near-singular Fisher does not crash: this covariance only
-    seeds the sampler starts and sets the profile-grid widths, not the reported
-    sigma(r). A zero residual template (e.g. ``fg_model=None``) leaves ``A_res``
-    unconstrained -> singular Fisher -> the floored direction just gets a wide
-    (finite) init spread.
+    Eigenvalues are floored at 1e-12 of the largest, so an unconstrained direction (``A_res`` with a
+    zero template) gets a wide, finite variance. The result only seeds the sampler starts and sets
+    the profile grid width.
     """
     ff = FisherForecast(
         signal_model,
@@ -216,21 +183,20 @@ def _sample_posterior(
     n_starts_mle: int,
     mle_scale: float,
 ) -> _Sampled:
-    """MLE multistart -> dithered multi-chain NUTS -> sigma(r) + convergence diagnostics."""
+    """Multistart MLE, then NUTS chains dithered around the mode, then sigma(r)."""
     from augr.likelihood.mle import make_dithered_starts, run_mle_search
     from augr.likelihood.nuts import draw_fisher_inits
 
     x_fid = post.fiducial_full[post.free_idx]
     k_mle, k_init, k_run = jax.random.split(key, 3)
 
-    # Locate the mode off the Asimov fiducial (HL gradient is NaN exactly at it).
+    # Start off the fiducial, where the multi-field HL gradient is NaN.
     inits_mle = draw_fisher_inits(
         x_fid, fisher_cov, transform, k_mle, n_starts_mle, scale=mle_scale
     )
     dither = jnp.sqrt(jnp.diag(fisher_cov))
     mle = run_mle_search(post.log_prob, inits_mle, scale=dither)
 
-    # Over-dispersed NUTS starts dithered around the located mode.
     inits = make_dithered_starts(mle.best.x, dither, n_chains, k_init, log_prob=post.log_prob)
     positions, info = run_nuts_chains(
         post.log_prob,
@@ -252,17 +218,16 @@ def _sample_posterior(
 
 @dataclass(frozen=True)
 class CutskyHLForecast:
-    """sigma(r) four ways from a cut-sky MC ensemble + the KS calibration verdict.
+    """sigma(r) estimates from one cut-sky MC ensemble.
 
-    ``sigma_r_gauss_fisher`` is the existing Knox/Gaussian-Fisher baseline (what
-    ``forecast_from_spectra(external_covariance=...)`` reports). ``sigma_r_gauss_nuts``
-    samples that same Gaussian likelihood (the parity check). ``sigma_r_hl_nuts`` is
-    the headline honest non-Gaussian width; ``sigma_r_hl_profile`` is its
-    sampling-free profile-likelihood cross-check. ``hl_widening`` is
-    ``sigma_r_hl_nuts / sigma_r_gauss_fisher``. ``ks`` is the
-    :func:`augr.likelihood.mc_calibrated.bandpower_ks` verdict;
-    ``sigma_r_mc_calibrated_nuts`` is populated only when the MC-calibrated
-    cross-check is run.
+    ``sigma_r_gauss_fisher`` is the Gaussian Fisher width on the MC covariance, and
+    ``sigma_r_gauss_nuts``, from sampling the same likelihood, should reproduce it.
+    ``sigma_r_hl_nuts`` and ``sigma_r_hl_profile`` (NaN if not run) are the Hamimeche-Lewis widths
+    from sampling and from the profile likelihood; ``hl_widening`` is ``sigma_r_hl_nuts /
+    sigma_r_gauss_fisher``. ``sigma_r_mc_calibrated_nuts`` is the offset-lognormal width, if it was
+    run. Do not quote a sampled width whose ``converged_*`` flag is False. ``diagnostics_*`` come
+    from :func:`augr.likelihood.nuts.diagnostics_summary` and ``ks`` from
+    :func:`augr.likelihood.mc_calibrated.bandpower_ks`.
     """
 
     sigma_r_gauss_fisher: float
@@ -307,24 +272,16 @@ def hl_forecast_from_cutsky_mc(
     run_mc_calibrated: bool = False,
     seed: int = 0,
 ) -> CutskyHLForecast:
-    """The honest non-Gaussian sigma(r) for a cut-sky MC forecast: HL-NUTS + profile + parity.
+    """Forecast sigma(r) from a cut-sky MC ensemble with the Hamimeche-Lewis likelihood.
 
-    Builds the cleaned-map residual-template ``SignalModel`` (apples-to-apples with
-    :func:`augr.forecast.forecast_from_spectra`), then reports sigma(r) as:
+    Returns a :class:`CutskyHLForecast` with the Gaussian Fisher width, the widths from sampling the
+    Gaussian and Hamimeche-Lewis likelihoods, and the Hamimeche-Lewis profile width
+    (``profile=True``). ``run_mc_calibrated=True`` also samples the offset-lognormal likelihood.
 
-    * **Gaussian-Fisher** — the existing Knox baseline (``forecast_from_spectra``).
-    * **Gaussian-NUTS** — sampling that Gaussian likelihood (parity check: must
-      reproduce Gaussian-Fisher).
-    * **HL-NUTS** — the headline non-Gaussian width.
-    * **HL-profile** — the sampling-free profile-likelihood cross-check.
-
-    plus the :func:`augr.likelihood.mc_calibrated.bandpower_ks` calibration verdict
-    on ``mc.debiased_bandpowers``. With ``run_mc_calibrated=True`` it also samples the
-    ensemble-calibrated offset-lognormal cross-check.
-
-    ``priors`` / ``fixed`` mirror :class:`augr.fisher.FisherForecast`; the fiducial is
-    ``{"r": r_fid, "A_lens": 1.0, "A_res": 1.0}``. Needs the ``[sampling]`` extra
-    (blackjax + optax) for the NUTS / MLE / profile paths.
+    ``template_ells``, ``template_cl``, ``delensed_bb`` and the binning arguments go to
+    :func:`build_cutsky_signal_model`, and must match the binning of ``mc``. ``priors`` and
+    ``fixed`` follow :class:`augr.fisher.FisherForecast`. The fiducial has ``r = r_fid`` and
+    ``A_lens = A_res = 1``. Requires the ``[sampling]`` extra.
     """
     signal_model, instrument = build_cutsky_signal_model(
         template_ells,

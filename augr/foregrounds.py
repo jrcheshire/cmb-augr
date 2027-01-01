@@ -1,15 +1,12 @@
-"""
-foregrounds.py — Foreground models for CMB BB power spectrum forecasting.
+"""foregrounds.py — Foreground models for CMB BB power spectrum forecasting.
 
-Defines a Protocol (structural type) for foreground models and provides
-a Gaussian parametric implementation matching the BICEP/Keck BK18 model.
+Defines the ``ForegroundModel`` Protocol, the parametric Gaussian and
+moment-expansion models, and the null / residual-template / composite
+models for post-component-separation forecasts.
 
-All implementations must be JAX-traceable: no Python control flow on
-parameter values, all array ops via jnp.
-
-Parameter interface: flat jnp.ndarray + list[str] for names. JAX cannot
-trace through dict lookups, so we use positional indexing internally and
-provide the name list for external bookkeeping.
+Implementations must be JAX-traceable: no Python control flow on
+parameter values, array operations via jnp. Parameters are a flat array
+ordered as ``parameter_names``.
 """
 
 from __future__ import annotations
@@ -34,11 +31,7 @@ from augr.units import (
 
 @runtime_checkable
 class ForegroundModel(Protocol):
-    """Structural type for foreground models.
-
-    Any class with matching method signatures satisfies this Protocol —
-    no inheritance required.
-    """
+    """Structural type for foreground models; no inheritance required."""
 
     @property
     def parameter_names(self) -> list[str]:
@@ -70,15 +63,9 @@ class ForegroundModel(Protocol):
 # -----------------------------------------------------------------------
 
 class NullForegroundModel:
-    """Zero-contribution foreground model.
+    """No foregrounds: empty parameter list and zero BB spectrum.
 
-    For post-component-separation forecasts where foregrounds have been
-    removed by an external pipeline (e.g. NILC) and the leftover residual
-    is modelled via a separate additive template on the signal side. This
-    class satisfies the ForegroundModel Protocol with an empty parameter
-    list and a constant zero BB spectrum, so the multifrequency FG
-    machinery cleanly sits out while the rest of SignalModel / Fisher runs
-    unchanged.
+    For forecasts on a map already cleaned by component separation.
     """
 
     _PARAM_NAMES: ClassVar[list[str]] = []
@@ -101,19 +88,13 @@ class NullForegroundModel:
 
 def _warn_if_bandpowers(cl, ells, *, gap: float = 1.5, ratio: float = 10.0
                         ) -> None:
-    """Warn when a template looks like BANDPOWERS passed as an ℓ-grid function.
+    """Warn when a template looks like bandpowers passed as an ℓ-grid function.
 
-    A template on a genuine ℓ grid varies smoothly between neighbouring
-    samples. One sampled at bandpower CENTRES can jump by orders of magnitude
-    between adjacent entries that are tens of multipoles apart, and linear
-    interpolation across such a step is badly wrong -- an order-of-magnitude
-    overshoot in the bin after a wide reionization bin, in the case that
-    prompted this guard.
-
-    The test is deliberately narrow: BOTH a gap wider than ``gap`` in ℓ AND a
-    jump larger than ``ratio`` across it, with both endpoints positive. A
-    smooth spectrum on a coarse grid does not trip it, and neither does a
-    noisy template on a unit grid.
+    Linear interpolation between bandpower centres is badly wrong where
+    neighbouring bandpowers differ by a large factor. Warns only if adjacent
+    positive samples are more than ``gap`` apart in ℓ and differ by more than
+    ``ratio``, so smooth spectra on coarse grids and noisy templates on unit
+    grids pass.
     """
     import warnings
 
@@ -147,52 +128,32 @@ def _warn_if_bandpowers(cl, ells, *, gap: float = 1.5, ratio: float = 10.0
 
 
 class ResidualTemplateForegroundModel:
-    """Post-component-separation residual foreground as a one-parameter template.
-
-    After a component-separation pipeline (NILC / GNILC / cMILC) removes
-    the foregrounds from the multi-frequency maps, a residual foreground
-    BB power ``T_res(ℓ)`` is left in the single cleaned map. This model
-    carries that residual as a foreground with a single amplitude
-    parameter ``A_res`` scaling a fixed, precomputed template::
+    """Post-component-separation residual foreground with one amplitude::
 
         C_ℓ^{res}(ν_i, ν_j) = A_res · T_res(ℓ)   for ν_i == ν_j (auto only)
                             = 0                    for ν_i != ν_j
 
-    It satisfies the ForegroundModel Protocol, so it drops into
-    ``SignalModel`` / ``FisherForecast`` exactly like
-    :class:`GaussianForegroundModel` — the residual template then flows
-    through the ordinary foreground path in both the data vector and the
-    ``M = S + N`` Knox covariance, with no special-casing. This is the
-    modern replacement for the deprecated
-    ``SignalModel(residual_template_cl=...)`` keyword.
+    The residual lives in the single cleaned map, so it is added to
+    equal-frequency blocks only. It enters both the data vector and the Knox
+    covariance. Using ``NullForegroundModel`` for the fit gives the bias from
+    leaving the residual unmodelled; this model marginalizes over it
+    (Carones 2025, arXiv:2510.20785).
 
-    Compare against :class:`NullForegroundModel` (no residual modelled) to
-    reproduce the Carones 2025 (arXiv:2510.20785) debias-OFF ``Δr`` vs
-    ``A_res``-marginalized ``σ(r)`` result: the ``NullForegroundModel`` run
-    leaves the residual unmodelled (its bias becomes ``Δr``), while this
-    model floats ``A_res`` to marginalize it.
+    For a binned template (one value per bandpower), use
+    :meth:`from_bandpowers`; passing bin centres here interpolates between
+    them and misreads a steep spectrum across wide bins.
 
-    The template is restricted to auto-spectra (``ν_i == ν_j``) because the
-    post-separation residual lives in the single cleaned map. In the usual
-    single-cleaned-channel workflow there is only one (auto) spectrum, so
-    this restriction is a no-op; it matters only if the model is attached
-    to a multi-channel instrument, where the residual is added to each
-    equal-frequency auto-block and left off genuine cross-frequency blocks.
-
-    **If your template is natively BINNED** (one value per bandpower bin, as a
-    component-separation MC produces), do NOT pass its bin centres here -- this
-    class interpolates between the samples it is given, which misreads a steep
-    spectrum across a wide bin edge. Use :meth:`from_bandpowers`.
+    Outside ``template_ells`` the end values are held constant. Extrapolating
+    to zero would remove the residual at the reionization bump, which usually
+    lies below the first bandpower centre.
 
     Args:
         template_cl:   Residual BB template ``C_ℓ`` [μK², CMB thermodynamic], 1-D.
         template_ells: Multipoles for ``template_cl``, same shape, ascending.
 
-    Off the provided ℓ range the template is extended by nearest-neighbour
-    (``jnp.interp``'s default ``fp[0]`` / ``fp[-1]``) rather than zero: the
-    reionization bump (ℓ ≲ 10) typically sits below the first bandpower
-    centre, and zero-extrapolation there would silently null the ``A_res``
-    constraint exactly where ``σ(r)`` is most sensitive for a space mission.
+    Raises:
+        ValueError: If the inputs are not 1-D, differ in shape, or have
+            fewer than 2 samples.
     """
 
     _PARAM_NAMES: ClassVar[list[str]] = ["A_res"]
@@ -218,14 +179,9 @@ class ResidualTemplateForegroundModel:
 
     @classmethod
     def from_bandpowers(cls, template_cl, bin_lo, bin_hi, ells):
-        """Build from a NATIVELY BINNED template, un-binned correctly.
+        """Build from a binned template, e.g. a component-separation MC residual.
 
-        Use this whenever the template arrived as one number per bandpower
-        bin — a component-separation MC residual, a post-cleaning noise
-        spectrum. Passing bin CENTRES to ``__init__`` instead makes the
-        consumer interpolate between them, which misreads a steep spectrum
-        badly across a wide bin edge; see
-        :func:`augr.bandpower_windows.unbin_bandpower_template`.
+        Un-bins with :func:`augr.bandpower_windows.unbin_bandpower_template`.
 
         Args:
             template_cl: Bandpower values, shape ``(n_bins,)``.
@@ -246,9 +202,7 @@ class ResidualTemplateForegroundModel:
               nu_j: float,
               ells: jnp.ndarray,
               params: jnp.ndarray) -> jnp.ndarray:
-        # nu_i, nu_j are static Python floats (channel frequencies), not
-        # traced, so this is a trace-time branch: the residual enters
-        # auto-spectra (equal-frequency) blocks only.
+        # Channel frequencies are static Python floats, so this branches at trace time.
         if nu_i != nu_j:
             return jnp.zeros_like(ells, dtype=jnp.float64)
         template = jnp.interp(ells, self._template_ells, self._template_cl)
@@ -262,23 +216,15 @@ class ResidualTemplateForegroundModel:
 class CompositeForegroundModel:
     """Sum of several foreground models sharing one flat parameter vector.
 
-    Concatenates the component models' parameters in order and returns the
-    summed BB spectrum. Two uses:
-
-    * Place a :class:`ResidualTemplateForegroundModel` on top of a
-      parametric model (e.g. a residual left after cleaning a sky that
-      still has a parametric foreground component).
-    * Back-compat target for the deprecated
-      ``SignalModel(residual_template_cl=...)`` keyword, which builds
-      ``CompositeForegroundModel([fg_model, ResidualTemplateForegroundModel(...)])``
-      so the appended ``A_res`` keeps its historical trailing position.
-
-    The combined ``parameter_names`` is the concatenation of the
-    components' ``parameter_names`` in the given order; duplicate names
-    across components raise (they would alias the same slot).
+    ``parameter_names`` is the concatenation of the components' names in the
+    given order. Typical use: a :class:`ResidualTemplateForegroundModel` on
+    top of a parametric model.
 
     Args:
         models: Ordered sequence of ForegroundModel-compatible objects.
+
+    Raises:
+        ValueError: If two components share a parameter name.
     """
 
     def __init__(self, models):
@@ -315,7 +261,7 @@ class CompositeForegroundModel:
 
 
 # -----------------------------------------------------------------------
-# Gaussian parametric model (BK18-style)
+# Gaussian parametric model (BK15)
 # -----------------------------------------------------------------------
 
 # Reference multipole for amplitude parameters
@@ -325,26 +271,21 @@ ELL_REF = 80.0
 class GaussianForegroundModel:
     """Parametric dust + synchrotron + dust-sync correlation model.
 
-    This matches the BICEP/Keck BK15 foreground model (arXiv:1810.05216,
-    PRL 121, 221301; data through the 2015 season) as implemented in
-    Buza (2019) thesis Sec. 3.3 and 7.1.3.
+    The BICEP/Keck BK15 foreground model (arXiv:1810.05216, PRL 121, 221301;
+    Buza 2019 thesis, Secs. 3.3 and 7.1.3).
 
-    Power spectra (all in CMB thermodynamic μK²):
+    Amplitudes are D_ℓ = ℓ(ℓ+1)C_ℓ/2π bandpowers; the returned spectra are
+    C_ℓ in CMB thermodynamic μK². With P_ℓ = 2π/[ℓ(ℓ+1)]:
 
-        C_ℓ^dust(ν_i,ν_j) = A_d × f_d(ν_i) × f_d(ν_j) × (ℓ/80)^α_d
-                             × Δ_d(ν_i,ν_j)
+        C_ℓ^dust(ν_i,ν_j) = A_d f_d(ν_i) f_d(ν_j) (ℓ/80)^α_d P_ℓ
+                             × exp(-Δ_dust |ln(ν_i/ν_j)|)
 
-        C_ℓ^sync(ν_i,ν_j) = A_s × f_s(ν_i) × f_s(ν_j) × (ℓ/80)^α_s
+        C_ℓ^sync(ν_i,ν_j) = A_s f_s(ν_i) f_s(ν_j) (ℓ/80)^α_s P_ℓ
 
         C_ℓ^{d×s}(ν_i,ν_j) = ε × [√(D_ii × S_jj) + √(D_jj × S_ii)] / 2
 
-    where D_ii = C_ℓ^dust(ν_i,ν_i) and S_jj = C_ℓ^sync(ν_j,ν_j) are the
-    single-frequency auto-spectra. The symmetrized form ensures the cross
-    term is symmetric under i↔j and reduces to ε√(DS) when ν_i = ν_j.
-
-    Frequency decorrelation:
-        Δ_d(ν_i,ν_j) = exp(-Δ_dust × |ln(ν_i/ν_j)|)
-    Applied only to the dust term. Δ_dust = 0 means perfect correlation.
+    where D_ii and S_jj are the single-frequency dust and synchrotron
+    auto-spectra. Δ_dust = 0 means perfect correlation between frequencies.
 
     Parameters (9 total):
         A_dust      Dust amplitude at 353 GHz, ℓ=80 [μK²]
@@ -382,7 +323,7 @@ class GaussianForegroundModel:
             params: Flat array [A_d, β_d, α_d, T_d, A_s, β_s, α_s, ε, Δ_d].
 
         Returns:
-            C_ℓ^BB_fg array, shape (n_ells,), in μK².
+            C_ℓ^BB array, shape (n_ells,), in μK².
         """
         A_d = params[0]
         beta_d = params[1]
@@ -394,18 +335,15 @@ class GaussianForegroundModel:
         epsilon = params[7]
         Delta_d = params[8]
 
-        ell_ratio = ells / ELL_REF  # shape (n_ells,)
+        ell_ratio = ells / ELL_REF
 
-        # Convert from D_ell to C_ell convention.
-        # A_dust/A_sync are bandpower amplitudes: D_ell = ell(ell+1)C_ell/(2pi).
-        # CMB spectra use C_ell, so we divide by ell(ell+1)/(2pi).
+        # Amplitudes are D_ell = ell(ell+1)C_ell/(2pi) bandpowers; convert to C_ell.
         dl_to_cl = 2.0 * jnp.pi / (ells * (ells + 1.0))
 
         # --- Dust ---
         fd_i = dust_sed(nu_i, beta_d, T_d)
         fd_j = dust_sed(nu_j, beta_d, T_d)
         dust_ij = A_d * fd_i * fd_j * ell_ratio ** alpha_d * dl_to_cl
-        # Frequency decorrelation (only for cross-frequency)
         decor = jnp.exp(-Delta_d * jnp.abs(jnp.log(nu_i / nu_j)))
         dust_ij = dust_ij * decor
 
@@ -415,14 +353,12 @@ class GaussianForegroundModel:
         sync_ij = A_s * fs_i * fs_j * ell_ratio ** alpha_s * dl_to_cl
 
         # --- Dust-sync cross-correlation (symmetrized) ---
-        # Auto-spectra needed: dust at each freq with itself, sync at each freq
-        # with itself (no decorrelation for auto = Δ(ν,ν) = 1).
+        # The cross term uses single-frequency auto-spectra, which have no decorrelation.
         dust_ii = A_d * fd_i * fd_i * ell_ratio ** alpha_d * dl_to_cl
         dust_jj = A_d * fd_j * fd_j * ell_ratio ** alpha_d * dl_to_cl
         sync_ii = A_s * fs_i * fs_i * ell_ratio ** alpha_s * dl_to_cl
         sync_jj = A_s * fs_j * fs_j * ell_ratio ** alpha_s * dl_to_cl
 
-        # Symmetrized: average of "dust at i × sync at j" and "dust at j × sync at i"
         cross = epsilon * (jnp.sqrt(dust_ii * sync_jj)
                            + jnp.sqrt(dust_jj * sync_ii)) / 2.0
 
@@ -430,17 +366,16 @@ class GaussianForegroundModel:
 
 
 # -----------------------------------------------------------------------
-# Moment expansion helpers (module-level for testability)
+# Moment expansion helpers
 # -----------------------------------------------------------------------
 
 def _dust_moment_factor(nu_i: float, nu_j: float, T_d: float,
                         om_beta: float, om_T: float,
                         om_betaT: float) -> float:
-    """Moment correction factor for dust cross-frequency spectrum.
+    """Moment correction factor for the dust cross-frequency spectrum.
 
-    Returns 1 + Σ g_a(ν_i) g_b(ν_j) ω_ab, where g are SED log-derivatives
-    and ω are moment amplitudes proportional to the variance/covariance of
-    spectral parameters across the sky.
+    1 + Σ_ab g_a(ν_i) g_b(ν_j) ω_ab, with g the SED log-derivatives and ω the
+    (co)variances of the spectral parameters across the sky.
     """
     gb_i = dust_sed_deriv_beta(nu_i)
     gb_j = dust_sed_deriv_beta(nu_j)
@@ -473,18 +408,15 @@ def _sync_moment_factor(nu_i: float, nu_j: float,
 class MomentExpansionModel:
     """Foreground model with moment expansion for spatially varying SEDs.
 
-    Extends the BK18-style Gaussian model with:
+    Extends :class:`GaussianForegroundModel`, and reduces to it exactly when
+    parameters 9-16 are zero, with:
 
-    1. **Moment expansion** (Chluba et al. 2017, Azzoni et al. 2021):
-       parameterizes the bandpower-level effect of spatially varying
-       spectral parameters (β_d, T_d, β_s) through second-order moment
-       amplitudes ω. These produce frequency decorrelation and capture
-       the leading non-Gaussian effects for large-f_sky surveys.
-
-    2. **Synchrotron spectral curvature** c_s (PanEx s7 model):
+    1. Second-order moments ω of the spectral parameters across the sky
+       (Chluba et al. 2017, arXiv:1701.00274; Azzoni et al. 2021), which
+       produce frequency decorrelation.
+    2. Synchrotron curvature c_s (PanEx s7 model):
        S_ν ∝ (ν/ν_ref)^{β_s + c_s ln(ν/ν_ref)}
-
-    3. **Synchrotron frequency decorrelation** Δ_sync, analogous to Δ_dust.
+    3. Synchrotron frequency decorrelation Δ_sync, analogous to Δ_dust.
 
     The cross-frequency dust BB spectrum is:
 
@@ -495,28 +427,25 @@ class MomentExpansionModel:
                  + [g_β(ν_i) g_T(ν_j) + g_T(ν_i) g_β(ν_j)] ω_{d,βT}}
 
     where g_β(ν) = ∂ ln f_d/∂β_d = ln(ν/ν_ref) and g_T(ν) = ∂ ln f_d/∂T_d.
-    Analogous moment terms apply to synchrotron.
-
-    When all new parameters (indices 9–16) are zero, reduces exactly to
-    GaussianForegroundModel.
+    Synchrotron has the same form with (β_s, c_s).
 
     Parameters (17 total):
-        [0–8]   Same as GaussianForegroundModel
+        [0-8]   Same as GaussianForegroundModel
         c_sync          Synchrotron spectral curvature
         Delta_sync      Synchrotron frequency decorrelation
-        omega_d_beta    Dust β_d moment (∝ Var(β_d))
-        omega_d_T       Dust T_d moment (∝ Var(T_d))
-        omega_d_betaT   Dust β_d–T_d cross moment
-        omega_s_beta    Sync β_s moment (∝ Var(β_s))
-        omega_s_c       Sync c_s moment (∝ Var(c_s))
-        omega_s_betac   Sync β_s–c_s cross moment
+        omega_d_beta    Dust Var(β_d)
+        omega_d_T       Dust Var(T_d) [K²]
+        omega_d_betaT   Dust Cov(β_d, T_d) [K]
+        omega_s_beta    Sync Var(β_s)
+        omega_s_c       Sync Var(c_s)
+        omega_s_betac   Sync Cov(β_s, c_s)
     """
 
     _PARAM_NAMES: ClassVar[list[str]] = [
         "A_dust", "beta_dust", "alpha_dust", "T_dust",
         "A_sync", "beta_sync", "alpha_sync",
         "epsilon", "Delta_dust",
-        # --- new parameters ---
+        # --- beyond GaussianForegroundModel ---
         "c_sync", "Delta_sync",
         "omega_d_beta", "omega_d_T", "omega_d_betaT",
         "omega_s_beta", "omega_s_c", "omega_s_betac",
@@ -537,10 +466,10 @@ class MomentExpansionModel:
             nu_i:   First frequency [GHz].
             nu_j:   Second frequency [GHz].
             ells:   1-D array of multipoles (> 0).
-            params: Flat array of 17 parameter values.
+            params: Flat array of 17 values, ordered as ``parameter_names``.
 
         Returns:
-            C_ℓ^BB_fg array, shape (n_ells,), in μK².
+            C_ℓ^BB array, shape (n_ells,), in μK².
         """
         A_d       = params[0]
         beta_d    = params[1]
@@ -580,9 +509,8 @@ class MomentExpansionModel:
                    * dl_to_cl * decor_s * moment_s)
 
         # --- Dust-sync cross-correlation (symmetrized) ---
-        # The cross term ε√(D_ii × S_jj) uses SINGLE-frequency auto-spectra:
-        # no cross-frequency decorrelation (exp(-Δ|ln ν_i/ν_j|) = 1 when i=j)
-        # but moment corrections still apply at each frequency.
+        # Single-frequency auto-spectra: no decorrelation, but the moment
+        # corrections still apply.
         moment_d_ii = _dust_moment_factor(nu_i, nu_i, T_d, om_d_b, om_d_T, om_d_bT)
         moment_d_jj = _dust_moment_factor(nu_j, nu_j, T_d, om_d_b, om_d_T, om_d_bT)
         moment_s_ii = _sync_moment_factor(nu_i, nu_i, om_s_b, om_s_c, om_s_bc)

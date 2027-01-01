@@ -1,42 +1,23 @@
-"""nilc.py — differentiable empirical needlet ILC for B-mode component separation.
+"""nilc.py: differentiable empirical needlet ILC for B-mode component separation.
 
-A blind, empirically-weighted needlet internal-linear-combination (NILC) cleaner
-built entirely on the differentiable ``augr.sht`` primitives, so the cleaned-map
-power spectra — and hence σ(r) and the FG-leakage bias Δr — are differentiable in
-the per-band noise (and therefore the focal-plane allocation). "Empirical" means
-the ILC weights come from the *data* covariance, not a foreground model: that is
-required here, because the science question is exactly how well a blind cleaner
-removes foregrounds the analytic model does not know about.
+A blind needlet internal linear combination (NILC) on the :mod:`augr.sht` primitives. The
+weights come from the data covariance, with no foreground model, and the cleaned spectra are
+differentiable in the input maps (hence the per-band noise) and in the band beams.
 
-Pipeline (B-only, full-sky v1)
-------------------------------
-1. **Common resolution.** Per band, extract the B-mode alm (``map2alm`` spin-2,
-   keep B) and bring every band to a common beam ``B_c`` (default the finest band's
-   beam) by ``almxfl(B_alm, B_c/B_ν)`` in harmonic space. **This is the load-bearing
-   step**: a coarse low-frequency beam (small aperture) is deconvolved up to the
-   fine common resolution, inflating that band's *map-domain* white noise by
-   ``(B_c/B_ν)²`` at small scales. The band then carries huge variance in the fine
-   needlet bands and the ILC down-weights it to ~0, so it cannot clean small-scale
-   synchrotron there — the mechanism that sets the minimum aperture ``D_min``.
-2. **Needlet decomposition.** Cosine-needlet bandpass windows ``h_j(ℓ)`` (partition
-   of unity, ``Σ_j h_j² = 1``) split each band's common-resolution B alm into
-   needlet coefficient maps ``β_{j,b}`` (spin-0 synthesis of the windowed alm).
-3. **Empirical covariance + ILC weights.** Per needlet band ``j`` build the
-   cross-band covariance ``C_j`` (global full-sky average by default, or a
-   Gaussian-localized per-pixel covariance if ``localization_fwhm`` is set) and the
-   weights ``w_j = C_j⁻¹ a / (aᵀ C_j⁻¹ a)`` with ``a = 1`` (the CMB response is
-   identical across bands in thermodynamic units once at common resolution). The
-   constraint ``aᵀ w_j = 1`` is exact by construction, so the CMB is preserved.
-4. **Recompose.** Clean each needlet band, ``s_j = Σ_b w_{j,b} β_{j,b}``, and sum
-   back, ``cleaned_B_alm = Σ_j h_j · map2alm(s_j)`` — the cleaned B at resolution
-   ``B_c``.
+1. Common resolution: each band's B alm (spin-2 ``map2alm``) times ``B_c/B_ν``, with ``B_c``
+   the finest band's beam by default. Deconvolving a coarse beam raises that band's white
+   noise power by ``(B_c/B_ν)²``, so the ILC gives it little weight in fine needlet bands.
+2. Needlets: cosine windows ``h_j(ℓ)`` with ``Σ_j h_j² = 1`` give maps ``β_{j,b}``.
+3. Weights: ``w_j = C_j⁻¹ a / (aᵀ C_j⁻¹ a)``, with ``C_j`` the empirical cross-band covariance
+   (sky average, or Gaussian-localized per pixel) and ``a = 1``, the CMB SED in thermodynamic
+   units. ``aᵀ w_j = 1`` holds exactly, so the CMB is preserved.
+4. Recomposition: ``cleaned = Σ_j h_j · map2alm(Σ_b w_{j,b} β_{j,b})``, at resolution ``B_c``.
 
-The same weights are applied to passive map sets (FG-only / noise-only / CMB-only)
-via :meth:`NILCResult.project`, giving the residual-FG, post-NILC-noise, and
-signal-transfer decompositions the forecast (Stage 4) consumes.
+:meth:`NILCResult.project` applies the same weights to other map sets (foreground-only,
+noise-only, CMB-only).
 
-Conventions: B alm in healpy triangular packing; maps ``(n_band, 2, npix)`` Q/U
-(HEALPix-internal); beams Gaussian via :func:`augr.instrument.beam_bl`.
+Conventions: full-sky transforms; alm in healpy triangular packing; maps ``(n_band, 2, npix)``
+Q/U (HEALPix-internal sign) in μK_CMB; beams from :func:`augr.instrument.beam_bl`.
 """
 
 from __future__ import annotations
@@ -66,10 +47,8 @@ from .sht import (
 def _map_transforms(fn, *xs):
     """Apply ``fn`` along the leading axis of ``xs``: vmapped on jht, looped on ducc.
 
-    On jht the transforms batch natively, so ``vmap`` issues fewer, larger kernels.
-    On ducc each transform is a ``pure_callback`` declared
-    ``vmap_method="sequential"``, so ``vmap`` chains them into one strictly serial
-    scan, whereas a Python loop leaves independent callbacks that XLA can run
+    A ducc transform is a ``pure_callback`` with ``vmap_method="sequential"``, so ``vmap``
+    would serialize the calls; a Python loop leaves them independent and XLA can run them
     concurrently. Values and gradients are bit-identical either way.
     """
     if get_sht_backend() == "jht":
@@ -84,15 +63,12 @@ def _map_transforms(fn, *xs):
 
 
 def cosine_needlet_bands(lmax: int, peaks) -> np.ndarray:
-    """Cosine-needlet bandpass windows ``h_j(ℓ)``, shape ``(J, lmax+1)`` (numpy).
+    """Cosine-needlet windows ``h_j(ℓ)``, shape ``(J, lmax+1)`` (numpy).
 
-    ``peaks`` is an increasing sequence of ``J`` peak multipoles. Band 0 is flat
-    (=1) below ``peaks[0]`` then cosine-tapers to ``peaks[1]``; the last band rises
-    from ``peaks[-2]`` and is flat above ``peaks[-1]``; interior bands rise on
-    ``[peaks[j-1], peaks[j]]`` and fall on ``[peaks[j], peaks[j+1]]``. Adjacent
-    windows satisfy ``cos² + sin² = 1`` on their overlap, so ``Σ_j h_j(ℓ)² = 1``
-    on ``[0, lmax]`` — a partition of unity in power, making the decompose/recompose
-    round-trip exact.
+    ``peaks`` holds ``J`` increasing peak multipoles. Each window rises from the previous
+    peak and falls to the next one as a cosine; the first is 1 below ``peaks[0]`` and the
+    last is 1 above ``peaks[-1]``. ``Σ_j h_j(ℓ)² = 1`` on ``[0, lmax]``, so decomposition
+    followed by recomposition is exact.
     """
     peaks = sorted(int(p) for p in peaks)
     ell = np.arange(lmax + 1)
@@ -112,16 +88,15 @@ def cosine_needlet_bands(lmax: int, peaks) -> np.ndarray:
         else:  # cosine falling edge [pj, right]
             mask = (ell >= pj) & (ell <= right)
             h[j, mask] = np.cos(np.pi / 2 * (ell[mask] - pj) / (right - pj))
-    # NumPy (not jnp): the windows are static (lmax/peaks only, never the maps,
-    # never differentiated). Keeping them concrete lets the cleaner body run under
-    # jax.jit / lax.map -- `_needlet_channel_mask` does `np.asarray(needlet_bands)`,
-    # which fails on a tracer. almxfl/synthesis promote the numpy constant to the
-    # device, so the differentiable map path is unchanged. (lax.map + jit gate.)
+    # NumPy on purpose: under jit a jnp array would be a tracer, and
+    # `_needlet_channel_mask` needs concrete windows.
     return np.asarray(h)
 
 
 def default_needlet_peaks(lmax: int, n_bands: int = 6) -> list[int]:
-    """Geometrically-spaced needlet peaks from ``ℓ≈8`` to ``lmax`` (``n_bands`` peaks)."""
+    """Geometrically spaced needlet peaks from ``ℓ = 8`` to ``lmax``: ``n_bands`` of them, or
+    fewer where peaks round to the same multipole.
+    """
     peaks = np.unique(np.round(np.geomspace(8, lmax, n_bands)).astype(int))
     peaks[-1] = lmax
     return peaks.tolist()
@@ -142,17 +117,14 @@ def common_resolution_b_alm(
     common_fwhm_arcmin: float | None = None,
     beam_shape_p=None,
 ) -> tuple[jax.Array, jax.Array]:
-    """Per-band Q/U → common-resolution B-mode alm, shape ``(n_band, Nlm)``.
+    """Per-band Q/U → B alm at a common resolution.
 
-    Each band's B alm is deconvolved from its own beam ``B_ν`` (generalized
-    Gaussian, FWHM ``beam_fwhm_arcmin`` and shape exponent ``beam_shape_p`` — see
-    :func:`augr.instrument.beam_bl`) and reconvolved to a **Gaussian** common beam
-    ``B_c`` at ``common_fwhm_arcmin`` (default: the finest band's FWHM). The common
-    beam is the internal reference everything is brought to; it cancels in the final
-    debiased spectrum (the transfer function absorbs ``B_c``), so keeping it Gaussian
-    decouples it from the per-band shape knobs. Returns the stacked B alms and the
-    common FWHM used. Beams are kept ``jnp`` (not ``float``)-ed so the FWHM / shape
-    are differentiable design knobs; concrete inputs are byte-identical to before.
+    Each band's B alm is multiplied by ``B_c/B_ν``: ``B_ν`` is the generalized Gaussian
+    :func:`augr.instrument.beam_bl` with FWHM ``beam_fwhm_arcmin`` and shape ``beam_shape_p``
+    (``None`` → Gaussian), and ``B_c`` is Gaussian with FWHM ``common_fwhm_arcmin`` (default:
+    the smallest band FWHM). Differentiable in the FWHMs and shapes.
+
+    Returns ``(b_alm, common_fwhm_arcmin)``, with ``b_alm`` of shape ``(n_band, Nlm)``.
     """
     beams = jnp.asarray(beam_fwhm_arcmin, dtype=float)
     n_band = beams.shape[0]
@@ -179,16 +151,9 @@ def common_resolution_eb(
     common_fwhm_arcmin: float | None = None,
     beam_shape_p=None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Per-band Q/U → common-resolution E *and* B alm, each shape ``(n_band, Nlm)``.
+    """E and B alms at a common resolution: :func:`common_resolution_b_alm` for both fields.
 
-    The spin-2 companion to :func:`common_resolution_b_alm`: one ``map2alm(spin=2)``
-    per band yields both E and B, each deconvolved from its band beam (FWHM +
-    ``beam_shape_p``) and reconvolved to the Gaussian common beam
-    ``common_fwhm_arcmin`` (default: the finest band's FWHM). Returns ``(e_alm,
-    b_alm, common_fwhm)``. Used by the spin-2 Q/U cleaner (``clean_e=True``) so the
-    cut-sky masked-Wiener estimator has a cleaned Q/U map to act on; the B-only path
-    keeps using :func:`common_resolution_b_alm` unchanged (byte-identical, and without
-    paying for the unused E leg).
+    Returns ``(e_alm, b_alm, common_fwhm_arcmin)``, each alm of shape ``(n_band, Nlm)``.
     """
     beams = jnp.asarray(beam_fwhm_arcmin, dtype=float)
     n_band = beams.shape[0]
@@ -219,36 +184,13 @@ def needlet_beta(
     nside: int,
     batch: int | None = None,
 ) -> jax.Array:
-    """Common-resolution B alms → needlet coefficient maps, shape ``(J, n_band, npix)``.
+    """Common-resolution alms ``(n_band, Nlm)`` → needlet maps, shape ``(J, n_band, npix)``.
 
-    On jht the ``J * n_band`` transforms are ``vmap``ed: this is the dominant kernel
-    count in the cleaner -- 126 transforms per sim at J=6, n_band=21 -- and the
-    GPU design gradient is launch-bound, not arithmetic-bound (fp64 arithmetic is
-    0.0002-0.011% of runtime), so issuing fewer, larger kernels is the win. On ducc
-    they stay a loop, which lets XLA run the callbacks concurrently; see
-    :func:`_map_transforms`. Values are bit-identical between the two forms.
-
-    ``batch`` chunks the transforms through ``lax.map`` instead of issuing all
-    ``J * n_band`` at once. It buys a flat **1.36x** on the cleaner's working set
-    and **nothing further with width**: measured at nside=64, n_band=21, the
-    transient is 384 MB unchunked and 282 / 282 / 288 / 284 MB at widths 42 / 21 /
-    8 / 4. Chunking at all is the whole saving; how finely is irrelevant. So set it
-    if you want that 1.36x, and leave the width at something coarse.
-
-    What it does NOT do is make high resolution affordable, contrary to what a
-    per-transform-buffer picture would suggest. The transient scales as ``npix``
-    regardless of chunking -- 96.6 MB at nside=32 and 384.1 MB at nside=64, an
-    exact 4x -- and sub-linearly in ``n_band`` (84.8 -> 384.1 MB from 3 to 21
-    bands). XLA is evidently already sharing buffers across the batch. Extrapolated
-    on that npix scaling, nside=2048 needs ~390 GB whether chunked or not, so the
-    lever there is precision or resolution, not batch width.
-
-    (PR #67's batched-SHT curve, where B=32 OOMs at nside=2048, measured standalone
-    ``jht.synthesis`` calls on independent full maps -- a different allocation
-    pattern from vmapped transforms inside one fused graph. It does not transfer.)
+    ``batch`` runs the ``J * n_band`` transforms through ``lax.map`` in chunks of that size.
+    Chunking lowers the peak memory modestly and the chunk size hardly matters, so keep it
+    coarse. Memory grows as ``npix`` with or without it.
     """
-    # vmap the window rather than indexing a (J, lmax+1) table directly: almxfl is
-    # `alm * fl[ell]`, so a 2-D fl would be gathered along its FIRST axis.
+    # vmap over windows: almxfl gathers `fl[ell]`, so a 2-D fl would be indexed along J.
     windowed = jax.vmap(lambda hj: almxfl(b_alm, hj, lmax))(needlet_bands)
     n_j, n_band, n_lm = windowed.shape
     flat = windowed.reshape(n_j * n_band, n_lm)
@@ -269,13 +211,10 @@ def combine_needlets(
     nside: int,
     n_iter: int = 3,
 ) -> jax.Array:
-    """Weight + recompose needlet maps into a single cleaned B alm, shape ``(Nlm,)``.
+    """Weight and recompose needlet maps into one cleaned alm, shape ``(Nlm,)``.
 
-    ``s_j = Σ_b w_{j,b} β_{j,b}``; ``cleaned = Σ_j h_j · map2alm(s_j)``. ``weights``
-    is ``(J, n_band)`` (global, pixel-constant) or ``(J, n_band, npix)``
-    (localized); the ``einsum`` fuses the multiply+reduce so the
-    ``(J, n_band, npix)`` product is never materialised — the memory saving for
-    the global default at high nside.
+    ``cleaned = Σ_j h_j · map2alm(Σ_b w_{j,b} β_{j,b})``, with ``weights`` of shape
+    ``(J, n_band)`` (constant over the sky) or ``(J, n_band, npix)`` (localized).
     """
     if weights.ndim == 2:
         s = jnp.einsum("jb,jbp->jp", weights, beta)  # global: pixel-constant weights
@@ -297,14 +236,10 @@ def combine_needlets(
 def _whiten(cov: jax.Array) -> tuple[jax.Array, jax.Array]:
     """Prewhiten a channel covariance: ``C = D C̃ D`` with ``D = diag(sqrt(diag C))``.
 
-    Returns ``(C̃, d)`` with ``C̃`` of unit diagonal and ``d = diag(D)``, ``(..., n)``.
-    A zero diagonal (a channel with no data) maps to ``d = 1`` so the row stays
-    finite; such channels are always inactive and decouple in the masked solve.
-    In CMB thermodynamic units a wide band set has a diagonal spanning ~10 decades,
-    so solving in the whitened basis (condition number set by the correlation
-    structure, not the unit dynamic range) is the same treatment the Fisher path got
-    in PRs #5/#6. The ILC weights are analytically invariant under the rescaling:
-    ``C⁻¹ a = D⁻¹ C̃⁻¹ (D⁻¹ a)``.
+    Returns ``(C̃, d)``, with ``C̃`` of unit diagonal and ``d = diag(D)``, shape ``(..., n)``.
+    In CMB units the diagonal of a wide band set spans ~10 decades; solving for ``C̃`` removes
+    that range from the condition number and leaves ``C⁻¹ a = D⁻¹ C̃⁻¹ (D⁻¹ a)`` unchanged.
+    A zero diagonal maps to ``d = 1`` so that the row stays finite.
     """
     diag = jnp.diagonal(cov, axis1=-2, axis2=-1)
     d = jnp.sqrt(jnp.where(diag > 0, diag, 1.0))
@@ -312,31 +247,24 @@ def _whiten(cov: jax.Array) -> tuple[jax.Array, jax.Array]:
 
 
 def _ilc_weights_from_cov(cov: jax.Array) -> jax.Array:
-    """ILC weights ``w = C⁻¹ a / (aᵀ C⁻¹ a)`` with ``a = 1``.
+    """ILC weights ``w = C⁻¹ a / (aᵀ C⁻¹ a)`` with ``a = 1``, by a prewhitened solve.
 
-    ``cov`` is ``(..., n_band, n_band)``; returns ``(..., n_band)``. The
-    constraint ``Σ_b w_b = 1`` holds exactly. The solve is prewhitened
-    (:func:`_whiten`); ``cov`` is used as given, so apply :func:`_ridge` first if a
-    ridge is wanted.
+    ``cov`` is ``(..., n_band, n_band)``; returns ``(..., n_band)`` with ``Σ_b w_b = 1``.
+    No ridge is added; apply :func:`_ridge` first if one is wanted.
     """
     n_band = cov.shape[-1]
     a = jnp.ones((*cov.shape[:-2], n_band))
     ct, d = _whiten(cov)
-    # Explicit rhs column so the batched (npix, n_band, n_band) solve is unambiguous.
+    # Explicit rhs column: a batched solve would read an (npix, n_band) rhs as a matrix.
     cinv_a = jnp.linalg.solve(ct, (a / d)[..., None])[..., 0] / d
     return cinv_a / jnp.sum(a * cinv_a, axis=-1, keepdims=True)
 
 
 def _ridge(cov: jax.Array, ridge: float) -> jax.Array:
-    """Add a per-channel relative ridge ``ridge · diag(diag C)`` for invertibility.
+    """Add the relative ridge ``ridge · diag(diag C)`` to a covariance, for invertibility.
 
-    ``ridge`` is a fraction of *each channel's own* variance, so the regularization
-    is independent of the dynamic range across channels. cmb-augr #50: the earlier
-    form ``ridge · tr(C)/n · I`` scaled by the *arithmetic mean* of the diagonal,
-    which in CMB units at a 10-1000 GHz band set is set entirely by the submm
-    channels and swamped the CMB-carrying ones (4.3× on the total residual, 7.6× on
-    the foreground residual for NILC; 7.7× for cMILC), so that *adding* channels made
-    the cleaning worse.
+    Each channel is regularized by a fraction of its own variance. A ridge scaled by the mean
+    of the diagonal would be set by the highest-frequency channels and swamp the CMB channels.
     """
     n_band = cov.shape[-1]
     diag = jnp.diagonal(cov, axis1=-2, axis2=-1)  # (..., n_band)
@@ -345,21 +273,12 @@ def _ridge(cov: jax.Array, ridge: float) -> jax.Array:
 
 
 def _ilc_weights_masked(cov: jax.Array, m: jax.Array, ridge: float) -> jax.Array:
-    """ILC weights over the *active* channels of a band, ``(..., n_band)``.
+    """ILC weights over the active channels of a band, shape ``(..., n_band)``.
 
-    ``m`` is a ``(..., n_band)`` float 0/1 active mask. Reproduces the active-only
-    solve ``w_A = (C_AA + ridge·diag(C_AA))⁻¹ 1 / norm`` with inactive ``w = 0`` — but
-    over the full, fixed-shape ``n_band`` covariance so the cleaner stays
-    ``jax.jit``-able and differentiable in the beams (the gather form
-    ``np.nonzero(active)`` needs a *concrete* mask). Ridge the active diagonal
-    (:func:`_ridge` restricted to ``m``), prewhiten (:func:`_whiten`, unit diagonal),
-    then build the block-decoupled matrix ``C̃' = (m⊗m)·C̃ + diag(1-m)`` — zero every
-    inactive cross-term and put a unit entry on the inactive diagonal — and solve
-    ``C̃' x = D⁻¹ m``, ``w = D⁻¹ x``. The active block is then identical to the
-    active-only system, the inactive rows decouple to ``w = 0``, and the normalization
-    ``mᵀw`` is the active-only normalization. So the weights match the gather form to
-    fp64, and are byte-identical when the mask is all-active (then the matrix is
-    exactly the whitened ``_ridge(C)`` and ``m = 1``).
+    ``m`` is a ``(..., n_band)`` float 0/1 mask. Equals the solve over the active block alone,
+    ``w_A = (C_AA + ridge·diag(C_AA))⁻¹ 1 / norm``, with weight 0 elsewhere. The system keeps
+    the full ``n_band`` shape so that the mask can be traced: the whitened matrix becomes
+    ``(m⊗m)·C̃ + diag(1−m)``, which decouples the inactive rows.
     """
     n_band = cov.shape[-1]
     eye = jnp.broadcast_to(jnp.eye(n_band), cov.shape)
@@ -376,13 +295,7 @@ def _ilc_weights_masked(cov: jax.Array, m: jax.Array, ridge: float) -> jax.Array
 def _gaussian_smooth_map(
     x: jax.Array, fwhm_arcmin: float, *, lmax: int, nside: int, n_iter: int
 ) -> jax.Array:
-    """Spatial Gaussian smoothing of a real map ``x (npix,)`` to FWHM ``fwhm_arcmin``.
-
-    ``map2alm`` (spin-0) → multiply by the Gaussian ``b_ℓ`` → ``synthesis``. Shared by
-    the localized-covariance paths of :func:`_localized_weights` (NILC) and the
-    constrained-moment NILC (:mod:`augr.cmilc`) / localized GNILC, so there is one
-    validated implementation of the per-pixel covariance localization.
-    """
+    """Smooth a real map ``x (npix,)`` with a Gaussian of FWHM ``fwhm_arcmin`` (via spin-0 alm)."""
     ells = jnp.arange(lmax + 1, dtype=float)
     gauss = beam_bl(ells, fwhm_arcmin)
     alm = map2alm(x[None, :], 0, lmax, nside, n_iter)
@@ -398,29 +311,18 @@ def _needlet_channel_mask(
     *,
     beam_shape_p=None,
 ) -> jax.Array:
-    """Which channels participate in each needlet band, ``(J, n_band)`` float 0/1.
+    """Which channels enter each needlet band, shape ``(J, n_band)``, float 0/1.
 
-    A channel joins needlet band ``j`` only where its beam retains enough support
-    relative to the common-resolution beam over the band — specifically
-    ``B_ν(ℓ_hi) / B_c(ℓ_hi) >= threshold`` at the band's upper support edge
-    ``ℓ_hi``. This caps the common-resolution deconvolution amplification
-    ``B_c/B_ν`` at ``1/threshold`` for any included channel, so a coarse low-ν
-    beam is *excluded* from fine needlet bands instead of being deconvolved to
-    astronomical noise there (the small-aperture / high-ℓ blow-up). The finest
-    channel is the common beam, so its ratio is ~1 and it is active in every band;
-    every band therefore retains at least one channel.
+    Channel ``ν`` enters band ``j`` when ``B_ν(ℓ_hi) / B_c(ℓ_hi) >= threshold`` at the band's
+    upper edge ``ℓ_hi``, which caps the deconvolution factor ``B_c/B_ν`` at ``1/threshold``. With
+    Gaussian beams and the default common beam, the finest channel enters every band.
 
-    The upper support edge ``ℓ_hi`` comes from the **static** needlet windows, so it
-    is a plain integer per band. The membership test, however, is a function of the
-    (possibly traced) beams, so the mask is built in ``jnp`` and wrapped in
-    :func:`jax.lax.stop_gradient`: the **forward value is exact at any beam**, while
-    the discrete enter/leave-a-band jump is frozen in the backward pass — the same
-    treatment GNILC gives its subspace dimension ``m`` (:mod:`augr.gnilc`). Returning
-    ``jnp`` (not numpy bool) is also what makes the cleaner body ``jax.jit``-able.
+    The mask is exact at any beam but wrapped in ``stop_gradient``: derivatives hold the channel
+    membership fixed. It is ``jnp``, so the beams may be traced.
     """
     nb = np.asarray(needlet_bands)
     n_j = nb.shape[0]
-    # Upper support edge per band — set by the static windows, not the beams.
+    # Upper support edge per band, from the static windows.
     ell_hi = np.array(
         [int(np.nonzero(nb[j] > 1e-3)[0][-1]) if np.any(nb[j] > 1e-3) else 0 for j in range(n_j)],
         dtype=float,
@@ -441,17 +343,11 @@ def _needlet_channel_mask(
 def _global_weights(
     beta: jax.Array, ridge: float, active: jax.Array, cov_weight: jax.Array | None = None
 ) -> jax.Array:
-    """Spatially-constant weights per needlet band, shape ``(J, n_band)``.
+    """Spatially constant weights per needlet band, shape ``(J, n_band)``.
 
-    The empirical covariance is the full cross-band ``C_j = β_jβ_jᵀ / npix``, or with
-    a per-pixel ``cov_weight`` ``w`` the weighted ``C_j = (β_j w)β_jᵀ / Σw`` (a binary
-    analysis mask fits the weights on the sky the analysis keeps). The per-band float
-    mask ``active[j]`` selects which channels enter the ILC via the fixed-shape masked
-    solve :func:`_ilc_weights_masked` (excluded channels get weight exactly 0, so their
-    deconvolution-inflated maps never enter the cleaned product). The weights are
-    pixel-independent, returned as ``(J, n_band)`` and broadcast at apply time
-    (``combine_needlets``) — *not* materialised to ``(J, n_band, npix)``, which would
-    be a redundant ~13 GB at nside=1024.
+    The covariance is ``C_j = β_j β_jᵀ / npix``, or ``(β_j w) β_jᵀ / Σw`` with a per-pixel
+    ``cov_weight`` ``w (npix,)``. Channels with ``active[j] = 0`` get weight exactly 0
+    (:func:`_ilc_weights_masked`).
     """
     n_j, _n_band, npix = beta.shape
     ws = []
@@ -466,6 +362,7 @@ def _global_weights(
 
 #: Predicted fractional CMB loss above which a fixed localization patch warns.
 _MAX_ILC_BIAS = 0.1
+#: Largest localization patch (60 deg); a band that needs more gets global weights.
 _MAX_PATCH_ARCMIN = 3600.0
 
 
@@ -493,10 +390,10 @@ def _squared_correlation_coefficients(needlet_bands) -> np.ndarray:
 def patch_modes(needlet_bands, fwhm_arcmin: float | None) -> np.ndarray:
     """Independent modes per needlet band that set the weights at a pixel, shape ``(J,)``.
 
-    ``1 / (g ⋆ ρ²)(0)``: ``g`` the normalized Gaussian patch, ``ρ`` the angular correlation
-    of the needlet coefficients. For a patch much wider than the needlet this tends to
-    ``σ²/2`` of the modes of the whole sky (``fwhm_arcmin=None``), half its effective area,
-    because the pixel being cleaned sits where the patch weight peaks.
+    ``1 / (g ⋆ ρ²)(0)``, with ``g`` the normalized Gaussian patch and ``ρ`` the angular
+    correlation function of the needlet coefficients. For a patch much wider than the needlet
+    this tends to ``σ²/2`` of the modes of the whole sky (``fwhm_arcmin=None``): half the
+    patch's effective area, because the cleaned pixel sits at the peak of the patch weight.
     """
     return 1.0 / _inverse_modes(_squared_correlation_coefficients(needlet_bands), fwhm_arcmin)
 
@@ -515,23 +412,20 @@ def band_localization(
 
     An ILC over ``n_band`` channels fitted to ``N`` modes (:func:`patch_modes`) removes a
     fraction ``(n_band − 1) / N`` of the CMB by chance correlation (the ILC bias), so
-    large-scale bands need large patches.
+    large-scale bands need large patches. ``min_modes`` enlarges each band's patch from
+    ``fwhm_arcmin`` until it holds that many; a band that would need more than 60 deg is not
+    localized. With ``min_modes=None`` every band uses ``fwhm_arcmin``, and a warning names the
+    bands predicted to lose more than 10%. Returns ``None`` when ``fwhm_arcmin`` is ``None``.
 
-    ``min_modes`` enlarges each band's patch from ``fwhm_arcmin`` until it holds that many;
-    a band that would need more than 60 deg is not localized. With ``min_modes=None`` every
-    band uses ``fwhm_arcmin``, and a warning names the bands predicted to lose more than 10%.
-    Returns ``None`` when ``fwhm_arcmin`` is ``None`` (global weights everywhere).
-
-    Localized weights minimize the local variance: in clean regions they trade lower noise
-    for more foreground residual than global weights, which the Galactic plane dominates.
-    Compare the total error, not the foreground residual alone.
+    Localized weights minimize the local variance: in clean regions they trade lower noise for
+    more foreground residual than global weights, so compare total errors.
     """
     if fwhm_arcmin is None:
         if min_modes is not None:
             raise ValueError("localization_min_modes needs localization_fwhm_arcmin.")
         return None
     fwhm = float(fwhm_arcmin)
-    # Evaluated now: the patches are static settings, also inside a jitted cleaner.
+    # The patches are static settings: evaluate them eagerly even inside a trace.
     with jax.ensure_compile_time_eval():
         a = _squared_correlation_coefficients(needlet_bands)
         if min_modes is None:
@@ -579,17 +473,12 @@ def _localized_weights(
     ridge: float,
     active: jax.Array,
 ) -> jax.Array:
-    """Per-pixel weights from a Gaussian-localized empirical covariance.
+    """Per-pixel weights from a Gaussian-localized covariance, shape ``(J, n_band, npix)``.
 
     ``C_j(p)_{bb'} = smooth(β_{j,b}·β_{j,b'})`` with a Gaussian of FWHM
-    ``localization_fwhm_arcmin``: one value, or one per needlet band with ``None`` for
-    global weights (:func:`band_localization`). As in
-    :func:`_global_weights`, the per-pixel solve runs over the active channels of
-    each needlet band via the masked covariance (excluded channels get weight 0).
-    The full cross-band covariance is formed (all ``n_band²`` smoothed products) so
-    the path is fixed-shape / differentiable in the beams; when masking actually
-    excludes channels this does a little more smoothing work than the old gather,
-    but the localized path is opt-in and the global default is unaffected.
+    ``localization_fwhm_arcmin``: one value, or one per needlet band with ``None`` for global
+    weights (:func:`band_localization`). All ``n_band²`` products are smoothed, so the shapes do
+    not depend on the active channels and the beams may be traced.
     """
     n_j, n_band, npix = beta.shape
     fwhms = _per_band(localization_fwhm_arcmin, n_j)
@@ -601,10 +490,10 @@ def _localized_weights(
             ws.append(jnp.broadcast_to(w[:, None], (n_band, npix)))
             continue
 
-        def smooth(x, fwhm=fwhms[j]):  # spatial Gaussian smoothing of a real map (npix,)
+        def smooth(x, fwhm=fwhms[j]):
             return _gaussian_smooth_map(x, fwhm, lmax=lmax, nside=nside, n_iter=n_iter)
 
-        bj = beta[j]  # (n_band, npix) — all channels
+        bj = beta[j]  # (n_band, npix)
         rows = [
             jnp.stack([smooth(bj[i] * bj[k]) for k in range(n_band)], axis=0) for i in range(n_band)
         ]
@@ -623,30 +512,27 @@ def _localized_weights(
 
 @dataclass(frozen=True)
 class NILCResult:
-    """Output of :func:`nilc_clean`, with everything needed to project passives.
+    """Output of :func:`nilc_clean` and :func:`augr.cmilc.cmilc_clean`.
 
     Attributes
     ----------
     cleaned_b_alm
         Cleaned B-mode alm at the common resolution, shape ``(Nlm,)``.
     weights
-        ILC weights: ``(J, n_band)`` for the global (pixel-constant) case, or
-        ``(J, n_band, npix)`` for localized weights. ``combine_needlets`` /
-        :meth:`project` broadcast the global form at apply time.
+        ILC weights: ``(J, n_band)`` (global) or ``(J, n_band, npix)`` (localized).
     needlet_bands
-        Cosine-needlet windows used, shape ``(J, lmax+1)``.
+        Cosine-needlet windows, shape ``(J, lmax+1)``.
     beam_fwhm_arcmin, common_fwhm_arcmin
-        Per-band input beams and the common resolution they were brought to.
+        Per-band input beam FWHMs and the common-resolution FWHM [arcmin].
     lmax, nside, n_iter
-        Transform configuration (so passives are projected identically).
+        Transform configuration, reused by the projections.
     cleaned_e_alm, weights_e
-        The spin-2 (Q/U cleaner) extension, populated only when the cleaner is run
-        with ``clean_e=True`` (both ``None`` otherwise — the default B-only result is
-        unchanged). ``cleaned_e_alm`` is the cleaned E-mode alm at the common
-        resolution from an independent E-mode ILC solve (its own empirical
-        covariance / constrained system), and ``weights_e`` are the E-mode needlet
-        weights (so passive E maps project identically via :meth:`project_e`). With
-        both legs present, :meth:`cleaned_qu` builds the cut-sky cleaned Q/U map.
+        Cleaned E-mode alm and its weights, from an independent E-mode ILC. ``None`` unless
+        the cleaner ran with ``clean_e=True``.
+    beam_shape_p
+        Per-band beam shape exponents (``None`` → Gaussian).
+    needlet_batch
+        ``batch`` of :func:`needlet_beta` used by the projections.
     """
 
     cleaned_b_alm: jax.Array
@@ -663,10 +549,10 @@ class NILCResult:
     needlet_batch: int | None = None
 
     def project(self, passive_band_qu: jax.Array) -> jax.Array:
-        """Apply the stored weights to another map set → its cleaned B alm.
+        """Apply the stored weights to Q/U maps ``(n_band, 2, npix)`` → cleaned B alm.
 
-        Use for FG-only / noise-only / CMB-only maps to get the residual-FG,
-        post-NILC-noise, and signal-transfer pieces (same instrument beams).
+        The maps must have the same band beams as the cleaned data. Foreground-only, noise-only
+        and CMB-only inputs give the residual, the post-NILC noise and the signal transfer.
         """
         b_alm, _ = common_resolution_b_alm(
             passive_band_qu,
@@ -690,11 +576,9 @@ class NILCResult:
         )
 
     def project_e(self, passive_band_qu: jax.Array) -> jax.Array:
-        """Apply the stored E-mode weights to another map set → its cleaned E alm.
+        """E-mode version of :meth:`project`: stored E weights → cleaned E alm.
 
-        The E-mode companion to :meth:`project`; requires the cleaner to have been run
-        with ``clean_e=True`` (``weights_e`` is otherwise ``None``). Used to project
-        passive (noise-only / FG-only / CMB-only) E content through the same E ILC.
+        Raises ``ValueError`` unless the cleaner ran with ``clean_e=True``.
         """
         if self.weights_e is None:
             raise ValueError(
@@ -723,12 +607,10 @@ class NILCResult:
         )
 
     def cleaned_qu(self) -> jax.Array:
-        """Cleaned Q/U map ``(2, npix)`` at the common resolution from cleaned E and B.
+        """Cleaned Q/U map ``(2, npix)`` at the common resolution ``B_c``.
 
-        Requires ``clean_e=True`` at clean time. This is the spin-2 cleaned map the
-        cut-sky masked-Wiener estimator (:mod:`augr.masking`) consumes. Both E and B
-        sit at the common resolution ``B_c``, so the estimator's signal priors must be
-        beamed by ``B_c`` (the transfer then absorbs ``B_c²`` on debias).
+        The map is beam-convolved: an estimator acting on it must multiply its signal ``C_ℓ``
+        priors by ``B_c²``. Raises ``ValueError`` unless the cleaner ran with ``clean_e=True``.
         """
         if self.cleaned_e_alm is None:
             raise ValueError(
@@ -770,54 +652,41 @@ def nilc_clean(
     band_qu
         Per-band Q/U maps, shape ``(n_band, 2, npix)`` [μK_CMB].
     beam_fwhm_arcmin
-        Per-band beam FWHM [arcmin], length ``n_band``.
+        Per-band beam FWHM [arcmin], length ``n_band``; may be traced.
+    beam_shape_p
+        Per-band beam shape exponent (:func:`augr.instrument.beam_bl`); ``None`` → Gaussian.
     lmax, nside
         Transform band limit and HEALPix resolution.
     needlet_peaks
-        Peak multipoles for the cosine needlets (default
-        :func:`default_needlet_peaks`).
+        Peak multipoles of the cosine needlets (default :func:`default_needlet_peaks`).
     localization_fwhm_arcmin
-        ``None`` → spatially-constant (global) weights per needlet band (default);
-        a finite FWHM → spatially-varying weights from a Gaussian-localized
-        empirical covariance.
+        ``None`` (default) → one weight per channel and needlet band over the whole sky;
+        a finite FWHM → per-pixel weights from a Gaussian-localized covariance.
     localization_min_modes
         Smallest number of independent needlet modes a localization patch may hold
         (:func:`band_localization`): each band's patch is enlarged until it does, and a band
         needing more than 60 deg gets global weights. ``None`` (default) uses
         ``localization_fwhm_arcmin`` in every band, with a warning where that is too small.
     common_fwhm_arcmin
-        Common resolution to bring all bands to (default: finest band's beam).
+        Gaussian FWHM all bands are brought to (default: the smallest band FWHM).
     n_iter
         ``map2alm`` Jacobi iterations.
     ridge
-        Diagonal regularization on the covariance before inversion, as a fraction of
-        *each channel's own* variance (``C + ridge · diag(diag C)``); the solve is
-        prewhitened so the result is independent of the dynamic range across
-        channels (cmb-augr #50). The default is on the plateau even at a 10-1000 GHz
-        band set; it exists for invertibility when a needlet band's empirical
-        covariance is rank-deficient.
+        Covariance regularization, as a fraction of each channel's own variance. It matters
+        only when a needlet band's empirical covariance is rank-deficient.
     beam_band_limit
-        A channel joins a needlet band only where ``B_ν/B_c >= beam_band_limit``
-        at the band's upper edge, capping the deconvolution amplification at
-        ``1/beam_band_limit`` (default 0.1 → ≤10×). Excludes coarse low-ν channels
-        from fine needlet bands instead of deconvolving them to astronomical noise
-        — the fix for the small-aperture / high-ℓ covariance blow-up. At low lmax
-        every channel resolves every band, so the mask is all-True and this is a
-        no-op.
+        A channel enters a needlet band only where ``B_ν/B_c >= beam_band_limit`` at the
+        band's upper edge, capping the deconvolution factor at ``1/beam_band_limit``.
     clean_e
-        ``False`` (default) → the B-only cleaner, byte-identical to before
-        (``cleaned_e_alm`` / ``weights_e`` left ``None``). ``True`` → additionally run
-        an *independent* E-mode ILC (its own empirical covariance, same needlet bands
-        and active-channel mask) so :meth:`NILCResult.cleaned_qu` can build the cut-sky
-        cleaned Q/U map for the masked-Wiener spectrum stage. Roughly doubles the clean
-        cost (a second needlet decomposition + weight solve + recompose).
+        Also run an independent ILC on the E modes, which :meth:`NILCResult.cleaned_qu` and
+        :meth:`NILCResult.project_e` need. Roughly doubles the cost.
+    needlet_batch
+        Chunk size of the needlet transforms (:func:`needlet_beta`); ``None`` → no chunking.
     cov_weight
-        Optional per-pixel weight ``(npix,)`` on the empirical covariance the global
-        weights are fitted to (``None`` → every pixel equally, the default). Pass the
-        analysis mask to fit the weights on the sky the analysis keeps rather than on
-        the full sky, Galactic plane included; the weights still apply everywhere.
-        Global weights only: with ``localization_fwhm_arcmin`` set it raises
-        ``NotImplementedError``.
+        Optional per-pixel weight ``(npix,)`` on the covariance the weights are fitted to
+        (``None`` → every pixel equally). Pass the analysis mask to fit the weights on the
+        analysed sky; they still apply everywhere. Global weights only: raises
+        ``NotImplementedError`` when ``localization_fwhm_arcmin`` is set.
 
     Returns
     -------

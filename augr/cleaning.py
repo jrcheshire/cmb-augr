@@ -1,33 +1,16 @@
-"""cleaning.py — the component-separation *cleaner* contract.
+"""cleaning.py: the component-separation cleaner interface.
 
-A "cleaner" turns per-band Q/U maps into a single cleaned B-mode map and knows
-how to re-apply its weights to passive (FG-only / noise-only / CMB-only) maps so
-the forecast can extract post-separation spectra. :mod:`augr.nilc` (blind NILC)
-and :mod:`augr.cmilc` (constrained-moment ILC) are both cleaners in this sense
-and already return the same :class:`augr.nilc.NILCResult`; this module names that
-contract as a structural :class:`~typing.Protocol` (mirroring
-:class:`augr.foregrounds.ForegroundModel`) so they are formally interchangeable
-behind one seam, and provides factory adapters that give them a uniform call
-site.
+A :class:`Cleaner` turns per-band Q/U maps into a :class:`CleanerResult`: a cleaned B-mode alm
+plus a ``project`` method that applies the same weights to other map sets (foreground-only,
+noise-only, CMB-only). :func:`nilc_cleaner` and :func:`cmilc_cleaner` build interchangeable
+cleaners from :mod:`augr.nilc` and :mod:`augr.cmilc`.
 
-What is *not* a cleaner here, deliberately:
+With ``clean_e=True`` the result also carries cleaned E modes: ``cleaned_e_alm``,
+``weights_e``, ``project_e`` and ``cleaned_qu()``, the Q/U map that
+:func:`augr.masking.masked_wiener_bb` takes. These are optional and not in the protocol.
 
-* :func:`augr.gnilc.build_gnilc` / ``gnilc_residual_template`` — GNILC takes a
-  *second* (nuisance = CMB+noise) map and produces a foreground-residual
-  *template*, not a cleaned CMB map. It is a distinct stage (a residual-template
-  source), not a ``map → cleaned map`` operation. Keep it explicit.
-* :func:`augr.masking.masked_wiener_bb` — a cut-sky *spectrum* estimator that
-  consumes a single already-cleaned Q/U map and returns a power spectrum. It sits
-  downstream of a cleaner, in the spectrum stage.
-
-Spin-2 (Q/U) extension: passing ``clean_e=True`` to either factory runs an
-additional independent E-mode ILC, so the result exposes the *optional* spin-2
-surface — ``cleaned_qu()`` (the cut-sky cleaned Q/U map
-:func:`augr.masking.masked_wiener_bb` consumes), ``project_e`` (project passive E
-through the E weights), and the ``cleaned_e_alm`` / ``weights_e`` fields. These are
-deliberately **not** part of the :class:`CleanerResult` Protocol body (that would
-break ``runtime_checkable`` for the default B-only results, whose ``cleaned_e_alm``
-is ``None``); a Q/U-consuming spectrum stage feature-detects ``cleaned_qu`` instead.
+GNILC (:mod:`augr.gnilc`) is not a cleaner: it takes a second, CMB+noise map set and returns a
+foreground-residual template.
 """
 
 from __future__ import annotations
@@ -48,23 +31,18 @@ from .nilc import nilc_clean
 
 @runtime_checkable
 class CleanerResult(Protocol):
-    """Structural type for the output of a :class:`Cleaner`.
-
-    The consumed surface — exactly what :func:`augr.nilc_forecast.nilc_spectra`
-    reads — so any object exposing it works as a cleaner result with no
-    inheritance. :class:`augr.nilc.NILCResult` satisfies it as-is (and
-    :func:`augr.cmilc.cmilc_clean` returns a ``NILCResult``).
+    """Structural type of a cleaner's output; :class:`augr.nilc.NILCResult` satisfies it.
 
     Attributes
     ----------
     cleaned_b_alm
         Cleaned B-mode alm at the common resolution, shape ``(Nlm,)``.
     lmax, nside, n_iter
-        Transform configuration (so passive maps project identically).
+        Transform configuration, reused by ``project``.
     beam_fwhm_arcmin
         Per-band input beam FWHMs [arcmin], length ``n_band``.
     common_fwhm_arcmin
-        Common resolution the bands were brought to (the deconvolved beam).
+        FWHM of the Gaussian common beam still in ``cleaned_b_alm`` [arcmin].
     """
 
     cleaned_b_alm: jax.Array
@@ -81,13 +59,10 @@ class CleanerResult(Protocol):
 
 @runtime_checkable
 class Cleaner(Protocol):
-    """Structural type for a component-separation cleaner: per-band Q/U → result.
+    """Structural type of a component-separation cleaner: per-band Q/U → :class:`CleanerResult`.
 
-    The uniform call site shared by NILC and cMILC. Cleaner-specific
-    configuration (cMILC's band-center ``freqs`` and moment set, localization,
-    needlet peaks, ...) is bound ahead of time by the :func:`nilc_cleaner` /
-    :func:`cmilc_cleaner` factories, leaving only the data and the transform
-    band-limit at the call site.
+    The factories bind the cleaner-specific settings; the call takes the data, the beams, the
+    transform band limit and the optional covariance weight.
     """
 
     def __call__(
@@ -100,20 +75,18 @@ class Cleaner(Protocol):
         nside: int,
         cov_weight=None,
     ) -> CleanerResult:
-        """Clean per-band Q/U maps ``(n_band, 2, npix)`` → :class:`CleanerResult`.
+        """Clean per-band Q/U maps ``(n_band, 2, npix)`` [μK_CMB].
 
-        ``beam_shape_p`` is the optional per-band beam shape exponent (``None`` →
-        Gaussian); it sits alongside ``beam_fwhm_arcmin`` so both flow as differentiable
-        beam design knobs through the cleaner. ``cov_weight`` is an optional per-pixel
-        weight ``(npix,)`` on the empirical covariance the weights are fitted to
-        (``None`` → every pixel); it is a call-site argument, not a factory one, so a
-        traced mask never becomes a compile-time constant of the cleaner.
+        ``beam_shape_p`` is the optional per-band beam shape exponent (``None`` → Gaussian).
+        ``cov_weight`` is an optional per-pixel weight ``(npix,)`` on the covariance the weights
+        are fitted to (``None`` → every pixel). It is a call argument so that a traced mask does
+        not become a compile-time constant of the cleaner.
         """
         ...
 
 
 # ---------------------------------------------------------------------------
-# Factory adapters — bind cleaner-specific config into a conforming callable
+# Factories
 # ---------------------------------------------------------------------------
 
 
@@ -129,16 +102,10 @@ def nilc_cleaner(
     clean_e: bool = False,
     needlet_batch: int | None = None,
 ) -> Cleaner:
-    """A blind-NILC :class:`Cleaner`; kwargs are forwarded to :func:`augr.nilc.nilc_clean`.
+    """A blind-NILC :class:`Cleaner`; the arguments are those of :func:`augr.nilc.nilc_clean`.
 
-    The returned callable is bit-identical to calling ``nilc_clean`` directly with
-    the same arguments — it only fixes the uniform ``(band_qu, beams, *, lmax,
-    nside)`` call site so NILC and cMILC are interchangeable in a driver. Pass
-    ``clean_e=True`` for the spin-2 Q/U cleaner (a ``cleaned_qu()``-capable result).
-
-    Returned as a ``functools.partial`` of the module-level ``nilc_clean`` (not a local
-    closure), so it is **picklable** — usable as the ``cleaner`` for a spawn-pool
-    ``mc_cutsky_bandpowers(workers > 1)`` run.
+    Returns a ``functools.partial`` of ``nilc_clean``, which is picklable, so it also works with
+    ``mc_cutsky_bandpowers(workers > 1)``.
     """
     return functools.partial(
         nilc_clean,
@@ -169,16 +136,11 @@ def cmilc_cleaner(
     beam_band_limit: float = 0.1,
     clean_e: bool = False,
 ) -> Cleaner:
-    """A cMILC :class:`Cleaner`; ``freqs``/``moments`` are bound here, the rest forwarded.
+    """A cMILC :class:`Cleaner`; the arguments are those of :func:`augr.cmilc.cmilc_clean`.
 
-    cMILC is *not* blind — it needs the band-center ``freqs`` [GHz] and the moment
-    set to deproject. Binding them in the factory is what lets cMILC share NILC's
-    ``(band_qu, beams, *, lmax, nside)`` call site. The returned callable is
-    bit-identical to :func:`augr.cmilc.cmilc_clean` with the same arguments
-    (``return_diagnostics`` is left ``False`` so it yields a bare
-    :class:`augr.nilc.NILCResult`). Pass ``clean_e=True`` for the spin-2 Q/U cleaner.
-    Pass ``bandpasses`` (per-band ``Bandpass``) to color-correct the moment SEDs for a
-    bandpass-integrated sky; ``None`` (default) is the monochromatic band-center behavior.
+    ``freqs`` are the band-centre frequencies [GHz], bound here together with ``moments``. The
+    call needs concrete (not traced) beams. Returns a closure, which cannot be pickled: use it
+    with ``workers=1``.
     """
 
     def _cleaner(band_qu, beam_fwhm_arcmin, beam_shape_p=None, *, lmax, nside, cov_weight=None):
