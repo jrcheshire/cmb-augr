@@ -66,8 +66,10 @@ from .nilc import (
     NILCResult,
     _gaussian_smooth_map,
     _needlet_channel_mask,
+    _per_band,
     _ridge,
     _whiten,
+    band_localization,
     combine_needlets,
     common_resolution_b_alm,
     common_resolution_eb,
@@ -247,14 +249,21 @@ def _localized_cilc_weights(
     """Per-pixel cMILC weights from a Gaussian-localized covariance, ``(J, n_band, npix)``.
 
     Mirrors :func:`augr.nilc._localized_weights` (shared
-    :func:`augr.nilc._gaussian_smooth_map`) with the constrained solve. Returns
+    :func:`augr.nilc._gaussian_smooth_map`, one FWHM or one per band) with the constrained
+    solve. Returns
     ``(weights, retained_columns_per_band)``.
     """
     n_j, n_band, _npix = beta.shape
     k_full = A.shape[1]
+    fwhms = _per_band(localization_fwhm_arcmin, n_j)
     ws = []
     cols = []
     for j in range(n_j):
+        if fwhms[j] is None:
+            w, k = _global_cilc_weights(beta[j : j + 1], A, e, ridge, active[j : j + 1])
+            ws.append(jnp.broadcast_to(w[0][:, None], (n_band, _npix)))
+            cols.extend(k)
+            continue
         idx = np.nonzero(active[j])[0]
         n_act = len(idx)
         k = _retained_k(k_full, n_act)
@@ -266,7 +275,7 @@ def _localized_cilc_weights(
                 [
                     _gaussian_smooth_map(
                         bj[i] * bj[m],
-                        localization_fwhm_arcmin,
+                        fwhms[j],
                         lmax=lmax,
                         nside=nside,
                         n_iter=n_iter,
@@ -302,6 +311,7 @@ def cmilc_clean(
     bandpasses=None,
     needlet_peaks=None,
     localization_fwhm_arcmin=None,
+    localization_min_modes=None,
     common_fwhm_arcmin=None,
     n_iter=3,
     ridge=1e-10,
@@ -321,6 +331,7 @@ def cmilc_clean(
     Parameters
     ----------
     band_qu, beam_fwhm_arcmin, lmax, nside, needlet_peaks, localization_fwhm_arcmin,
+    localization_min_modes,
     common_fwhm_arcmin, n_iter, ridge, beam_band_limit
         As in :func:`augr.nilc.nilc_clean`.
     freqs
@@ -416,14 +427,18 @@ def cmilc_clean(
     )  # (n_band, 1 + n_moments)
     e = jnp.zeros(A.shape[1]).at[0].set(1.0)
 
+    patches = band_localization(
+        needlet_bands, localization_fwhm_arcmin, localization_min_modes, len(beams)
+    )
+
     def _cilc_weights(beta_field):
-        if localization_fwhm_arcmin is None:
+        if patches is None:
             return _global_cilc_weights(beta_field, A, e, ridge, active, cov_weight)
         return _localized_cilc_weights(
             beta_field,
             A,
             e,
-            localization_fwhm_arcmin,
+            patches,
             lmax=lmax,
             nside=nside,
             n_iter=n_iter,

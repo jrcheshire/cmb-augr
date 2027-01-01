@@ -20,6 +20,7 @@ import healpy as hp
 
 from augr.compsep_sims import assemble_band_maps, generate_band_sky
 from augr.gnilc import _gnilc_fg_estimator, alm2cl, build_gnilc, gnilc_residual_template
+from augr.instrument import beam_bl
 from augr.spectra import CMBSpectra
 
 FREQS = (30.0, 95.0, 150.0, 353.0)
@@ -300,6 +301,32 @@ def test_gnilc_localized_reduces_near_plane_residual() -> None:
     far_glob, far_loc = g[far].var(), lo[far].var()
     assert near_loc < near_glob, (near_loc, near_glob)  # localized cleans the plane better
     assert (near_loc / near_glob) < (far_loc / far_glob)  # ... more so than at high |b|
+
+
+@pytest.mark.slow
+def test_gnilc_localized_template_needs_enough_modes_per_patch() -> None:
+    """At l < 12 a fixed 10 deg patch holds about one mode and the template is far from the
+    true residual; with ``localization_min_modes`` it is close at every scale."""
+    pytest.importorskip("pysm3")
+    nside, lmax = 64, 128
+    sky, total, noise = _sim(nside, lmax, fg_model="d10s5", seed=2)
+    edges = [(2, 6), (6, 12), (12, 25), (25, 45), (45, 70)]
+
+    def ratio(**kw):
+        _, cl, res = gnilc_residual_template(
+            total, sky.cmb_qu, noise, BEAMS, lmax=lmax, nside=nside, selection="smooth",
+            localization_fwhm_arcmin=600.0, return_result=True, **kw
+        )
+        bl2 = np.asarray(beam_bl(jnp.arange(lmax + 1.0), res.common_fwhm_arcmin)) ** 2
+        truth = np.asarray(alm2cl(res.nilc_clean_alm(sky.fg_qu), lmax)) / bl2
+        return np.divide(_band_means(np.asarray(cl), edges), _band_means(truth, edges))
+
+    with pytest.warns(UserWarning, match="too few modes per patch"):
+        fixed = ratio()
+    scaled = ratio(localization_min_modes=30.0)
+    print("template / true residual: fixed", fixed, "scaled", scaled)
+    assert np.all(fixed[:2] < 0.5)
+    assert np.all((scaled > 0.6) & (scaled < 1.4))
 
 
 # --- gradients of the template, on a synthetic sky (no PySM download) --------

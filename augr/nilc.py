@@ -41,6 +41,7 @@ Conventions: B alm in healpy triangular packing; maps ``(n_band, 2, npix)`` Q/U
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 
 import jax
@@ -463,9 +464,114 @@ def _global_weights(
     return jnp.stack(ws, axis=0)  # (J, n_band)
 
 
+#: Predicted fractional CMB loss above which a fixed localization patch warns.
+_MAX_ILC_BIAS = 0.1
+_MAX_PATCH_ARCMIN = 3600.0
+
+
+def _legendre(x: np.ndarray, lmax: int):
+    """Yield ``P_ℓ(x)`` for ``ℓ = 0..lmax``."""
+    p0, p1 = np.ones_like(x), x
+    yield p0
+    for ell in range(1, lmax + 1):
+        yield p1
+        p0, p1 = p1, ((2 * ell + 1) * x * p1 - ell * p0) / (ell + 1)
+
+
+def _squared_correlation_coefficients(needlet_bands) -> np.ndarray:
+    """Legendre coefficients ``a_ℓ`` of ``ρ_j²``, ``ρ_j`` the needlet coefficients' angular
+    correlation function; shape ``(J, lmax+1)``."""
+    b2 = np.asarray(needlet_bands, dtype=float) ** 2
+    lmax = b2.shape[1] - 1
+    g = 2.0 * np.arange(lmax + 1) + 1.0
+    x, wx = np.polynomial.legendre.leggauss(2 * lmax + 2)  # exact: degree <= 3 lmax
+    rho = sum(np.outer(g[n] * b2[:, n], p) for n, p in enumerate(_legendre(x, lmax)))
+    rho2 = (rho / (b2 @ g)[:, None]) ** 2 * wx
+    return np.stack([0.5 * g[n] * (rho2 @ p) for n, p in enumerate(_legendre(x, lmax))], axis=1)
+
+
+def patch_modes(needlet_bands, fwhm_arcmin: float | None) -> np.ndarray:
+    """Independent modes per needlet band that set the weights at a pixel, shape ``(J,)``.
+
+    ``1 / (g ⋆ ρ²)(0)``: ``g`` the normalized Gaussian patch, ``ρ`` the angular correlation
+    of the needlet coefficients. For a patch much wider than the needlet this tends to
+    ``σ²/2`` of the modes of the whole sky (``fwhm_arcmin=None``), half its effective area,
+    because the pixel being cleaned sits where the patch weight peaks.
+    """
+    return 1.0 / _inverse_modes(_squared_correlation_coefficients(needlet_bands), fwhm_arcmin)
+
+
+def _inverse_modes(a: np.ndarray, fwhm_arcmin) -> np.ndarray:
+    if fwhm_arcmin is None:
+        return a[:, 0]
+    ell = np.arange(a.shape[1], dtype=float)
+    return a @ np.asarray(beam_bl(jnp.asarray(ell), fwhm_arcmin))
+
+
+def band_localization(
+    needlet_bands, fwhm_arcmin: float | None, min_modes: float | None, n_band: int
+) -> tuple[float | None, ...] | None:
+    """Localization FWHM [arcmin] per needlet band; ``None`` entries mean global weights.
+
+    An ILC over ``n_band`` channels fitted to ``N`` modes (:func:`patch_modes`) removes a
+    fraction ``(n_band − 1) / N`` of the CMB by chance correlation (the ILC bias), so
+    large-scale bands need large patches.
+
+    ``min_modes`` enlarges each band's patch from ``fwhm_arcmin`` until it holds that many;
+    a band that would need more than 60 deg is not localized. With ``min_modes=None`` every
+    band uses ``fwhm_arcmin``, and a warning names the bands predicted to lose more than 10%.
+    Returns ``None`` when ``fwhm_arcmin`` is ``None`` (global weights everywhere).
+
+    Localized weights minimize the local variance: in clean regions they trade lower noise
+    for more foreground residual than global weights, which the Galactic plane dominates.
+    Compare the total error, not the foreground residual alone.
+    """
+    if fwhm_arcmin is None:
+        if min_modes is not None:
+            raise ValueError("localization_min_modes needs localization_fwhm_arcmin.")
+        return None
+    fwhm = float(fwhm_arcmin)
+    # Evaluated now: the patches are static settings, also inside a jitted cleaner.
+    with jax.ensure_compile_time_eval():
+        a = _squared_correlation_coefficients(needlet_bands)
+        if min_modes is None:
+            bias = (n_band - 1) * _inverse_modes(a, fwhm)
+            if (bad := np.nonzero(bias > _MAX_ILC_BIAS)[0]).size:
+                warnings.warn(
+                    f"localization_fwhm_arcmin={fwhm:g} leaves too few modes per patch in "
+                    f"needlet bands {bad.tolist()}: predicted CMB loss (n_band - 1) / modes up "
+                    f"to {bias.max():.2g}. Set localization_min_modes "
+                    f"(e.g. {10 * (n_band - 1)}).",
+                    stacklevel=3,
+                )
+            return (fwhm,) * len(a)
+        if not min_modes > 0:
+            raise ValueError(f"localization_min_modes must be positive, got {min_modes!r}")
+        out = []
+        for a_j in a[:, None]:
+            lo, hi = fwhm, _MAX_PATCH_ARCMIN
+            if 1.0 / _inverse_modes(a_j, lo)[0] >= min_modes:
+                out.append(lo)
+            elif lo >= hi or 1.0 / _inverse_modes(a_j, hi)[0] < min_modes:
+                out.append(None)
+            else:
+                for _ in range(40):  # bisection: the count grows with the patch
+                    mid = 0.5 * (lo + hi)
+                    lo, hi = (
+                        (lo, mid) if 1.0 / _inverse_modes(a_j, mid)[0] >= min_modes else (mid, hi)
+                    )
+                out.append(hi)
+        return tuple(out)
+
+
+def _per_band(fwhm_arcmin, n_j: int) -> tuple:
+    """A scalar localization FWHM repeated per band; a per-band sequence unchanged."""
+    return (fwhm_arcmin,) * n_j if np.ndim(fwhm_arcmin) == 0 else tuple(fwhm_arcmin)
+
+
 def _localized_weights(
     beta: jax.Array,
-    localization_fwhm_arcmin: float,
+    localization_fwhm_arcmin,
     *,
     lmax: int,
     nside: int,
@@ -476,8 +582,8 @@ def _localized_weights(
     """Per-pixel weights from a Gaussian-localized empirical covariance.
 
     ``C_j(p)_{bb'} = smooth(β_{j,b}·β_{j,b'})`` with a Gaussian of FWHM
-    ``localization_fwhm_arcmin``. The localization scale sets the modes-per-domain
-    and hence the ILC bias; choose it so domains hold ≫ n_band modes. As in
+    ``localization_fwhm_arcmin``: one value, or one per needlet band with ``None`` for
+    global weights (:func:`band_localization`). As in
     :func:`_global_weights`, the per-pixel solve runs over the active channels of
     each needlet band via the masked covariance (excluded channels get weight 0).
     The full cross-band covariance is formed (all ``n_band²`` smoothed products) so
@@ -485,13 +591,19 @@ def _localized_weights(
     excludes channels this does a little more smoothing work than the old gather,
     but the localized path is opt-in and the global default is unaffected.
     """
-    n_j, n_band, _npix = beta.shape
-
-    def smooth(x):  # spatial Gaussian smoothing of a real map (npix,)
-        return _gaussian_smooth_map(x, localization_fwhm_arcmin, lmax=lmax, nside=nside, n_iter=n_iter)
+    n_j, n_band, npix = beta.shape
+    fwhms = _per_band(localization_fwhm_arcmin, n_j)
 
     ws = []
     for j in range(n_j):
+        if fwhms[j] is None:
+            w = _global_weights(beta[j : j + 1], ridge, active[j : j + 1])[0]
+            ws.append(jnp.broadcast_to(w[:, None], (n_band, npix)))
+            continue
+
+        def smooth(x, fwhm=fwhms[j]):  # spatial Gaussian smoothing of a real map (npix,)
+            return _gaussian_smooth_map(x, fwhm, lmax=lmax, nside=nside, n_iter=n_iter)
+
         bj = beta[j]  # (n_band, npix) — all channels
         rows = [
             jnp.stack([smooth(bj[i] * bj[k]) for k in range(n_band)], axis=0) for i in range(n_band)
@@ -642,6 +754,7 @@ def nilc_clean(
     nside: int,
     needlet_peaks=None,
     localization_fwhm_arcmin: float | None = None,
+    localization_min_modes: float | None = None,
     common_fwhm_arcmin: float | None = None,
     n_iter: int = 3,
     ridge: float = 1e-10,
@@ -667,6 +780,11 @@ def nilc_clean(
         ``None`` → spatially-constant (global) weights per needlet band (default);
         a finite FWHM → spatially-varying weights from a Gaussian-localized
         empirical covariance.
+    localization_min_modes
+        Smallest number of independent needlet modes a localization patch may hold
+        (:func:`band_localization`): each band's patch is enlarged until it does, and a band
+        needing more than 60 deg gets global weights. ``None`` (default) uses
+        ``localization_fwhm_arcmin`` in every band, with a warning where that is too small.
     common_fwhm_arcmin
         Common resolution to bring all bands to (default: finest band's beam).
     n_iter
@@ -744,12 +862,16 @@ def nilc_clean(
         needlet_bands, beams, common_fwhm, lmax, beam_band_limit, beam_shape_p=ps
     )
 
+    patches = band_localization(
+        needlet_bands, localization_fwhm_arcmin, localization_min_modes, n_band
+    )
+
     def _weights(beta_field):
-        if localization_fwhm_arcmin is None:
+        if patches is None:
             return _global_weights(beta_field, ridge, active, cov_weight)
         return _localized_weights(
             beta_field,
-            localization_fwhm_arcmin,
+            patches,
             lmax=lmax,
             nside=nside,
             n_iter=n_iter,

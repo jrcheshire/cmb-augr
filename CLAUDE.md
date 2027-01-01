@@ -542,6 +542,16 @@ convention; naming is `omega_<species>_<quantity>` where species is
   eigenvalue of the correlation-normalized F with a WARNING when it is
   negative (an indefinite F means a failed covariance solve; cond(F)
   does not catch it).
+- **Localized cleaning needs enough modes per patch.** An ILC over `n_band` channels
+  fitted to `N` modes removes `(n_band - 1) / N` of the CMB by chance. A fixed patch holds
+  very few large-scale modes (about one at ℓ < 12 in 10°), so pass
+  `localization_min_modes` (NILC, cMILC, GNILC), which enlarges the patch per needlet
+  band; a fixed patch warns. `nilc.patch_modes` is the exact count, checked against
+  simulation in `tests/test_band_localization.py`.
+- **GNILC gradients: `selection="smooth"` with localized weights.** The default AIC
+  selection is a step at a whitened eigenvalue of 4.505, and its gradient misses the
+  per-pixel jumps. Both selections pass about half the CMB B power into the template,
+  which inflates it where foregrounds are below the lensing B power.
 - **Beam-deconvolved-noise contract.**
   `bandpower_covariance_blocks_from_noise` /
   `FisherForecast(external_noise_bb=...)` require beam-deconvolved
