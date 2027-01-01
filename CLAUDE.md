@@ -257,9 +257,12 @@ Knowing how the modules chain together matters more than any one file:
      EB / TB) to <1e-3 in bulk-L. Locked in by
      `tests/test_delensing.py::TestN0{EE,EB,TB}AgainstPlancklens`.
    - **TE full-sky**: validated against `plancklens 'p_te'`
-     (symmetrized) to **<6e-2** in bulk-L = (10, 1800). Deliberately
-     looser than the <1e-3 gate above for a documented structural
-     reason: `_compute_n0_te_fullsky` implements OkaHu 2003 Table I's
+     (symmetrized) to **<3e-2** in bulk-L = (10, 1800) with the default
+     `te_filter='ho02_exact'` (measured: 0-2.35% below plancklens, as a
+     minimum-variance filter should be). With `'strict_diagonal'`, which
+     like plancklens's `fal['te']=0` leaves C_TE out of the filter, the
+     difference is 5.4% and takes both signs, for a structural reason:
+     `_compute_n0_te_fullsky` implements OkaHu 2003 Table I's
      *single-projection* spin-mixed response (spin-2 on E leg via
      `wigner3j_vectorized(m1=-2, m2=0)`, spin-0 on T leg via
      `wigner3j_000_vectorized`, summed and squared together as
@@ -269,7 +272,7 @@ Knowing how the modules chain together matters more than any one file:
      `2 Cov(pte, pet)` that the single-projection form does not
      reproduce. With `fal['te']=0` the cross term is non-zero
      (`cls_ivfs[te] = cl_te / (C_TT_tot * C_EE_tot)` is non-zero),
-     contributing the ~5% structural floor across mid-L. The C_TE
+     contributing a ~5% difference across mid-L. The C_TE
      zero-crossings near l~1850 amplify this to 10-20% relative
      residual where the response amplitude vanishes — the bulk-L
      band stops at L=1800 to keep the test gate informative.
@@ -304,7 +307,7 @@ Knowing how the modules chain together matters more than any one file:
      `fal['te']=0` apples-to-apples, and that path is bit-identical
      to pre-fix. Per
      `compute_n0_te`'s docstring TE contributes ~1-2% to N_0^MV at
-     space-experiment noise levels, so the 5% TE residual propagates
+     space-experiment noise levels, so even a 5% TE residual propagates
      as <0.1% on N_0^MV and <1% on A_L for realistic delensing
      efficiencies — below the level where it would shift any sigma(r)
      decision, so **the full-sky path is production-grade for space-
