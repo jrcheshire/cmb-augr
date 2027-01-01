@@ -1,22 +1,13 @@
-"""Gate for augr.pseudo_cl: MASTER BB bandpowers on an apodized mask.
+"""Tests for augr.pseudo_cl: MASTER BB bandpowers on an apodized mask.
 
-The acceptance bar: the estimator must recover the **known input** BB bandpower in
-the mean, on a cut and apodized sky, with the mask's mode coupling deconvolved.
+The estimator must recover a known input BB bandpower in the mean on a cut, apodized
+sky, with the mask's mode coupling deconvolved. Truth is ``W @ C_ℓ^{BB,theory}``: the
+workspace's own bandpower window applied to an analytic spectrum the estimator never
+sees, so nothing is divided by a quantity derived from the recovery.
 
-Truth here is ``W @ C_ℓ^{BB,theory}`` -- the workspace's own bandpower window applied
-to an analytic CAMB spectrum the estimator never sees. Nothing is divided by a
-quantity derived from the recovery, which is the failure mode of
-``test_masking.py::test_namaster_mean_bandpower_crosscheck`` (see the note there):
-that test's ``transfer_function(rec, true)`` returns ``rec/true``, so its "debiased"
-vector equals truth identically and the comparison is vacuous.
-
-Sims are **B-only**, entering through :meth:`MasterBB.field_from_b_alm` -- both
-because that is the physically correct stand-in for a B-only NILC output (E is
-discarded upstream, so the cleaned sky has identically zero E) and because it
-exercises the exact code path a consumer uses.
-
-Fast tests run at nside 64 / lmax 128; the ``slow`` twin repeats the recovery at
-nside 128 / lmax 256. Everything needs pymaster (importorskip'd at module level).
+Sims are B-only and enter through :meth:`MasterBB.field_from_b_alm`, as a cleaned map
+whose E was discarded does. Fast tests run at nside 64 / lmax 128; the ``slow`` twin
+repeats the recovery at nside 128 / lmax 256. Requires pymaster.
 """
 
 from __future__ import annotations
@@ -50,7 +41,7 @@ F_SKY = 0.7
 
 
 def test_apodize_mask_zero_is_passthrough():
-    """aposize_deg=0 returns the mask unchanged, so the taper can be a plain knob."""
+    """A zero apodization scale returns the mask unchanged."""
     m = galactic_mask(64, F_SKY)
     out = apodize_mask(m, 0.0)
     np.testing.assert_allclose(out, np.asarray(m, dtype=np.float64), rtol=0, atol=0)
@@ -68,11 +59,10 @@ def test_apodize_mask_reduces_sky_and_smooths():
 
 
 def test_mask_moments_binary_reduces_to_mean():
-    """For a BINARY mask w^i = w, so w2**2/w4 == <w>.
+    """For a binary mask w^i = w, so w2**2/w4 == <w>.
 
-    This is why augr.masking.f_sky_of returning the bare mean is self-consistent for
-    sharp masks -- and why an apodized mask needs f_sky_eff instead. Guards against
-    swapping one for the other.
+    The bare mean that augr.masking.f_sky_of returns is therefore the effective sky
+    fraction for sharp masks only; an apodized mask needs f_sky_eff.
     """
     m = np.asarray(galactic_mask(64, F_SKY), dtype=np.float64)
     mom = mask_moments(m)
@@ -141,12 +131,10 @@ def test_build_rejects_bins_past_lmax():
 
 
 def test_bpwf_shape_rows_sum_to_unity_and_null_monopole():
-    """The BPWF preconditions the forecast leg depends on.
+    """Window rows sum to 1 and the ell = 0, 1 columns are exactly zero.
 
-    Row sums of 1 and exactly-zero ell=0,1 columns are what make
-    ``SignalModel``'s per-row ``np.interp`` onto the integer grid an identity --
-    user-supplied windows are deliberately NOT re-normalized there, so if NaMaster
-    ever changed this the Fisher would silently under-predict every bandpower.
+    ``SignalModel`` does not re-normalize user-supplied windows, so a row sum below 1 would
+    lower every predicted bandpower.
     """
     master = _build(64, 128)
     w = master.window
@@ -173,12 +161,10 @@ def test_save_window_roundtrips_through_augr_loader():
 
 
 def test_window_feeds_forecast_from_spectra():
-    """The seam: MasterBB.window -> forecast_from_spectra(bandpower_window=...).
+    """MasterBB.window runs through forecast_from_spectra(bandpower_window=...).
 
-    Asserts the BPWF actually reaches SignalModel (has_measured_bpwf True, and the
-    bin count comes from the window rather than delta_ell), and that the whole
-    A_res + external-covariance forecast runs on it and returns finite numbers.
-    This is what makes the ilc consumer a config change rather than new wiring.
+    The A_res + external-covariance forecast returns finite numbers, and a Gaussian prior on
+    A_res does not loosen sigma(r).
     """
     from augr.forecast import forecast_from_spectra
 
@@ -213,7 +199,7 @@ def test_window_feeds_forecast_from_spectra():
 
 
 def test_forecast_bpwf_requires_both_args():
-    """One of the pair without the other is a silent-misbinning footgun."""
+    """bandpower_window without bandpower_window_ells raises ValueError."""
     from augr.forecast import forecast_from_spectra
 
     master = _build(64, 128)
@@ -228,10 +214,9 @@ def test_forecast_bpwf_requires_both_args():
 
 
 def test_purify_b_requires_matching_lmax_mask():
-    """purify_b defaults lmax_mask to lmax because NaMaster's own default raises.
+    """purify_b=True defaults lmax_mask to lmax, because NaMaster's own default raises.
 
-    The mask alm is built at 3*nside-1 and mismatches the purification, which works
-    at lmax. Pinning this so the purified cross-check does not blow up later.
+    NaMaster builds the mask alm at 3*nside-1 but purifies at lmax.
     """
     master = _build(64, 128, purify_b=True)
     assert master.purify_b is True
@@ -241,7 +226,7 @@ def test_purify_b_requires_matching_lmax_mask():
     ap = apodize_mask(m, APO_DEG, "C2")
     import pymaster as nmt
 
-    # numpy raises on the alm-length mismatch (73920 for 3*nside-1 vs 33153 for 256)
+    # numpy raises on the alm-length mismatch (18528 at lmax 191 vs 8385 at lmax 128)
     with pytest.raises(ValueError, match="broadcast"):
         nmt.NmtField(ap, [np.zeros(hp.nside2npix(64))] * 2, spin=2,
                      purify_b=True, lmax=128, lmax_mask=3 * 64 - 1)
@@ -286,20 +271,13 @@ def _assert_recovers(master, truth, rec):
 def test_master_bb_recovers_input_bb():
     """MASTER recovers the known input BB in the mean on an apodized cut sky.
 
-    Measured margin at this config: band-mean ratio 0.99799, max per-bin |dev|
-    0.0063, mean SEM/truth 0.0065.
+    Measured: band-mean ratio 0.99799, max per-bin |dev| 0.0063, mean SEM/truth 0.0065.
+    Dropping the deconvolution gives 0.687, the <w^2> suppression. Also sensitive to an
+    omitted NmtField(lmax=), a transposed or mis-sliced window, and a Q/U spin-convention
+    error in field_from_b_alm.
 
-    Catches (verified by mutation): dropping the MASTER deconvolution entirely
-    drives the band-mean ratio to 0.687 -- i.e. the <w^2> suppression -- so a
-    missing or doubled normalization fails hard. Also catches an omitted
-    NmtField(lmax=), a transposed or mis-sliced BPWF, and a Q/U spin-convention
-    error in field_from_b_alm (BB power would land in EE and the ratio go to zero).
-
-    Does NOT catch a missing apodization: a sharp mask recovers the mean just as
-    well (measured 0.9981, max|dev| 0.0062), because MASTER deconvolves the mean
-    either way. The taper buys variance control and purify_b stability, not mean
-    normalization -- so the guards for it are test_apodize_mask_reduces_sky_and_smooths
-    and test_mask_moments_apodized_is_below_mean, plus recording w1/w2/w4 per run.
+    A missing apodization is not caught, since MASTER deconvolves the mean of a sharp mask
+    equally well; the apodize_mask and mask_moments tests cover the taper.
     """
     master, truth, rec = _recovery(64, 128, 32)
     _assert_recovers(master, truth, rec)
@@ -307,11 +285,9 @@ def test_master_bb_recovers_input_bb():
 
 @pytest.mark.slow
 def test_master_bb_recovers_input_bb_production_resolution():
-    """The nside 128 / lmax 256 twin -- the configuration the ilc campaign runs.
+    """The same recovery at nside 128 / lmax 256.
 
-    Measured: band-mean ratio 0.99924, max per-bin |dev| 0.0107, mean SEM/truth
-    0.0046. Per-bin margins are tighter here than at nside 64, so a regression is
-    likelier to surface in this test first.
+    Measured: band-mean ratio 0.99924, max per-bin |dev| 0.0107, mean SEM/truth 0.0046.
     """
     master, truth, rec = _recovery(128, 256, 32)
     _assert_recovers(master, truth, rec)
@@ -319,12 +295,11 @@ def test_master_bb_recovers_input_bb_production_resolution():
 
 @pytest.mark.slow
 def test_purified_and_unpurified_agree_on_a_b_only_sky():
-    """With E identically zero there is nothing to purify, so the arms must agree.
+    """With E identically zero there is nothing to purify, so the two estimators must agree.
 
-    Both instances pin lmax_mask=lmax so they differ ONLY in purify_b. A large gap
-    here would mean purification is doing something other than removing E leakage.
-    Measured max fractional difference over 8 sims: 0.039 (the bound is 0.10, ~2.5x
-    that; it is loose because 8 sims of a per-bin max is a noisy statistic).
+    Both pin lmax_mask=lmax, so they differ only in purify_b. Measured max fractional
+    difference over 8 sims: 0.039; gate 0.10, loose because a per-bin max over 8 sims is
+    noisy.
     """
     spec = CMBSpectra()
     plain = _build(64, 128, purify_b=False, lmax_mask=128)

@@ -1,11 +1,8 @@
-"""Gates for the JAX-native MASTER coupling matrices (augr.pseudo_cl_jax).
+"""Tests for the JAX-native MASTER coupling matrices and estimator (augr.pseudo_cl_jax).
 
-The reference is NaMaster's own ``NmtWorkspace.get_coupling_matrix()`` --
-deterministic and sim-free, so these are exact-agreement tests rather than
-Monte-Carlo recovery tests. NaMaster is imported per-test rather than at module
-scope so the mask-power and structural tests still run in the aarch64
-environments, which deliberately carry no namaster (and whose lack of it is
-half the motivation for this module existing).
+The main reference is NaMaster's ``NmtWorkspace``: deterministic, so these are
+exact-agreement tests. Monte-Carlo recovery and gradient tests follow. pymaster is
+imported per test, so the tests that do not need it still run where it is missing.
 """
 
 import numpy as np
@@ -30,7 +27,7 @@ SPIN2_ORDER = ["EE", "EB", "BE", "BB"]
 
 
 def _smooth_mask(nside=NSIDE, b_cut_deg=20.0, width_deg=8.0):
-    """Sigmoid |b| cut -- smooth, so it needs no separate apodization step."""
+    """Sigmoid |b| cut; smooth, so it needs no separate apodization."""
     npix = healpy.nside2npix(nside)
     lat = 90.0 - np.degrees(healpy.pix2ang(nside, np.arange(npix))[0])
     return 1.0 / (1.0 + np.exp(-(np.abs(lat) - b_cut_deg) / width_deg))
@@ -60,12 +57,9 @@ def _augr_coupling(mask, nside=NSIDE, lmax=LMAX):
 def test_coupling_matrix_matches_namaster_elementwise():
     """All four spin-2 blocks, element by element, against NaMaster.
 
-    Measured worst relative deviation over all 16 blocks: 1.27e-15, i.e. fp64
-    round-off. Gated well above that so ordinary reassociation cannot trip it.
-
-    Note EB<-BE and BE<-EB carry ``-M_minus``: the sign is a free correctness
-    check on the parity split, since M_plus and M_minus are built from the same
-    3j table and only the ``(-1)^(l1+l2+l3)`` selector distinguishes them.
+    Measured worst relative deviation 1.27e-15; gate 1e-11. EB<-BE and BE<-EB carry
+    ``-M_minus``: M_plus and M_minus share one 3j table and differ only in the
+    ``(-1)^(l1+l2+l3)`` selector, so the sign checks the parity split.
     """
     mask = _smooth_mask()
     m_plus, m_minus = _augr_coupling(mask)
@@ -81,10 +75,9 @@ def test_coupling_matrix_matches_namaster_elementwise():
 
 
 def test_ee_bb_sector_is_closed():
-    """{EE,BB} and {EB,BE} are separate closed sectors -- cross blocks are zero.
+    """{EE,BB} and {EB,BE} do not couple: the cross blocks are exactly zero.
 
-    This is what makes the 2x2 restriction in the decoupling exact rather than
-    an approximation, so it is worth pinning independently of the block values.
+    This makes the 2x2 {EE, BB} restriction in the decoupling exact.
     """
     ref = _namaster_coupling(_smooth_mask())
     coupled = {(0, 0), (1, 1), (2, 2), (3, 3), (0, 3), (3, 0), (1, 2), (2, 1)}
@@ -101,9 +94,8 @@ def test_ee_bb_sector_is_closed():
 def test_coupling_is_null_below_ell_two():
     """Rows and columns below l=2 vanish, from |m1| <= l1 and |m2| <= l2.
 
-    The column half is the one that needed the spin2_body guard: without it the
-    l2 = 0, 1 columns come back as a normalized-but-meaningless table rather
-    than zero (see test_wigner.test_spin2_body_zeroes_L_below_abs_m2).
+    The columns rely on spin2_body's own |m2| <= L guard
+    (test_wigner.test_spin2_body_zeroes_L_below_abs_m2).
     """
     m_plus, m_minus = _augr_coupling(_smooth_mask())
     for name, m in (("M+", m_plus), ("M-", m_minus)):
@@ -113,17 +105,14 @@ def test_coupling_is_null_below_ell_two():
 
 @pytest.mark.parametrize("n_iter,tol", [(0, 3e-4), (3, 1e-12)])
 def test_mask_power_spectrum_matches_anafast(n_iter, tol):
-    """W_l against healpy.anafast, and n_iter shown to be load-bearing.
+    """W_l against healpy.anafast: equal at n_iter=3, visibly worse at n_iter=0.
 
-    healpy.anafast itself defaults to iter=3, so at n_iter=3 this compares the
-    same Jacobi scheme at the same iteration count and bit-matches rather than
-    making an accuracy claim: measured 5.9e-16 (smooth mask) / 1.0e-15 (sharp).
-    Lowering the count degrades it smoothly -- measured 1.24e-3 / 5.3e-4 /
-    1.3e-4 at n_iter = 0 / 1 / 2 on the smooth mask -- which is why n_iter is
-    pinned in mask_power_spectrum rather than exposed as a tuning knob.
+    healpy.anafast defaults to iter=3, so n_iter=3 compares the same Jacobi scheme:
+    measured 5.9e-16, gate 1e-12. On this mask n_iter = 0 / 1 / 2 gives 1.24e-3 / 5.3e-4 /
+    1.3e-4; the n_iter=0 arm asserts a deviation above 3e-4.
 
-    Compared with a (2l+1) weighting, NOT per-l ratios: an equator-symmetric
-    mask has W_l ~ 1e-33 at odd l, where a ratio is pure round-off noise.
+    The comparison is a (2l+1)-weighted sum because an equator-symmetric mask has
+    W_l ~ 1e-33 at odd l, where a per-l ratio is round-off noise.
     """
     mask = _smooth_mask()
     lmax_mask = 3 * NSIDE - 1
@@ -143,11 +132,9 @@ def test_mask_power_spectrum_matches_anafast(n_iter, tol):
 
 
 def test_coupling_matrices_jit_and_are_linear_in_w_ell():
-    """Compiles under jit, and M is linear in W_l -- the whole mask dependence.
+    """coupling_matrices compiles under jit and is linear in W_l (rtol 1e-12).
 
-    Linearity is not decoration: it is why the Wigner symbols can be treated as
-    mask-independent constants, and why the reverse pass is one extra lax.map
-    rather than a custom VJP.
+    Linearity means the Wigner symbols are mask-independent constants.
     """
     w_ell = mask_power_spectrum(jnp.asarray(_smooth_mask()), nside=NSIDE,
                                 lmax_mask=3 * NSIDE - 1)
@@ -161,7 +148,7 @@ def test_coupling_matrices_jit_and_are_linear_in_w_ell():
 
 
 # ---------------------------------------------------------------------------
-# S2: binning, the 2x2 decoupling, and both bandpower windows
+# Binning, the 2x2 decoupling, and both bandpower windows
 # ---------------------------------------------------------------------------
 
 
@@ -211,13 +198,10 @@ def test_bandpower_windows_match_namaster(nside, lmax):
 
 
 def test_naive_single_block_inverse_is_insufficient():
-    """Pins the error this module exists to avoid.
+    """Ignoring that {EE, BB} is a 2x2 block gives a wrong bandpower window.
 
-    Treating the decoupling as ``solve(B_w M+ B_s^T, B_w M+)`` -- i.e. ignoring
-    that {EE, BB} is a 2x2 block -- is wrong by 3.5% of the bandpower-window
-    peak, which is far too small to notice by eye and far too large to ship.
-    The test asserts the naive form *fails*, so it stays a live tripwire even if
-    the correct path is later refactored.
+    ``solve(B_w M+ B_s^T, B_w M+)`` is off by 3.5% of the window peak (gate > 1e-3); the
+    2x2 form matches NaMaster to 1e-10.
     """
     nside, lmax = 32, 48
     mask, edges = _smooth_mask(nside), _edges(lmax)
@@ -239,10 +223,8 @@ def test_naive_single_block_inverse_is_insufficient():
 def test_bpwf_rows_sum_to_unity_and_null_monopole():
     """W_BB<-BB rows sum to 1; W_BB<-EE rows sum to 0; l=0,1 columns vanish.
 
-    The second is the physical statement that a *constant* EE spectrum must not
-    leak into BB once the mask coupling is deconvolved -- a sharper check on the
-    parity bookkeeping than the BB<-BB normalization, which is largely fixed by
-    construction.
+    The second says that a constant EE spectrum does not leak into BB once the mask coupling
+    is deconvolved.
     """
     nside, lmax = 32, 48
     _, _, _, _, ops = _ops_for(_smooth_mask(nside), _edges(lmax), nside, lmax)
@@ -255,9 +237,8 @@ def test_bpwf_rows_sum_to_unity_and_null_monopole():
 def test_decouple_matches_namaster_decouple_cell():
     """decouple_bb against wsp.decouple_cell(...)[3] on synthetic coupled spectra.
 
-    Uses a random non-smooth pair so the comparison is not accidentally
-    degenerate -- a flat input would make the EE and BB columns interchangeable
-    and hide a swapped operator. Measured agreement 8.2e-16 relative.
+    The inputs are random because flat EE and BB would hide a swapped operator. Measured
+    agreement 8.2e-16 relative; gate 1e-11.
     """
     nside, lmax = 32, 48
     mask, edges = _smooth_mask(nside), _edges(lmax)
@@ -295,11 +276,10 @@ def test_pseudo_cl_eb_matches_compute_coupled_cell():
 
 
 def test_masterbb_jax_is_drop_in_for_masterbb():
-    """Property-for-property against the NaMaster-backed MasterBB.
+    """MasterBBJax matches the NaMaster-backed MasterBB property for property.
 
-    Includes bin_centers, which is NaMaster's bin-weight mean (the bin midpoint
-    for uniform weights) and NOT the bandpower-window centroid -- those differ
-    by 0.13 here, and the centroid is the wrong one to hand a template consumer.
+    bin_centers is NaMaster's bin-weight mean (the bin midpoint for uniform weights), not
+    the bandpower-window centroid, which differs by 0.13 here.
     """
     pytest.importorskip("pymaster")
     from augr.masking import galactic_mask
@@ -327,7 +307,7 @@ def test_masterbb_jax_is_drop_in_for_masterbb():
 
 
 def test_masterbb_jax_is_a_pytree():
-    """Unlike MasterBB it is picklable and traceable -- the point of the rewrite."""
+    """Unlike MasterBB, it has traced leaves and survives pickling."""
     import pickle
     nside, lmax = 16, 24
     m = MasterBBJax.build(jnp.asarray(_smooth_mask(nside)), bin_edges=_edges(lmax),
@@ -339,11 +319,10 @@ def test_masterbb_jax_is_a_pytree():
 
 
 def test_summary_reports_and_warns_on_conditioning():
-    """cond() diagnostics, and the warning fires where it was measured to.
+    """summary() warns on an ill-conditioned decoupling and stays silent otherwise.
 
-    Measured at nside=32/lmax=48 on a sigmoid mask: delta_l=1 gives cond(s)=1.45
-    at f_sky 0.65 but 2.3e4 at f_sky 0.048. Bin width and sky fraction interact
-    -- it is not a pure bin-width effect.
+    Conditioning depends on bin width and sky fraction together: at nside=32, lmax=48 and
+    delta_l=1, cond(s) is 1.45 at f_sky 0.65 and 2.3e4 at f_sky 0.048 (the mask used here).
     """
     nside, lmax = 32, 48
     npix = healpy.nside2npix(nside)
@@ -391,11 +370,8 @@ def _recover(mask, edges, nside, lmax, ee_over_bb, n_sims, seed0=1000):
 def test_recovers_input_bb_b_only():
     """Mean over sims equals the windowed input spectrum, on a B-only sky.
 
-    Truth is ``W @ C_l^theory`` with an analytic input the estimator never sees
-    -- not a transfer function derived from the recovery itself, which would be
-    circular (the trap flagged in tests/test_masking.py's own docstring).
-
-    Measured at 120 sims: mean/truth 0.969-1.045, max |mean-truth|/SEM = 1.66.
+    Truth is ``W @ C_l^theory`` from an analytic input the estimator never sees. Measured at
+    120 sims: mean/truth 0.969-1.045, max |mean-truth|/SEM = 1.66; gate 4 SEM.
     """
     nside, lmax = 32, 48
     mean, sem, truth, _ = _recover(_smooth_mask(nside, 25.0, 8.0), _edges(lmax),
@@ -406,17 +382,12 @@ def test_recovers_input_bb_b_only():
 
 @pytest.mark.slow
 def test_recovers_input_bb_with_e_present_needs_both_windows():
-    """With E on the sky, the truth is TWO windows -- and one is not close enough.
+    """With E on the sky the truth is ``W_BB<-BB @ C_BB + W_BB<-EE @ C_EE``.
 
-    A masked B/E sky couples EE into pseudo-BB through ``M-``, so the unbiased
-    comparison is ``W_BB<-BB @ C_BB + W_BB<-EE @ C_EE``. Measured at EE/BB = 300
-    over 120 sims: against that truth the estimator is unbiased (max 1.25 SEM),
-    while against the single-window truth the two lowest bins come out 9.0x and
-    -11.5x off -- including a sign flip.
-
-    This is the gate for dropping the ``C @ Ctilde_EE`` term in decouple_bb or
-    the ``W_BB<-EE`` return from bandpower_windows_bb. Both would leave every
-    deterministic NaMaster comparison in this file passing.
+    A mask couples EE into pseudo-BB through ``M-``. Measured at EE/BB = 300 over 120 sims:
+    max deviation 1.25 SEM from the two-window truth (gate 4), while the BB window alone
+    misses the two lowest bins by factors of 9.0 and -11.5. Guards the ``C @ Ctilde_EE``
+    term in decouple_bb and the ``W_BB<-EE`` return of bandpower_windows_bb.
     """
     nside, lmax = 32, 48
     mean, sem, truth, naive = _recover(_smooth_mask(nside, 25.0, 8.0),
@@ -431,7 +402,7 @@ def test_recovers_input_bb_with_e_present_needs_both_windows():
 
 
 # ---------------------------------------------------------------------------
-# S3: the mask as a differentiable design coordinate
+# The mask as a differentiable design coordinate
 # ---------------------------------------------------------------------------
 
 
@@ -453,16 +424,12 @@ def _bandpower_sum_of_cut(b_cut, qu, nside, lmax, edges, width=8.0):
 
 @pytest.mark.slow
 def test_grad_through_the_estimator_matches_finite_difference():
-    """jax.grad of a bandpower w.r.t. the mask cut, against central FD.
+    """jax.grad of the bandpower sum w.r.t. the mask cut, against central differences.
 
-    The gradient traverses everything: the sigmoid mask, the spin-0 SHT for W_l,
-    the lax.map Wigner contraction, both decoupling solves, and the spin-2 SHT of
-    the masked map. This is the claim the whole module exists to support.
-
-    Measured convergence at nside=32, b_cut=25 deg (|grad - FD| / |FD|):
-    1.5e-2 at h=1.25, 2.5e-3 at h=0.5, 6.2e-4 at h=0.25, 9.9e-5 at h=0.1 --
-    falling as h^2, which is the signature of a correct gradient against a
-    second-order difference rather than an accidental agreement.
+    The gradient passes through the sigmoid mask, the spin-0 SHT for W_l, the Wigner
+    contraction, both decoupling solves and the spin-2 SHT of the masked map. Measured
+    relative error 2.5e-3 / 6.2e-4 / 9.9e-5 at h = 0.5 / 0.25 / 0.1 deg, falling as h^2;
+    gate 0.05 at the smallest step, and the error must shrink with h.
     """
     nside, lmax = 32, 48
     edges, qu = _edges(lmax), _b_only_qu(nside, lmax)
@@ -480,10 +447,9 @@ def test_grad_through_the_estimator_matches_finite_difference():
 
 @pytest.mark.slow
 def test_grad_through_the_level_set_coordinate():
-    """The same, along the nested-mask coordinate t rather than a latitude cut.
+    """The same along the nested-mask coordinate t of level_set_mask.
 
-    This is the coordinate the production run actually varies. Measured relative
-    agreement with central FD: 8.2e-5.
+    Measured relative agreement with central differences 8.2e-5; gate 0.05.
     """
     from augr.masking import admission_rank, gal_cut_mask, level_set_mask
 
@@ -503,12 +469,9 @@ def test_grad_through_the_level_set_coordinate():
 
 
 def test_jit_matches_eager_value_and_grad():
-    """jit/eager parity, to the repo's usual tolerances.
+    """jit and eager agree on the value (rtol 1e-6) and the gradient (rtol 1e-4).
 
-    Measured: value bit-identical, gradient relative difference 2.4e-15, compile
-    0.28 s. The traced graph is small by design -- the Wigner recursion runs in a
-    sequential lax.map rather than unrolled, which is what kept an earlier
-    SHT-heavy forward from producing a multi-GB graph.
+    Measured: value bit-identical, gradient relative difference 2.4e-15.
     """
     nside, lmax = 16, 24
     edges, qu = _edges(lmax), _b_only_qu(nside, lmax)
@@ -521,10 +484,9 @@ def test_jit_matches_eager_value_and_grad():
 
 
 def test_f_sky_eff_is_differentiable_in_the_mask():
-    """f_sky_eff = <w^2>^2/<w^4> carries a gradient, unlike masking.f_sky_of.
+    """f_sky_eff = <w^2>^2/<w^4> has a finite, negative gradient in the cut latitude.
 
-    ``f_sky_of`` returns a Python float, so it terminates the trace -- fine for
-    the fixed-mask paths it was written for, useless as a design coordinate.
+    masking.f_sky_of returns a Python float, so it cannot be differentiated.
     """
     from augr.masking import smooth_gal_cut_mask
 
@@ -540,15 +502,10 @@ def test_f_sky_eff_is_differentiable_in_the_mask():
 
 
 def test_beam_matches_namaster_nmtfield_beam():
-    """B_l^2 on the column axis reproduces NmtField(beam=...) exactly.
+    """B_l^2 on the column axis reproduces NmtField(beam=...).
 
-    Measured 1.1e-15 relative to the window peak.
-
-    Worth stating why this exists at all: the masked-Wiener estimator this
-    module replaces never handles the beam explicitly -- its MC transfer F_b
-    absorbs B_c^2 along with the filter suppression. MASTER is unbiased by
-    construction and so has no F_b, which means an omitted beam is absorbed
-    nowhere and biases the recovered spectrum low without any test noticing.
+    Measured 1.1e-15 relative to the window peak; gate 1e-10. MASTER has no Monte-Carlo
+    transfer to absorb the beam, so an omitted beam biases the spectrum low.
     """
     nmt = pytest.importorskip("pymaster")
     nside, lmax = 16, 24
@@ -572,17 +529,12 @@ def test_beam_matches_namaster_nmtfield_beam():
 
 
 def test_omitting_the_beam_biases_the_recovered_spectrum_low():
-    """A missing beam is a large, silent low bias on the BANDPOWERS.
+    """A missing beam biases the bandpowers low, by a factor ~3 in the top bin.
 
-    Note where it does *not* show up: the bandpower window is nearly
-    beam-insensitive (max 2% even at a 10 deg beam), because B_l^2 appears in
-    both the numerator and the binned inverse and largely cancels. The beam
-    deconvolution lives in the decoupled bandpowers, where only the denominator
-    carries it -- so a window-level check would have missed this entirely.
-
-    Measured at nside=32/lmax=48 on a beamed B-only sky, recovered/truth in the
-    top bin: 0.995 with the beam, 0.356 without it at a 3 deg beam, and 0.058
-    without it at 5 deg.
+    Measured recovered/truth in the top bin at a 3 deg beam: 0.995 with the beam, 0.356
+    without; gates |ratio - 1| < 0.2 and ratio < 0.6. The bandpower window does not show it
+    (max 2% change even at 10 deg), because B_l^2 appears in both its numerator and the
+    binned inverse.
     """
     nside, lmax = 32, 48
     mask = _smooth_mask(nside, 25.0, 8.0)
@@ -610,7 +562,7 @@ def test_omitting_the_beam_biases_the_recovered_spectrum_low():
 
 
 def _linearized_residual_avals(lmax, remat):
-    """Residual constvars of the linearized coupling build -- what the tape holds."""
+    """Shapes/dtypes of the residuals the linearized coupling build stores for reverse mode."""
     w = jnp.linspace(1.0, 0.5, 3 * lmax + 1)
     fn = lambda wl: coupling_matrices(wl, lmax=lmax, remat=remat)  # noqa: E731
     cotangent_fn = jax.linearize(fn, w)[1]
@@ -618,13 +570,11 @@ def _linearized_residual_avals(lmax, remat):
 
 
 def test_coupling_remat_drops_the_stacked_wigner_table_from_the_tape():
-    """The knob is checked in the jaxpr, not by its output.
+    """remat=True removes the 3-D Wigner table from the reverse-mode residuals.
 
-    ``remat`` is value-exact, so no numerical comparison can tell a live knob
-    from a dead one. What distinguishes them is the residual the linearized
-    function carries: without checkpointing, scan partial-eval stacks the whole
-    ``(l1, l2, l3)`` Wigner table, which is ``8 (lmax+1)^2 (2 lmax+1)`` bytes --
-    115 MB at lmax=192, 58 GB at lmax=1536. With it, no 3-D residual survives.
+    Checked in the jaxpr because ``remat`` does not change values. Without checkpointing,
+    the scan stacks the ``(l1, l2, l3)`` table, ``8 (lmax+1)^2 (2 lmax+1)`` bytes (58 GB at
+    lmax=1536).
     """
     for lmax in (16, 32):
         off = _linearized_residual_avals(lmax, remat=False)
@@ -641,8 +591,7 @@ def test_coupling_remat_drops_the_stacked_wigner_table_from_the_tape():
         nbytes = lambda avals: sum(  # noqa: E731
             int(np.prod(a.shape)) * a.dtype.itemsize for a in avals
         )
-        # The control arm must follow the closed form, or the extrapolation to
-        # production lmax that motivates this knob does not hold.
+        # The control arm follows the closed-form size in the docstring.
         assert nbytes(off) == pytest.approx(
             8 * (lmax + 1) ** 2 * (2 * lmax + 1), rel=0.05
         )
@@ -650,11 +599,10 @@ def test_coupling_remat_drops_the_stacked_wigner_table_from_the_tape():
 
 
 def test_coupling_remat_is_numerically_transparent():
-    """Values bit-identical; the gradient moves by ulps, from re-fused recompute.
+    """Values are bit-identical; the gradient moves only by ulps, from re-fused recompute.
 
-    The 1e-15 gradient bound is 4x the worst measured departure over
-    lmax in {16, 32, 48, 64} (2.6e-16 at lmax=64) -- measured in this
-    configuration rather than carried in from elsewhere.
+    Measured worst relative gradient difference over lmax in {16, 32, 48, 64}: 2.6e-16;
+    gate 1e-15.
     """
     for lmax in (16, 32):
         w = jnp.linspace(1.0, 0.5, 3 * lmax + 1)
@@ -676,18 +624,15 @@ def test_coupling_remat_is_numerically_transparent():
 
 
 def test_mask_power_spectrum_agrees_across_sht_backends_above_the_band_limit():
-    """jht warns above ``1.5 * nside``; for the mask it is benign, and measured so.
+    """Mask W_l and coupling matrices agree between ducc and jht above jht's band limit.
 
-    ``MasterBBJax.build`` takes ``W_l`` out to ``lmax_mask = 3 * nside - 1``, which
-    is twice jht's validated band-limit ceiling, so every GPU MASTER run raises a
-    UserWarning about accuracy it cannot vouch for. What propagates into the
-    estimator is not ``W_l`` per multipole but the coupling matrices, and those
-    come back backend-identical to fp64 round-off.
+    ``MasterBBJax.build`` takes ``W_l`` to ``lmax_mask = 3 * nside - 1``, twice the
+    ``1.5 * nside`` ceiling above which jht warns that its accuracy is not validated. For a
+    |b|-cut mask the coupling matrices still agree to 1e-13.
 
-    SCOPE: this is a |b|-cut binary galactic mask, whose power above the ceiling is
-    ~1e-20 of its peak. A mask carrying real small-scale structure -- point-source
-    holes, or apodization resolved near the pixel scale -- would put power where
-    jht is unvalidated, and this result would not transfer to it.
+    Scope: this mask has ~1e-20 of its peak power above the ceiling. A mask with real
+    small-scale structure (point-source holes, apodization near the pixel scale) is not
+    covered.
     """
     pytest.importorskip("ducc0")
     pytest.importorskip("jht")
@@ -719,7 +664,6 @@ def test_mask_power_spectrum_agrees_across_sht_backends_above_the_band_limit():
     sums = [float(np.sum((2 * ell + 1) * w[b])) for b in ("ducc", "jht")]
     assert sums[0] == pytest.approx(sums[1], rel=1e-13)
 
-    # What actually reaches the estimator.
     m_d = coupling_matrices(jnp.asarray(w["ducc"]), lmax=lmax)
     m_j = coupling_matrices(jnp.asarray(w["jht"]), lmax=lmax)
     for name, a, b in zip(("M+", "M-"), m_d, m_j, strict=True):

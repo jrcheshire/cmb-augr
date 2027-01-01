@@ -1,11 +1,8 @@
-"""Tests for augr.wigner Wigner-3j primitives.
+"""Tests for the Wigner-3j primitives: augr.wigner, augr.wigner_jax, augr.wigner_closed.
 
-Sympy's ``wigner_3j`` is the truth here. Covers:
-  - the closed-form ``wigner3j_000`` path (m1=m2=m3=0);
-  - the recursion ``wigner3j_recurse`` for small n with m_3 != 0, where a sign
-    error on the ``_sg_b`` m_3 term once failed silently;
-  - the vectorized table ``wigner3j_vectorized`` for several (m_1, m_2)
-    signatures including the production (m_1=-2, m_2=0).
+Sympy's ``wigner_3j`` is the truth. The numpy closed form (m1=m2=m3=0), the scalar
+recursion and the vectorized table are compared with it directly; the JAX tables with
+the numpy ones and, for the closed forms, with sympy exhaustively over small j.
 """
 
 from __future__ import annotations
@@ -62,23 +59,22 @@ def test_wigner3j_000_vectorized_matches_sympy():
 
 
 # ---------------------------------------------------------------------
-# Recursion path: m_3 != 0 cases. These previously failed silently
-# because of the sign bug in _sg_b.
+# Recursion path. The m_3 != 0 cases are sensitive to the sign of the m_3
+# term in _sg_b (Schulten & Gordon 1975 Eq. 5); m_3 = 0 cases are not.
 # ---------------------------------------------------------------------
 
-# Pairs (j1, j2, m1, m2) covering small n (where bidirectional matching
-# was previously unstable) and a range of m_3 values.
+# (j1, j2, m1, m2), including small j and a range of m_3 values.
 RECURSE_CASES = [
-    # m_3 = 0 (m1 = -m2): used to work, must keep working.
+    # m_3 = 0 (m1 = -m2).
     (3, 2, 2, -2),
     (5, 4, 2, -2),
     (10, 8, 2, -2),
-    # m_3 = 1: failed previously.
+    # m_3 = 1.
     (2, 1, 0, -1),
     (3, 2, 0, -1),
     (4, 3, 0, -1),
     (10, 8, 0, -1),
-    # m_3 = 2 (production case in delensing.py: m1=-2, m2=0).
+    # m_3 = 2 (the signature delensing.py uses: m1=-2, m2=0).
     (2, 1, -2, 0),
     (3, 2, -2, 0),
     (5, 4, -2, 0),
@@ -126,9 +122,8 @@ def test_wigner3j_vectorized_matches_sympy(L, j1_max, m1, m2):
         for k, l2 in enumerate(l2_grid.astype(int)):
             expected = _sym(int(j1), int(L), int(l2), m1, m2, m3)
             actual = w[i, k]
-            # Triangle violations and |m_2| > L cases give w=0 in
-            # sympy; recursion may produce small non-zero spurious
-            # values which we treat as zero up to abs tol.
+            # Sympy returns 0 for triangle violations and |m_2| > L; the
+            # recursion may leave small non-zero values there.
             if abs(expected) < 1e-12:
                 assert abs(actual) < 1e-10, (
                     f"L={L}, j1={j1}, l2={l2}: expected 0, "
@@ -142,9 +137,8 @@ def test_wigner3j_vectorized_matches_sympy(L, j1_max, m1, m2):
 
 
 # -----------------------------------------------------------------------
-# JAX port (augr.wigner_jax) -- validated against the sympy-locked numpy
-# version (issue #45 Stage 3). jax == numpy suffices since numpy == sympy
-# is locked above.
+# augr.wigner_jax, compared with the numpy version (itself checked against
+# sympy above).
 # -----------------------------------------------------------------------
 
 import functools  # noqa: E402
@@ -180,7 +174,6 @@ def test_wigner3j_vectorized_jax_matches_numpy(L, j1_max, m1, m2):
     _, w_np = wigner3j_vectorized(L, j1, m1=m1, m2=m2, l2_max_global=l2max)
     _, w_j = wigner3j_vectorized_jax(L, j1, m1=m1, m2=m2, l2_max_global=l2max)
     w_j = np.asarray(w_j)
-    # fp64: max abs diff is machine-eps; meaningful entries match to <1e-8.
     np.testing.assert_allclose(w_j, w_np, rtol=1e-8, atol=1e-11)
 
 
@@ -196,8 +189,8 @@ def test_wigner3j_000_vectorized_jax_matches_numpy(L, j1_max):
 def test_wigner_jax_jit_compiles():
     """Both paths compile under jax.jit (L and l2 bounds static).
 
-    ``l1`` is traced here, so the closed-form table size must be given via
-    ``l1_max`` (it is ``max(l1) + l2_max + 1``; see ``wigner_closed.p_max_for``).
+    ``l1`` is traced, so the closed-form table size must be given via ``l1_max``
+    (``max(l1) + l2_max + 1``; see ``wigner_closed.p_max_for``).
     """
     j1 = np.arange(2, 60, dtype=float)
     f2 = jax.jit(functools.partial(
@@ -211,28 +204,20 @@ def test_wigner_jax_jit_compiles():
 
 
 # -----------------------------------------------------------------------
-# spin2_body: the traced core's own contract. The tests above all go
-# through wigner3j_vectorized_jax, which guards the edge cases before
-# calling the core -- but lax.map callers (delensing_fullsky_jax, and the
-# MASTER coupling matrix) call spin2_body DIRECTLY, so the core has to
-# hold the same contract on its own.
+# spin2_body called directly, as the lax.map callers (delensing_fullsky_jax,
+# the MASTER coupling matrix) do. The edge-case guards of
+# wigner3j_vectorized_jax do not apply there, so the core must hold them.
 # -----------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("L", [0, 1])
 def test_spin2_body_zeroes_L_below_abs_m2(L):
-    """|m2| > L must give exactly zero, as the public wrapper already returns.
+    """|m2| > L gives exactly zero, as the public wrapper returns.
 
-    The recursion constrains m1 row-wise (``m1_ok``) and m3 through the l2 lower
-    bound, but nothing tests m2 against L. Without an explicit guard the seed and
-    the ``sum_j (2j+1) w^2 = 1`` normalization hand back a unit-norm table where
-    the symbol is identically zero -- measured |w|max = 0.447 at L=0 and 0.526 at
-    L=1 for (m1, m2) = (2, -2). ``wigner3j_vectorized_jax`` short-circuits this
-    for concrete L; the core must too.
-
-    This has never bitten because every pre-existing caller
-    (``delensing_fullsky_jax``) uses m2=0, where |m2| <= L is free. The MASTER
-    coupling matrix streams l2 from 0 at (m1, m2) = (2, -2) and hits it directly.
+    The recursion constrains m1 per row and m3 through the l2 lower bound, but not m2
+    against L. Without an explicit guard, the ``sum_j (2j+1) w^2 = 1`` normalization
+    returns a unit-norm table where the symbol vanishes (|w|max = 0.447 at L=0, 0.526 at
+    L=1). The MASTER coupling matrix runs l2 from 0 at (m1, m2) = (2, -2).
     """
     l1 = jnp.arange(0, 6, dtype=float)
     w = np.asarray(spin2_body(float(L), l1, 2, -2, 0, 0, 8))
@@ -241,12 +226,10 @@ def test_spin2_body_zeroes_L_below_abs_m2(L):
 
 @pytest.mark.parametrize("L", [0, 1, 2, 3, 7])
 def test_spin2_body_matches_numpy_at_spin2_m(L):
-    """Direct-core parity with the sympy-locked numpy (SG) version at (m1, m2) = (2, -2).
+    """spin2_body equals the numpy recursion at (m1, m2) = (2, -2), for L < 2 (zero) and L >= 2.
 
-    Covers both sides of the guard: L < 2 (must be zero) and L >= 2 (must match).
-    The l2 grid reaches ``max(l1) + L`` so the SG reference's sum-rule
-    normalization sees every row's full triangle -- cut at 8 it renormalized
-    the ``l1 = 5, L = 7`` row by 40% while the closed form was unaffected.
+    The l2 grid reaches ``max(l1) + L`` because the recursion's sum-rule normalization
+    needs every row's full triangle.
     """
     l1 = np.arange(0, 6, dtype=float)
     l2_max = 5 + L
@@ -257,27 +240,23 @@ def test_spin2_body_matches_numpy_at_spin2_m(L):
 
 
 def test_spin2_body_normalization_requires_full_l2_grid():
-    """The SG recursion needs the l2 grid to reach l1 + L for every row.
+    """The Schulten-Gordon recursion needs the l2 grid to reach l1 + L for every row.
 
-    ``_spin2_body_sg`` normalizes by ``sum_j (2j+1) w^2 = 1`` over whatever grid
-    it is handed, so a row whose support runs past ``l2_max`` is renormalized
-    against a partial sum. Rows that fit are untouched (bit-identical below);
-    clipped rows come back wrong by 73-162% of their own scale. This is the
-    reason ``pseudo_cl_jax`` allocates its l3 axis out to ``2 * lmax``; the
-    closed form that now backs ``spin2_body`` has no such dependence (see
-    :func:`test_spin2_body_is_truncation_independent`), but the grid must still
-    cover the physical support of whatever sum consumes the table.
+    ``_spin2_body_sg`` normalizes by ``sum_j (2j+1) w^2 = 1`` over the grid it is given,
+    so a row whose support runs past ``l2_max`` is normalized against a partial sum. Rows
+    that fit are bit-identical; clipped rows are wrong by 73-162% of their own scale
+    (gate > 50%). The closed form behind ``spin2_body`` has no such dependence
+    (:func:`test_spin2_body_is_truncation_independent`).
     """
     L, n = 12, 19
     l1 = jnp.arange(0, 13, dtype=float)
     full = np.asarray(_spin2_body_sg(float(L), l1, 2, -2, 0, 0, 24))[:, :n]
     trunc = np.asarray(_spin2_body_sg(float(L), l1, 2, -2, 0, 0, 18))[:, :n]
 
-    # rows with support [|l1-L|, l1+L] inside the truncated grid: bit-identical
+    # support [|l1-L|, l1+L] inside the truncated grid
     fits = slice(0, 7)  # l1 <= 6 -> l1 + L <= 18
     np.testing.assert_array_equal(trunc[fits], full[fits])
 
-    # clipped rows: wrong by a large fraction of their own scale
     for row in (8, 10, 12):
         scale = np.abs(full[row]).max()
         rel = np.abs(trunc[row] - full[row]).max() / scale
@@ -288,10 +267,8 @@ def test_spin2_body_normalization_requires_full_l2_grid():
 def test_spin2_body_is_truncation_independent(m1, m2, m3):
     """Closed-form entries do not depend on the l2 grid extent (bit-for-bit).
 
-    Each cell is evaluated on its own, with no normalization over the grid, so
-    truncating l2 leaves every remaining column untouched -- including rows
-    whose triangle runs past ``l2_max``, exactly where the SG recursion above
-    goes wrong.
+    Each cell is evaluated on its own, with no normalization over the grid, including rows
+    whose triangle runs past ``l2_max``.
     """
     L, n = 12, 19
     l1 = jnp.arange(0, 13, dtype=float)
@@ -302,16 +279,11 @@ def test_spin2_body_is_truncation_independent(m1, m2, m3):
 
 @pytest.mark.parametrize("m1,m2,m3", [(2, -2, 0), (-2, 0, 2)])
 def test_spin2_body_gradient_is_finite(m1, m2, m3):
-    """Reverse mode through the recursion must not produce NaN.
+    """The reverse-mode gradient in the multipole j2 is finite.
 
-    ``_sg_a_jax`` uses the double-where idiom, substituting the argument before the
-    sqrt: ``sqrt(maximum(arg, 0))`` is correct in value but NaN-poisons the reverse
-    pass, since d/dx sqrt(x) is infinite at x=0 and the clamped branch contributes a
-    zero, giving inf * 0.
-
-    Nothing in augr differentiates with respect to a multipole index, so this guards
-    a property rather than a caller -- worth keeping in a module whose purpose is
-    differentiability.
+    The square roots need the double-where idiom (substitute the argument before the
+    sqrt): ``sqrt(maximum(arg, 0))`` has the right value but gives inf * 0 = NaN in reverse
+    mode at arg = 0.
     """
     l1 = jnp.arange(0, 6, dtype=float)
     g = jax.grad(jax.jit(lambda j2: spin2_body(j2, l1, m1, m2, m3, 0, 8).sum()))
@@ -320,7 +292,7 @@ def test_spin2_body_gradient_is_finite(m1, m2, m3):
 
 
 def test_spin0_body_gradient_is_finite():
-    """Companion to the spin-2 case; the table gathers carry no gradient, the sqrt is guarded."""
+    """The spin-0 table's reverse-mode gradient in the multipole j2 is finite."""
     l1 = jnp.arange(0, 6, dtype=float)
     g = jax.grad(jax.jit(lambda j2: spin0_body(j2, l1, 0, 8).sum()))
     grads = np.array([float(g(float(j2))) for j2 in (0, 1, 3, 5)])
@@ -328,7 +300,7 @@ def test_spin0_body_gradient_is_finite():
 
 
 # -----------------------------------------------------------------------
-# Closed-form tables (Kiddier & Gratton 2026; issue #48): augr.wigner_closed
+# Closed-form tables (Kiddier & Gratton 2026): augr.wigner_closed
 # -----------------------------------------------------------------------
 
 from augr.wigner_closed import (  # noqa: E402
@@ -383,10 +355,10 @@ def test_j000_matches_sympy_exhaustive(xp):
 def test_spin2_canonical_matches_sympy_exhaustive(parity, xp):
     """Signed (j1 j2 j3; 0 -2 2) over [0, 12]^3, one gate per J parity.
 
-    Even J is the paper's Eq. 15; odd J is derived from its B1, B8 and B18 and
-    is not in the paper's final form or its C code, so it carries its own gate.
-    Includes every triangle edge (j3 = |j1-j2|, j1+j2) and the |m| <= j zeros
-    (j2 < 2 or j3 < 2). Measured worst 2.8e-16 on this grid; the gate is 1e-14.
+    Even J is Kiddier & Gratton 2026 Eq. 15. Odd J is derived from their B1, B8 and B18
+    and is not given in the paper, so it is gated separately. Includes every triangle edge
+    (j3 = |j1-j2|, j1+j2) and the |m| <= j zeros (j2 < 2 or j3 < 2). Measured worst
+    2.8e-16; gate 1e-14.
     """
     j1, j2, j3 = _triples()
     sel = ((j1 + j2 + j3) % 2 == 0) if parity == "even" else ((j1 + j2 + j3) % 2 == 1)
@@ -397,9 +369,8 @@ def test_spin2_canonical_matches_sympy_exhaustive(parity, xp):
                       for a, b, c in zip(j1, j2, j3, strict=True)])
     assert np.sum(truth != 0.0) > 100
     assert np.max(np.abs(got - truth)) < 1e-14
-    # Selection-rule zeros are exact zeros (the mask, not a cancellation).
-    # Accidental zeros on valid cells -- e.g. (2,3,3), (4,4,6), (9,4,8) -- come
-    # out at ~1e-17 from the closed form and are covered by the bound above.
+    # Selection-rule zeros are exact (masked). Accidental zeros on valid cells,
+    # e.g. (2,3,3), come out at ~1e-17 and are covered by the bound above.
     rule = (j2 < 2) | (j3 < 2) | (j3 < np.abs(j1 - j2)) | (j3 > j1 + j2)
     np.testing.assert_array_equal(got[rule], 0.0)
 
@@ -408,8 +379,7 @@ def test_spin2_canonical_matches_sympy_exhaustive(parity, xp):
 def test_spin2_canonical_symmetric_in_j2_j3(xp):
     """(j1 j2 j3; 0 -2 2) = (j1 j3 j2; 0 2 -2) = (j1 j3 j2; 0 -2 2) by (-1)^J twice.
 
-    The closed form is not manifestly symmetric under j2 <-> j3, so this is a
-    free consistency check on the alpha / beta / bracket algebra.
+    The closed form is not manifestly symmetric under j2 <-> j3, so this checks its algebra.
     """
     j1, j2, j3 = _triples()
     g = xp.asarray(_G)
@@ -464,8 +434,7 @@ def test_spin2_body_falls_back_to_sg_for_other_configs():
 def test_spin2_body_traced_in_lax_map_matches_concrete(m1, m2, m3):
     """The lax.map (traced j2) path equals per-L concrete calls, including j2 < 2 rows.
 
-    Measured max abs difference 1.1e-16 (XLA fusion in the mapped body); the
-    gate is 1e-15 absolute.
+    Measured max abs difference 1.1e-16 (XLA fusion in the mapped body); gate 1e-15.
     """
     l1 = jnp.arange(0, 13, dtype=float)
 
@@ -478,11 +447,10 @@ def test_spin2_body_traced_in_lax_map_matches_concrete(m1, m2, m3):
 
 
 def test_spin0_body_matches_gammaln_reference():
-    """Closed-form (0 0 0) table vs the pre-#48 gammaln body, row-max-normalized.
+    """Closed-form (0 0 0) table vs the gammaln form, normalized by each row's maximum.
 
-    Measured 5.7e-12 .. 8.2e-12 at l1 = 2..1500, l2 = 2..2999 (the gammaln side
-    is the inexact one -- against pywigxjpf the closed form is ~1e-15 and the
-    gammaln form ~1e-11); this smaller shape measured the same order. Gate 1e-10.
+    Measured up to 8.2e-12, set by the gammaln side (~1e-11 against pywigxjpf, where the
+    closed form is ~1e-15); gate 1e-10.
     """
     l1 = jnp.arange(2, 301, dtype=float)
     for L in (2, 37, 150, 299):
@@ -506,14 +474,12 @@ def test_wigner3j_000_vectorized_numpy_uses_closed_form():
 @pytest.mark.slow
 @pytest.mark.parametrize("m1,m2,m3,l2_min", [(-2, 0, 2, 2), (2, -2, 0, 0)])
 def test_spin2_body_matches_sg_at_production_shape(m1, m2, m3, l2_min):
-    """Closed form vs the SG scan on the delensing / MASTER grids, row-max-normalized.
+    """Closed form vs the Schulten-Gordon scan on large grids, normalized by each row's maximum.
 
-    l1 = 2..1500, l2 up to 2999, L in {2, 50, 500, 1499}. Measured 6.2e-16 ..
-    8.4e-15 (config A) and 1.3e-15 .. 8.2e-15 (config B on its l2_min=0
-    production grid); gate 1e-13. Config B needs l2_min=0: with the m=0 slot
-    on l2 the triangle reaches l2 < 2, and a grid floored at 2 truncates the
-    SG normalization on rows l1 in {L-1, L, L+1} (58% wrong at L=2, l1=2 --
-    the closed form was arbitrated correct against pywigxjpf there).
+    l1 = 2..1500, l2 up to 2999, L in {2, 50, 500, 1499}, for the delensing (-2, 0, 2) and
+    MASTER (2, -2, 0) signatures. Measured worst 8.4e-15; gate 1e-13. The MASTER signature
+    needs l2_min=0: its m=0 slot is l2, so the triangle reaches l2 < 2, and a grid starting
+    at 2 truncates the scan's normalization on rows l1 in {L-1, L, L+1}.
     """
     l1 = jnp.arange(2, 1501, dtype=float)
     for L in (2, 50, 500, 1499):

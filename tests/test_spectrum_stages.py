@@ -1,12 +1,12 @@
-"""Gate for augr.spectrum_stages: the cut-sky masked-Wiener Monte-Carlo spectrum stage.
+"""Tests for augr.spectrum_stages: the cut-sky Monte-Carlo spectrum stage.
 
-Fast tests cover the prior beaming, the single-map estimator wrapper shape, and the
-MC driver's output shapes / covariance positivity / Hartlap guard at a tiny nside with
-``fg_model=None`` (no PySM). The slow test is the science checkpoint: the E→B leakage
-template through the *full spin-2 cleaner* must sit well below the lensing-BB floor (the
-purity null), so the leaked-E cosmic variance does not dominate σ(r).
+Most tests run at nside 16 / lmax 24 with ``fg_model=None`` or synthetic foregrounds, so
+none needs PySM. They cover the eager and traced forwards, the masked-Wiener (CG and
+dense) and MASTER estimators, the foreground-residual legs, gradients, checkpointing,
+batching and device sharding. ``test_purity_null_through_cleaner`` (slow, nside 64)
+checks that E→B leakage through the full cleaner stays below the lensing-BB floor.
 
-Map work needs jht (the [masking] extra) and ducc0 (the SHTs).
+Requires jht (the [masking] extra) and ducc0 (the SHTs).
 """
 
 from __future__ import annotations
@@ -135,7 +135,7 @@ def _run_mc(n_sims, *, nside=16, lmax=24, ell_max=24, delta_ell=8, ell_per_bin_b
 
 @pytest.mark.slow
 def test_mc_workers_parity() -> None:
-    """workers>1 (spawn pool, picklable nilc_cleaner) is bit-identical to serial (per-sim CRN)."""
+    """workers=2 (spawn pool) is bit-identical to serial; each sim has its own seed."""
     serial = _run_mc(8, workers=1)
     parallel = _run_mc(8, workers=2)
     assert np.array_equal(serial.debiased_bandpowers, parallel.debiased_bandpowers)
@@ -162,9 +162,9 @@ def test_analytic_transfer_matches_the_mc_transfer() -> None:
 
     ``K`` is built for the run's own filter (``var_pix_ref``, B_c-beamed priors, mask,
     uniform hits), so this checks that the cleaned CMB-B reaches the filter at unit gain
-    and that ``K``, the beam and the truth follow the MC's conventions. Per-bin z from
-    the per-sim ``rec_transfer`` spread. Measured at 16 sims: |z| <= 1.32 with ``K``;
-    5.8-8.6 with ``K``'s diagonal (the mutation). Gates |z| < 3.5 and max |z| > 5.
+    and that both follow the same beam and truth conventions. Per-bin z uses the per-sim
+    ``rec_transfer`` spread. Measured at 16 sims: |z| <= 1.32 with ``K``, 5.8-8.6 with its
+    diagonal alone; gates max |z| < 3.5 and > 5.
     """
     lmax, nside, n_sims = 24, 16, 16
     res = _run_mc(n_sims)
@@ -202,27 +202,23 @@ def test_mc_hartlap_guard_raises_for_too_few_sims() -> None:
 
 @pytest.mark.slow
 def test_purity_null_through_cleaner() -> None:
-    """E→B leakage (cleaned CMB-E through the masked-Wiener filter) ≪ lensing-BB floor.
+    """E→B leakage through the cleaner and the Wiener filter is below 10% of the lensing BB.
 
-    The leakage template ``res.leakage`` is the E-only leg's mean: the cleaned CMB-E
-    projected through each sim's weights, then masked-Wiener filtered and debiased onto
-    the true scale. Compared to the binned lensing-BB floor it must be sub-dominant so
-    the leaked-E cosmic variance does not dominate σ(r).
+    ``res.leakage`` is the E-only leg's mean: the cleaned CMB-E projected through each sim's
+    weights, then masked-Wiener filtered. Dividing by the transfer puts it on the
+    beam-free scale of the floor.
     """
-    # nside / lmax stay within jht's validated band-limit ceiling (1.5*nside); over it
-    # the Wiener accuracy degrades and spuriously inflates the leakage.
+    # lmax stays within jht's validated ceiling (1.5*nside); above it the Wiener
+    # accuracy degrades and inflates the leakage.
     nside, lmax = 64, 96
     _cl_ee, cl_bb = _priors(lmax)
     res = _run_mc(16, nside=nside, lmax=lmax, ell_max=80, delta_ell=20, ell_per_bin_below=2)
     bm = _bin_matrix(2, 80, 20, 2)
     floor = np.asarray(mk.bin_spectrum(cl_bb, bm, 2))
-    # Put the leakage on the same (true, beam-free) scale as the floor by dividing the
-    # raw E-only mean by the transfer (which absorbs the filter suppression + B_c^2).
+    # The transfer absorbs the filter suppression and B_c^2.
     leak_true = np.asarray(res.leakage) / np.asarray(res.transfer)
     ratio = np.abs(leak_true) / floor
-    # Sub-dominant to the lensing-BB floor everywhere; the lowest bin (ℓ≲21) carries the
-    # most E→B mask ambiguity (~0.08 of the floor at nside=64), tailing to <1% above the
-    # bump. nside≥128 science runs do markedly better.
+    # Largest in the lowest bin (ℓ≲21), ~0.08 of the floor; <1% above the bump.
     assert np.max(ratio) < 0.1, (
         f"E->B leakage not sub-dominant: max leak/floor = {np.max(ratio):.3e}"
     )
@@ -233,7 +229,7 @@ def test_purity_null_through_cleaner() -> None:
 
 def _traced_setup(n_sims, *, nside=16, lmax=24, ell_max=24, delta_ell=8, ell_per_bin_below=2,
                   **ctx_kw):
-    """Build a CutskyMCContext + cleaner mirroring _run_mc's tiny CMB-only config."""
+    """A Wiener CutskyMCContext + cleaner with _run_mc's tiny CMB-only config."""
     cl_ee, cl_bb = _priors(lmax)
     bm = _bin_matrix(2, ell_max, delta_ell, ell_per_bin_below)
     true_b = mk.bin_spectrum(
@@ -267,15 +263,11 @@ def _traced_setup(n_sims, *, nside=16, lmax=24, ell_max=24, delta_ell=8, ell_per
 def test_traced_matches_forward_covariance() -> None:
     """mc_cutsky_cov_traced reproduces mc_cutsky_bandpowers at the fiducial w_inv.
 
-    Same seeds, same math; the traced path differs only in execution structure
-    (precomputed batched sky + ``lax.map`` scan vs process-pool + per-sim build).
-    The two therefore agree only to the wiener CG tolerance (default 1e-8), not to
-    fp64: ``scan`` and the python loop fuse differently in XLA, and that ~fp-level
-    difference is amplified through the CG solve. A tol sweep confirms the agreement
-    tracks the CG tol -- max rel diff 1.0e-6 / 9.6e-9 / 3.3e-11 at wiener tol
-    1e-8 / 1e-10 / 1e-12 -- so rtol=1e-5 (~10x margin over the observed 1.0e-6) is
-    the right gate; a real bug would be %-level. (The internal-consistency check
-    ``test_driver_matches_raw_w_inv_path`` still holds traced-vs-traced to 1e-12.)"""
+    Same seeds and math, but ``lax.map`` and the python loop fuse differently in XLA, and
+    the CG solve amplifies that difference to its own tolerance. The agreement tracks the
+    Wiener tol: max relative difference 1.0e-6 / 9.6e-9 / 3.3e-11 at tol 1e-8 / 1e-10 /
+    1e-12. Gate 1e-5 at the default 1e-8.
+    """
     ctx, cleaner = _traced_setup(12)
     traced = mc_cutsky_cov_traced(jnp.asarray(W_INV), ctx, cleaner)
     fwd = _run_mc(12)
@@ -293,11 +285,12 @@ def test_traced_matches_forward_covariance() -> None:
 
 @pytest.mark.slow
 def test_traced_sigma_r_grad_in_w_inv() -> None:
-    """End-to-end jax.grad of the map-based sigma(r) w.r.t. w_inv: finite, FD-matched.
+    """jax.grad of the map-based sigma(r) w.r.t. w_inv is finite and matches FD to 5%.
 
-    The crown-jewel path: w_inv -> cut-sky MC compsep -> sample covariance ->
-    sigma_r_from_external_cov. CRN is fixed (ctx.noise_keys), so autodiff and the
-    central finite difference see the same sims and must agree."""
+    Path: w_inv -> cut-sky MC component separation -> sample covariance ->
+    sigma_r_from_external_cov. The noise keys are fixed, so autodiff and the central
+    difference see the same sims.
+    """
     import jax
 
     from augr.optimize import make_optimization_context, sigma_r_from_external_cov
@@ -327,7 +320,6 @@ def test_traced_sigma_r_grad_in_w_inv() -> None:
     g = jax.grad(loss)(w0)
     assert bool(jnp.all(jnp.isfinite(g)))
 
-    # Central FD on the first band (CRN-fixed => autodiff and FD use identical sims).
     h = 0.05 * float(w0[0])
     g_fd0 = (float(loss(w0.at[0].add(h))) - float(loss(w0.at[0].add(-h)))) / (2 * h)
     np.testing.assert_allclose(float(g[0]), g_fd0, rtol=0.05)
@@ -335,12 +327,7 @@ def test_traced_sigma_r_grad_in_w_inv() -> None:
 
 @pytest.mark.slow
 def test_traced_cov_jit_matches_eager() -> None:
-    """mc_cutsky_cov_traced is jax.jit-able, including with *traced* beams.
-
-    The jnp + stop_gradient needlet-channel mask removes the last ``np.asarray``/
-    ``float()`` boundary in the cleaner body, so the whole map path (sky beaming ->
-    clean -> masked-Wiener -> sample covariance) compiles. jit vs eager agree to the
-    XLA-fusion / wiener-CG floor (the GPU enabler)."""
+    """mc_cutsky_cov_traced under jax.jit, with traced beams, matches eager to 1e-6."""
     import jax
 
     ctx, cleaner = _traced_setup(8)
@@ -362,8 +349,8 @@ def test_traced_cov_jit_matches_eager() -> None:
 def test_wiener_context_builds_the_preconditioner() -> None:
     """Wiener contexts carry a preconditioner by default; MASTER and opt-out carry none.
 
-    Spin-2 DOFs with ``l <= ell_split`` number ``2((ell_split+1)^2 - 4)``; the default
-    32 exceeds lmax=24 here, so the block is the whole operator.
+    Spin-2 DOFs with ``l <= ell_split`` number ``2((ell_split+1)^2 - 4)``; the default 32
+    exceeds lmax=24 here, so the block is the whole operator.
     """
     ctx, cleaner = _traced_setup(6)
     assert ctx.wiener_precond.low_idx.shape == (2 * (25**2 - 4),)
@@ -379,9 +366,8 @@ def test_wiener_context_builds_the_preconditioner() -> None:
 def test_traced_wiener_records_convergence_and_raises_when_truncated() -> None:
     """A truncated solve raises in the traced forward; ``wiener_check=False`` only records.
 
-    ``ell_split=8`` keeps the preconditioned CG genuinely iterative (the default block
-    would be exact at lmax=24). The record-only arm is the anti-vacuity half: it shows
-    the same context really does truncate, so the raise comes from the guard.
+    ``ell_split=8`` keeps the preconditioned CG iterative (the default block is exact at
+    lmax=24). The record-only arm shows that the same context does truncate.
     """
     ctx, cleaner = _traced_setup(6, wiener_ell_split=8)
     w = jnp.asarray(W_INV)
@@ -421,9 +407,9 @@ def test_eager_mc_records_convergence_and_raises_when_truncated() -> None:
         _run_mc(6, wiener_ell_split=8, max_iter=3, var_pix_ref=res.var_pix_ref)
 
 
-# Two CONVERGED Wiener paths agree only to the CG-tolerance floor (tol 1e-8).
-# Measured in these tests' config as max|a-b| / max|b|: debiased 2.9e-7,
-# covariance 5.1e-7, transfer 3.0e-9, leakage 3.5e-6, sigma(r) gradient 3.6e-7.
+# Two converged Wiener paths agree only to the CG-tolerance floor (tol 1e-8).
+# Measured max|a-b| / max|b|: debiased 2.9e-7, covariance 5.1e-7, transfer 3.0e-9,
+# leakage 3.5e-6, sigma(r) gradient 3.6e-7.
 _PRECOND_FLOOR = 1e-5
 
 
@@ -434,10 +420,9 @@ def _max_rel(a, b) -> float:
 
 @pytest.mark.slow
 def test_preconditioned_forward_matches_the_unpreconditioned_solve() -> None:
-    """The preconditioner changes iteration counts, not the solution.
+    """The preconditioner changes iteration counts (44 vs 201), not the solution.
 
-    Both arms converge (the plain one at ``max_iter=5000``) on the same sims and
-    filter, so they differ only at the CG-tolerance floor.
+    Both arms converge (the plain one at ``max_iter=5000``) on the same sims and filter.
     """
     pc, cleaner = _traced_setup(8, wiener_ell_split=8)
     plain, _ = _traced_setup(8, wiener_precond=False, max_iter=5000, var_pix_ref=pc.var_pix_ref)
@@ -446,7 +431,6 @@ def test_preconditioned_forward_matches_the_unpreconditioned_solve() -> None:
     b = mc_cutsky_cov_traced(w, plain, cleaner)
     for name in ("debiased_bandpowers", "covariance", "transfer", "leakage"):
         assert _max_rel(getattr(a, name), getattr(b, name)) < _PRECOND_FLOOR, name
-    # 44 vs 201 iterations measured: the preconditioner must actually be doing work.
     assert int(a.wiener_max_n_iter) < int(b.wiener_max_n_iter) // 2
 
 
@@ -454,11 +438,9 @@ def test_preconditioned_forward_matches_the_unpreconditioned_solve() -> None:
 def test_preconditioned_gradient_matches_and_backward_solves_converge() -> None:
     """jax.grad of sigma(r) agrees with and without the preconditioner, and at 5x budget.
 
-    jht reports nothing about the backward pass's transpose solves, and they need
-    more iterations than the forward ones (capping at the forward need, 44, moves the
-    gradient by 1.2e-9). If they needed more than ``max_iter`` the gradient would move
-    when the budget grows; bitwise equality at 1000 vs 5000 shows they converged
-    inside the default.
+    jht reports nothing about the backward pass's transpose solves, which need more
+    iterations than the forward ones. Bitwise equality at ``max_iter`` 1000 and 5000 shows
+    they converged inside the default.
     """
     import jax
 
@@ -486,10 +468,9 @@ def test_preconditioned_gradient_matches_and_backward_solves_converge() -> None:
 
 # --- masked-Wiener dense direct solve ----------------------------------------
 #
-# _traced_setup's binary GAL60 mask with non-uniform hits and a two-component
+# _traced_setup's binary f_sky = 0.6 mask with non-uniform hits and a two-component
 # isotropic foreground, so every leg (data, CMB-B, CMB-E, FG total, per component)
-# goes through the solve. The CG reference iterates for real (ell_split=8) to tol 1e-12.
-# Margins measured 2026-10-25.
+# goes through the solve. The CG reference uses ell_split=8 so that it iterates.
 
 _DENSE_NS, _DENSE_LMAX = 16, 24
 
@@ -514,8 +495,9 @@ def _dense_setup(n_sims, **ctx_kw):
 
 
 def test_dense_context_carries_a_factor_and_validates_its_inputs(tmp_path) -> None:
-    """A dense context holds the factor (no preconditioner) for its own ``var_pix_ref``; a
-    ``.npy`` path gives the same factor bit for bit; bad configurations are refused."""
+    """A dense context holds a factor for its own ``var_pix_ref`` and no preconditioner; a
+    ``.npy`` path gives the same factor bit for bit; bad configurations raise.
+    """
     ctx, cleaner, kw = _dense_setup(6)
     assert ctx.wiener_solver == "dense" and ctx.wiener_precond is None
     assert ctx.wiener_factor.var_pix_ref == ctx.var_pix_ref
@@ -539,8 +521,11 @@ def test_dense_context_carries_a_factor_and_validates_its_inputs(tmp_path) -> No
 
 
 def test_dense_context_factors_on_the_host_on_a_gpu_backend(monkeypatch) -> None:
-    """A dense context factors on the host even when the default backend is a GPU, whose
-    Cholesky is wrong at lmax 192 (Vista job 1105246); the device route stays opt-in."""
+    """A dense context factors on the host even on a GPU backend, unless asked otherwise.
+
+    jax's GPU Cholesky has returned wrong factors for large matrices (n ~ 74,000, lmax 192),
+    so the device route is opt-in.
+    """
     calls = []
     real = mk.wiener_factor
 
@@ -565,10 +550,9 @@ _DENSE_OUTPUTS = ("debiased_bandpowers", "covariance", "transfer", "leakage",
 def test_dense_forward_matches_the_converged_cg() -> None:
     """Every output of the dense forward == the CG forward at tol 1e-14, same sims and filter.
 
-    The gap is the CG's own error: it falls ~100x per 100x in tol (leakage 6.8e-7, 1.2e-8,
-    7.2e-11, 3.9e-13 at tol 1e-8..1e-14). At tol 1e-14 measured max|Δ| / max|ref| <= 3.9e-13
-    (leakage; covariance 2.6e-13, debiased 5.0e-14); gate 1e-10. The tol-1e-10 arm (debiased
-    5.0e-10) shows the comparison resolves CG error.
+    The gap is the CG's own error, falling ~100x per 100x in tol. At tol 1e-14 measured
+    max|Δ| / max|ref| <= 3.9e-13; gate 1e-10. The tol-1e-10 arm (debiased 5.0e-10) shows
+    that the comparison resolves CG error.
     """
     ctx, cleaner, kw = _dense_setup(6)
     w = jnp.asarray(W_INV)
@@ -587,8 +571,9 @@ def test_dense_forward_matches_the_converged_cg() -> None:
 
 def test_dense_forward_raises_on_a_filter_it_was_not_built_for() -> None:
     """The residual guard fires when ``inv_noise`` and the factor disagree, naming the
-    residual's decade; with ``wiener_check=False`` nothing is checked and the residual
-    reads NaN. (NaN firing is covered at function level in ``test_dense_residual_decades``.)"""
+    residual's decade. With ``wiener_check=False`` nothing is checked and the residual
+    reads NaN.
+    """
     ctx, cleaner, _kw = _dense_setup(6)
     bad = dataclasses.replace(ctx, inv_noise=2.0 * ctx.inv_noise)
     w = jnp.asarray(W_INV)
@@ -600,7 +585,8 @@ def test_dense_forward_raises_on_a_filter_it_was_not_built_for() -> None:
 
 def test_dense_residual_decades() -> None:
     """Each residual maps to the message naming its decade, non-finite to the NaN one; the
-    check fires above ``tol`` and on NaN."""
+    check fires above ``tol`` and on NaN.
+    """
     from augr.spectrum_stages import _dense_residual_bad, _dense_residual_msgs, _residual_decade
 
     bad = [bool(_dense_residual_bad(jnp.asarray(r), 1e-8)) for r in (1e-9, 1e-8, 2e-8, np.nan)]
@@ -614,8 +600,10 @@ def test_dense_residual_decades() -> None:
 
 @pytest.mark.slow
 def test_dense_gradient_matches_the_converged_cg() -> None:
-    """``jax.grad`` of sigma(r) in ``w_inv``: dense vs CG at tol 1e-14. Measured 2.5e-14
-    (1.7e-11 at tol 1e-12, 1.2e-9 at 1e-10: the CG's error); gate 1e-11."""
+    """``jax.grad`` of sigma(r) in ``w_inv``: dense vs CG at tol 1e-14.
+
+    Measured 2.5e-14, and 1.7e-11 at tol 1e-12 (the CG's error); gate 1e-11.
+    """
     from augr.optimize import make_optimization_context, sigma_r_from_external_cov
 
     ctx, cleaner, kw = _dense_setup(8)
@@ -655,11 +643,10 @@ def test_dense_sim_batch_agrees_with_the_unbatched_map() -> None:
 
 
 def _master_setup(n_sims, *, nside=16, lmax=24, ell_max=24, delta_ell=8):
-    """As _traced_setup, but estimator='master' and a SMOOTH mask.
+    """As _traced_setup, but estimator='master' and a smooth mask.
 
-    MASTER needs a tapered mask -- a hard step puts ~1.6e-3 of its power above
-    the band limit versus 1.7e-8 for a resolved taper -- so the sigmoid family is
-    the right companion here, not galactic_mask.
+    MASTER needs a tapered mask: a hard step puts ~1.6e-3 of its power above the band limit,
+    a resolved taper 1.7e-8.
     """
     cl_ee, cl_bb = _priors(lmax)
     bm = _bin_matrix(2, ell_max, delta_ell, 2)
@@ -678,7 +665,7 @@ def _master_setup(n_sims, *, nside=16, lmax=24, ell_max=24, delta_ell=8):
 
 
 def _ctx_kwargs(n_sims, *, nside=16, lmax=24, ell_max=24, delta_ell=8):
-    """The _master_setup kwargs, minus cleaner/estimator, so callers can vary them."""
+    """The _master_setup kwargs without cleaner / estimator."""
     cl_ee, cl_bb = _priors(lmax)
     bm = _bin_matrix(2, ell_max, delta_ell, 2)
     true_b = mk.bin_spectrum(
@@ -694,13 +681,10 @@ def _ctx_kwargs(n_sims, *, nside=16, lmax=24, ell_max=24, delta_ell=8):
 
 
 def test_master_context_skips_the_var_pix_ref_setup_clean():
-    """MASTER builds no inverse-noise filter, so its setup clean must not run.
+    """MASTER uses no inverse-noise filter, so its context runs no setup clean.
 
-    Three things are asserted together because they are one change: the clean is
-    *actually* skipped (a call count -- the covariance alone cannot tell a live
-    skip from a dead one), the fields it fed are None, and the Wiener path still
-    runs it. The last case is the anti-vacuity half: a guard keyed on the wrong
-    thing would skip everywhere and still pass the first two.
+    The cleaner's calls are counted: 0 for MASTER, whose var_pix_ref and inv_noise are None,
+    and 1 for Wiener, which has both.
     """
     kw = _ctx_kwargs(6)
     calls = {"n": 0}
@@ -723,11 +707,7 @@ def test_master_context_skips_the_var_pix_ref_setup_clean():
 
 
 def test_master_bandpowers_are_unchanged_by_skipping_the_setup_clean():
-    """Skipping it changes nothing numerically: MASTER never reads what it produced.
-
-    Byte-identical, not ``allclose`` -- the skipped quantity is genuinely unread on
-    this path, so any difference at all would mean it was not.
-    """
+    """MASTER's covariance is byte-identical with and without a supplied var_pix_ref."""
     kw = _ctx_kwargs(6)
     cleaner = nilc_cleaner(clean_e=True)
     wiener = make_cutsky_mc_context(cleaner=cleaner, estimator="wiener", **kw)
@@ -743,12 +723,10 @@ def test_master_bandpowers_are_unchanged_by_skipping_the_setup_clean():
 
 
 def test_master_accepts_a_clean_e_false_cleaner():
-    """The saving the skip unlocks: no setup clean means no project_e() at build.
+    """MASTER gives the same covariance, exactly, for clean_e=True and clean_e=False.
 
-    Before this, a ``clean_e=False`` cleaner raised at *context build* on every
-    estimator, because the setup clean's noise leg projected E. MASTER reads only
-    the B solution, which ``tests/test_nilc.py`` pins as byte-identical either way,
-    so the covariance must match exactly.
+    It reads only the B solution, which does not depend on ``clean_e`` (tests/test_nilc.py),
+    and it runs no setup clean, whose noise leg would project E.
     """
     kw = _ctx_kwargs(6)
     out = {}
@@ -762,25 +740,24 @@ def test_master_accepts_a_clean_e_false_cleaner():
 
 
 def test_wiener_rejects_a_context_built_without_inv_noise():
-    """A MASTER-built context fed to the Wiener branch fails loudly, not deep inside."""
+    """A MASTER-built context on the Wiener branch raises a ValueError naming inv_noise."""
     kw = _ctx_kwargs(6)
     cleaner = nilc_cleaner(clean_e=True)
     ctx = make_cutsky_mc_context(cleaner=cleaner, estimator="master", **kw)
-    # estimator is a static field (in the treedef, not a leaf), so tree_at cannot
-    # touch it; eqx.Module is a frozen dataclass, so dataclasses.replace can.
+    # estimator is a static field, which eqx.tree_at cannot change.
     ctx_w = dataclasses.replace(ctx, estimator="wiener")
     with pytest.raises(ValueError, match=r"needs ctx\.inv_noise"):
         mc_cutsky_cov_traced(jnp.asarray(W_INV), ctx_w, cleaner)
 
 
 def test_edges_from_bin_matrix_matches_the_signal_model_binning():
-    """Edges are read off bin_matrix, so MASTER bins cannot drift from Fisher bins."""
+    """MASTER bin edges are read off bin_matrix, so they equal the Fisher bins."""
     bm = _bin_matrix(2, 24, 8, 2)
     assert _edges_from_bin_matrix(bm, 2) == ((2, 9), (10, 17), (18, 24))
 
 
 def test_edges_from_bin_matrix_rejects_a_gappy_bin():
-    """A non-contiguous bin would mean different things to the two estimators."""
+    """A non-contiguous bin raises."""
     bm = np.zeros((2, 23))
     bm[0, [0, 1, 5]] = 1.0   # gap
     bm[1, 6:] = 1.0
@@ -789,11 +766,10 @@ def test_edges_from_bin_matrix_rejects_a_gappy_bin():
 
 
 def test_master_context_carries_the_mask_as_a_traced_leaf():
-    """f_sky is static; the mask is a leaf. That asymmetry is the design axis.
+    """The MASTER context holds the mask as a pytree leaf and f_sky as a static float.
 
-    The Wiener context folds its mask into inv_noise at build time and never
-    stores it, which is exactly why sky coverage could not previously be
-    differentiated.
+    The leaf is what makes sky coverage differentiable; the Wiener context folds its mask
+    into inv_noise at build time.
     """
     import jax
 
@@ -806,12 +782,9 @@ def test_master_context_carries_the_mask_as_a_traced_leaf():
 
 @pytest.mark.slow
 def test_master_path_has_unit_transfer_and_zero_leakage():
-    """MASTER is unbiased by construction, so there is nothing to calibrate.
+    """MASTER is unbiased by construction: transfer is exactly 1 and leakage exactly 0.
 
-    The Wiener path measures a multiplicative transfer and an additive E->B
-    leakage template from two extra per-sim projections. MASTER needs neither, so
-    it runs one leg per sim instead of three -- and the returned transfer/leakage
-    are exactly 1 and 0 rather than approximately so.
+    It needs no calibration legs, so the debiased bandpowers average to mean_bandpower.
     """
     ctx, cleaner = _master_setup(6)
     out = mc_cutsky_cov_traced(jnp.asarray(W_INV), ctx, cleaner)
@@ -823,11 +796,10 @@ def test_master_path_has_unit_transfer_and_zero_leakage():
 
 
 def test_wiener_path_rejects_a_mask_override():
-    """Silently ignoring it would be worse than refusing it.
+    """mask= on the Wiener path raises.
 
-    The Wiener mask is baked into inv_noise at context-build time, so a mask=
-    passed to the traced forward could not take effect -- and a caller sweeping
-    the mask would get a flat, entirely wrong answer with no error.
+    The Wiener mask is fixed in inv_noise at context build, so an override would have no
+    effect.
     """
     ctx, cleaner = _traced_setup(2)
     with pytest.raises(ValueError, match="only meaningful for estimator"):
@@ -837,17 +809,11 @@ def test_wiener_path_rejects_a_mask_override():
 
 @pytest.mark.slow
 def test_master_mask_override_is_differentiable():
-    """d sigma(r) / d(mask parameter) through the full MC forward.
+    """d sigma(r) / d(mask cut latitude) through the full MC forward matches central FD.
 
-    Step size matters here and a careless choice reads as a broken gradient. The
-    FD error is dominated by curvature, not Monte-Carlo noise: measured at
-    nside=16/lmax=24 with 6 sims, |grad - FD|/|FD| runs 0.44 / 0.087 / 0.021 /
-    0.0051 / 0.0008 at h = 2 / 1 / 0.5 / 0.25 / 0.1 degrees -- clean h^2
-    convergence. A one-degree step alone would fail a 5% gate while the gradient
-    is perfectly correct.
-
-    The test asserts convergence as well as agreement, since the h^2 trend is the
-    part that distinguishes a right answer from a lucky one.
+    The FD error is curvature, not Monte-Carlo noise: measured |grad - FD|/|FD| 0.44 / 0.087
+    / 0.021 / 0.0051 / 0.0008 at h = 2 / 1 / 0.5 / 0.25 / 0.1 deg, falling as h^2. Gate 0.05
+    at h = 0.25, and the error must shrink from h = 0.5.
     """
     import jax
 
@@ -878,21 +844,15 @@ def test_master_mask_override_is_differentiable():
 
 @pytest.mark.slow
 def test_master_and_wiener_agree_on_sigma_r():
-    """The two estimators must land close, and this is what guards the E-leak trap.
+    """MASTER and the masked-Wiener filter give sigma(r) within a factor of 2.
 
-    They are different estimators with different failure modes -- MASTER is
-    prior-free and unbiased by construction; the masked-Wiener filter carries a
-    signal prior frozen at r=0 and is documented as biased-by-construction, a
-    bias-for-variance trade -- so they will not agree exactly. Measured at
-    nside=16/lmax=24 with 24 sims on shared CRN: 1.95e-3 vs 1.65e-3, a ratio of
-    1.18, with MASTER the looser of the two. That is the expected direction: the
-    prior buys variance by suppressing ambiguous low-l modes.
+    MASTER is prior-free and unbiased by construction; the Wiener filter carries a signal
+    prior fixed at r=0, which suppresses ambiguous low-l modes and lowers the variance.
+    Measured with 24 sims on shared noise: 1.95e-3 vs 1.65e-3, ratio 1.18.
 
-    A factor-2 gate is deliberately loose on that comparison and deliberately
-    tight on the failure it exists to catch. Feeding MASTER the full cleaned Q/U
-    instead of the cleaned B alm leaks real lensing E (~100x the B power) into
-    pseudo-BB; the 2x2 decoupling removes it in the mean but not in variance, and
-    sigma(r) jumps to 8.7e-2 -- a ratio of ~13, which this test fails loudly.
+    The gate catches MASTER being fed the full cleaned Q/U in place of the cleaned B alm.
+    Lensing E (~100x the B power) then leaks into pseudo-BB; the 2x2 decoupling removes it
+    in the mean but not in the variance, and the ratio is ~13.
     """
     ctx_m, cleaner = _master_setup(24)
     ctx_w, _ = _traced_setup(24)
@@ -929,9 +889,8 @@ def _with_fg(ctx, fg_eb_alm):
 def _twin_fg(e_alm, b_alm):
     """A flat-SED (CMB-unit) foreground: the same ``(n_sims, n_alm)`` E/B in every band.
 
-    The cleaner's weights sum to one on a flat SED, so this foreground comes out of
-    the clean exactly as a CMB component would -- which is what makes its residual
-    predictable.
+    The cleaner's weights sum to one on a flat SED, so this foreground comes out of the
+    clean exactly as a CMB component would.
     """
     fg = jnp.stack([e_alm, b_alm], axis=1)[:, None]
     return jnp.broadcast_to(fg, (fg.shape[0], len(FREQS), *fg.shape[2:]))
@@ -940,11 +899,10 @@ def _twin_fg(e_alm, b_alm):
 def _isotropic_fg(n_sims, lmax, *, amp=10.0, slope=-3.0, seed0=10_000):
     """Independent isotropic B-only foreground per sim: lensing-BB shape, power-law SED.
 
-    Lensing-shaped on purpose: the Wiener transfer is calibrated on that shape, and
-    a sharp-mask Wiener filter couples neighbouring l, so a differently shaped
-    spectrum would carry a genuine (and data-vector-consistent) calibration offset
-    that is not what the cross-estimator check is after. B-only because MASTER reads
-    only the cleaned B, so foreground E->B leakage is a real estimator difference.
+    Returns ``(n_sims, n_band, 2, n_alm)``. Lensing-shaped because the Wiener transfer is
+    calibrated on that shape and a sharp-mask filter couples neighbouring l, so another shape
+    carries a real calibration offset. B-only because MASTER reads only the cleaned B, so
+    foreground E->B leakage differs between the estimators.
     """
     import healpy as hp
 
@@ -962,11 +920,9 @@ def _isotropic_fg(n_sims, lmax, *, amp=10.0, slope=-3.0, seed0=10_000):
 def test_cmilc_runs_in_the_traced_forward():
     """cMILC cleans inside the per-sim map and passes the CMB with unit response.
 
-    On a shared Wiener filter (one context, so one inv_noise) any unit-CMB-response
-    cleaner leaves the same cleaned CMB B, so cMILC's transfer must equal NILC's.
-    Measured 3e-10. (Each cleaner's *own* context differs by ~4x: the context's
-    var_pix_ref comes from a setup clean, and cMILC's extra constraint leaves more
-    noise, so its filter suppresses more -- a filter setting, not a transfer error.)
+    On one context (one inv_noise) any cleaner with unit CMB response leaves the same cleaned
+    CMB B, so cMILC's transfer must equal NILC's. Measured 3e-10; gate 3e-9. Contexts built
+    per cleaner differ by ~4x, because var_pix_ref comes from each cleaner's own noise.
     """
     ctx = make_cutsky_mc_context(
         cleaner=nilc_cleaner(clean_e=True), estimator="wiener", **_ctx_kwargs(6))
@@ -980,15 +936,13 @@ def test_cmilc_runs_in_the_traced_forward():
 
 
 def test_wiener_transfer_follows_a_delensing_residual():
-    """A uniform A_L rescale of the sims' lensing B must leave the Wiener transfer alone.
+    """A uniform A_L rescale of the sims' lensing B leaves the Wiener transfer unchanged.
 
-    At r_in=0 a uniform residual ``A_L * C_lens`` scales every sim's CMB B by
-    ``sqrt(A_L)``; the cleaned CMB B scales with it (the ILC has unit CMB response)
-    and the Wiener filter is linear, so ``rec_b`` scales by ``A_L`` exactly and the
-    transfer must not move. Measured 5.3e-6 at A_L=0.1 (pixel-quadrature E/B mixing:
-    the CMB E is not rescaled). Calibrating against the unrescaled truth gives
-    ``A_L * F_b`` -- off by 90% here, and every debiased bandpower 1/A_L too large.
-    At A_L=1 the knob must reproduce the no-delensing forward exactly.
+    At r_in=0 a residual ``A_L * C_lens`` scales every sim's CMB B by ``sqrt(A_L)``. The ILC
+    has unit CMB response and the Wiener filter is linear, so ``rec_b`` scales by ``A_L`` and
+    the transfer, calibrated against the rescaled truth, must not move. Measured 5.3e-6 at
+    A_L=0.1 (pixel-quadrature E/B mixing: the CMB E is not rescaled); gate 5e-5. At A_L=1 the
+    result equals the no-delensing forward exactly.
     """
     cleaner = nilc_cleaner(clean_e=True)
     kw = _ctx_kwargs(6)
@@ -1009,7 +963,7 @@ def test_wiener_transfer_follows_a_delensing_residual():
 
 
 def test_wiener_fg_residual_leaves_the_data_untouched():
-    """Asking for the leg changes no existing output, and with no foreground it is 0."""
+    """fg_residual=True changes no other output, and is exactly 0 without a foreground."""
     cleaner = nilc_cleaner(clean_e=True)
     ctx = make_cutsky_mc_context(cleaner=cleaner, estimator="wiener", **_ctx_kwargs(6))
     off = mc_cutsky_cov_traced(jnp.asarray(W_INV), ctx, cleaner)
@@ -1021,19 +975,15 @@ def test_wiener_fg_residual_leaves_the_data_untouched():
 
 
 def test_wiener_fg_residual_twins_land_on_the_debias_pieces():
-    """A foreground that IS the sim's own CMB must reproduce the debias legs.
+    """A foreground equal to the sim's own CMB reproduces the debias legs.
 
-    * **B twin** (foreground = CMB B, E = 0): its cleaned map is the cleaned CMB B,
-      i.e. the transfer leg, so the residual is ``mean(rec_b) / F_b = true_bb_binned``.
-      Measured 2.4e-6 relative (pixel-quadrature E/B mixing, since the CMB maps the
-      transfer leg projects also carry E). Dropping ``/ F_b`` is off by 96%.
-    * **E twin** (foreground = CMB E, B = 0): the residual is the leakage leg on the
-      debiased scale, ``leakage / F_b``. This pins that the E projection is included
-      and that the leakage template is NOT subtracted (doing so is off by 99.6%;
-      dropping the E projection leaves only quadrature, off by ~100%). Measured
-      3.9e-3 relative: the cleaner's B projection of an E-only map carries a
-      quadrature E->B leak (4.6e-5 of the power alone) that adds coherently with the
-      leaked E through the cross term; the E projection alone matches to 2e-7.
+    * **B twin** (foreground = CMB B, E = 0): its cleaned map is the transfer leg, so the
+      residual is ``mean(rec_b) / F_b = true_bb_binned``. Measured 2.4e-6 relative
+      (pixel-quadrature E/B mixing); gate 2e-5. Dropping ``/ F_b`` is off by 96%.
+    * **E twin** (foreground = CMB E, B = 0): the residual is the leakage leg on the debiased
+      scale, ``leakage / F_b``, so the E projection is included and the leakage template is
+      not subtracted (either mistake is off by ~100%). Measured 3.9e-3 relative, from the
+      quadrature E->B leak of the cleaner's B projection adding coherently; gate 1e-2.
     """
     cleaner = nilc_cleaner(clean_e=True)
     ctx = make_cutsky_mc_context(cleaner=cleaner, estimator="wiener", **_ctx_kwargs(6))
@@ -1065,11 +1015,11 @@ def _component_run(comps, n_sims, *, var_pix_ref=None):
 
 
 def test_fg_components_leave_every_existing_output_unchanged():
-    """A component stack is the summed foreground plus extra legs, nothing else.
+    """A component stack equals the summed foreground plus extra per-component legs.
 
-    Against the same sims carrying the component sum as a plain foreground (and the
-    same var_pix_ref), every pre-existing output is bit-identical -- measured exact.
-    The component means match the per-sim legs' mean to 2e-16 (summation order).
+    Against the same sims carrying the sum as a plain foreground (same var_pix_ref), every
+    shared output is bit-identical. The component means match the per-sim legs' mean to
+    2e-16 (summation order); gate 1e-13.
     """
     n = 6
     lmax = _ctx_kwargs(n)["lmax"]
@@ -1094,15 +1044,15 @@ def test_fg_components_leave_every_existing_output_unchanged():
 
 
 def test_fg_component_legs_are_linear_in_the_foreground():
-    """Exact limits of the split, which a mis-wired leg cannot satisfy.
+    """Exact limits of the component split.
 
-    * One component zero: the other's leg IS the total leg and the zero leg is 0
-      (bitwise -- identical input maps, identical solves).
-    * Two identical components g: the total is the leg of 2g, which a converged
-      linear filter returns as exactly 4x the leg of g, so the cross
-      (total - a - b)/2 equals the auto. Measured exact / 2e-16. Wiring a component
-      leg to the total (or to the other component) breaks the first; dropping the
-      E projection from one side breaks the second.
+    * One component zero: the other's leg is the total leg and the zero leg is 0 (bitwise).
+    * Two identical components g: the total is the leg of 2g, 4x the leg of g for a linear
+      filter, so the cross (total - a - b)/2 equals the auto. Measured exact / 2e-16; gate
+      1e-12.
+
+    A component leg wired to the total or to the other component breaks the first; dropping
+    the E projection from one side breaks the second.
     """
     n = 6
     lmax = _ctx_kwargs(n)["lmax"]
@@ -1126,8 +1076,7 @@ def test_fg_component_cross_of_independent_components_is_consistent_with_zero():
     """Independent isotropic components have zero expected cross residual.
 
     Per-bin t-statistic of the per-sim cross (total - a - b)/2 at 12 sims: measured
-    -1.8 / -0.7 / -0.2; gated at |t| < 4. Identical components (the mutation) give
-    cross == auto exactly, i.e. an unbounded t.
+    -1.8 / -0.7 / -0.2; gate |t| < 4.
     """
     n = 12
     lmax = _ctx_kwargs(n)["lmax"]
@@ -1143,9 +1092,9 @@ def test_fg_component_cross_of_independent_components_is_consistent_with_zero():
 def test_fg_seed_offset_reaches_the_foreground_draw(monkeypatch):
     """Generated foregrounds are drawn at seed + offset, the setup sim included.
 
-    The CMB reseeds numpy with seed, seed+1, seed+2 -- the first stochastic
-    component's seeds at offset 0 -- so the offset is what decorrelates a d11
-    realization from its sim's CMB. Recorded at the call, without PySM.
+    The CMB reseeds numpy with seed, seed+1, seed+2, which are the first stochastic
+    component's seeds at offset 0, so the offset decorrelates a stochastic foreground from
+    its sim's CMB. Recorded at the call, without PySM.
     """
     import augr.spectrum_stages as ss
 
@@ -1212,11 +1161,9 @@ def test_wiener_and_master_fg_residual_agree_on_an_isotropic_foreground():
     """On an isotropic foreground both legs measure the full-sky residual power.
 
     The reference is estimator-free: per sim, the cleaner's own B projection of the
-    foreground maps on the full sky (``alm2cl / B_c^2``, binned). Measured at 30
-    sims (nside=16, 3 bins): Wiener within 1.2% of it, MASTER within 3.8%. The
-    shared realizations make the three strongly correlated, so these offsets are
-    the estimators' extra cut-sky variance, not the ~5% cosmic variance of the
-    reference mean.
+    foreground maps on the full sky (``alm2cl / B_c^2``, binned). Measured at 30 sims:
+    Wiener within 1.2%, MASTER within 3.8%; gates 4% and 10%. The realizations are shared, so
+    these offsets are extra cut-sky variance.
     """
     from augr.compsep_sims import assemble_band_maps, beam_harmonic_sky
     from augr.sht import alm2cl
@@ -1258,8 +1205,8 @@ def test_wiener_and_master_fg_residual_agree_on_an_isotropic_foreground():
 def test_wiener_fg_residual_gradient_matches_finite_differences():
     """d(sum fg_residual)/d(log w_inv) through the Wiener CG matches central FD.
 
-    The residual depends on the noise through the cleaner's weights. Measured at
-    h=1e-3: agreement to 1.1e-7, shrinking as h^2 from 1.1e-5 at h=1e-2.
+    The residual depends on the noise through the cleaner's weights. Measured 1.1e-7 at
+    h=1e-3, shrinking as h^2 from 1.1e-5 at h=1e-2; gate 1e-6.
     """
     n_sims = 6
     kw = _ctx_kwargs(n_sims)
@@ -1289,9 +1236,8 @@ def test_wiener_fg_residual_gradient_matches_finite_differences():
 # Gradient checkpointing and batching on the per-sim scan (_sim_map)
 # ---------------------------------------------------------------------------
 #
-# Fast tier holds the trace-level checks -- a dead knob and a correct answer look
-# identical, and tracing is cheap. The executing value / gradient / memory gates
-# are slow, matching every other test that runs this scan.
+# The fast tests check the knobs on the trace; the tests that execute the scan for
+# values, gradients and memory are slow.
 
 _SETUPS = {"master": _master_setup, "wiener": _traced_setup}
 
@@ -1299,47 +1245,39 @@ _SETUPS = {"master": _master_setup, "wiener": _traced_setup}
 def _top_level_scan_lengths(jaxpr) -> list[int]:
     """Lengths of the scans at the top of the trace.
 
-    The per-sim map is one of these; the other is the MASTER coupling build over
-    ell. Nested scans (the vmapped body's own) are deliberately not collected --
-    they are what ``sim_batch`` puts *inside* a step, not the step count.
+    These are the per-sim map and the MASTER coupling build over ell. Nested scans, which
+    ``sim_batch`` puts inside a step, are not collected.
     """
     return [e.params["length"] for e in jaxpr.jaxpr.eqns if e.primitive.name == "scan"]
 
 
 def _sq_cov(w, ctx, cleaner, **kw):
-    """Scalar off the covariance, so there is something to differentiate."""
+    """Sum of the squared covariance: a scalar to differentiate."""
     return jnp.sum(mc_cutsky_cov_traced(w, ctx, cleaner, **kw).covariance ** 2)
 
 
 def _grad_temp_bytes(ctx, cleaner, **kw) -> int:
-    """Compiled reverse-mode scratch. Deterministic, unlike sampled RSS.
+    """Compiled reverse-mode scratch in bytes, deterministic for a given HLO.
 
-    ``temp_size_in_bytes``, not ``peak_memory_in_bytes`` -- the latter reads ~0 on
-    a tape of hundreds of MB (see ``TestRematMemory`` in ``test_delensing.py``).
+    ``peak_memory_in_bytes`` reads ~0 on such a tape (see ``TestRematMemory`` in
+    ``test_delensing.py``).
     """
     g = jax.jit(jax.grad(lambda w: _sq_cov(w, ctx, cleaner, **kw)))
     return g.lower(W_INV).compile().memory_analysis().temp_size_in_bytes
 
 
 def test_remat_and_sim_batch_are_live_in_the_trace() -> None:
-    """Both knobs checked on the trace, because values cannot distinguish them.
+    """Both knobs are checked on the trace, because neither changes the values.
 
-    Values are bit-identical across ``remat`` and agree to 3e-14 across
-    ``sim_batch`` (both gated below), so agreement demonstrates nothing about
-    whether anything was actually checkpointed or batched. ``sim_batch`` gives
-    ``ceil(n_sims / sim_batch)`` sequential steps; 3 does not divide 6, so the
-    loop also covers the padding path.
+    ``sim_batch`` gives ``ceil(n_sims / sim_batch)`` sequential steps; 4 does not divide 6, so
+    the loop also covers padding.
     """
     ctx, cleaner = _master_setup(6)
     on = str(jax.make_jaxpr(lambda w: _sq_cov(w, ctx, cleaner, remat=True))(W_INV))
     off = str(jax.make_jaxpr(lambda w: _sq_cov(w, ctx, cleaner, remat=False))(W_INV))
 
-    # The MASTER coupling build checkpoints its own per-l2 map unconditionally
-    # (pseudo_cl_jax.coupling_matrices, remat=True by default), so "no checkpoint
-    # anywhere" is no longer a proxy for "the sim scan is not checkpointed" --
-    # that assertion would be testing two loops at once. Count instead: turning
-    # this knob off must strictly reduce the checkpoints, and must not remove
-    # the coupling's.
+    # The MASTER coupling build always checkpoints its own per-l2 map, so count:
+    # turning this knob off must reduce the checkpoints without removing that one.
     n_on, n_off = on.count("remat2["), off.count("remat2[")
     assert n_off >= 1, "the coupling build's own remat vanished from the trace"
     assert n_on > n_off, (
@@ -1359,11 +1297,7 @@ def test_remat_and_sim_batch_are_live_in_the_trace() -> None:
 
 
 def test_rejects_bad_knob_values() -> None:
-    """``sim_batch`` is a step count; ``remat`` is a trace-time decision.
-
-    A traced ``remat`` cannot express a choice made while tracing, so it is
-    refused rather than silently coerced to True.
-    """
+    """``sim_batch`` must be a positive int; ``remat``, read at trace time, a Python bool."""
     ctx, cleaner = _master_setup(6)
     for bad in (0, -1, 1.0, True, "4", None):
         with pytest.raises(ValueError, match="sim_batch"):
@@ -1388,10 +1322,9 @@ def test_remat_leaves_values_bit_identical(estimator) -> None:
 @pytest.mark.slow
 @pytest.mark.parametrize("estimator", ["master", "wiener"])
 def test_remat_gradient_agrees_to_a_few_ulp(estimator) -> None:
-    """Measured max relative difference 1.9e-16 (master) / 1.2e-15 (wiener).
+    """Measured max relative difference 1.9e-16 (master) / 1.2e-15 (wiener); gate 1e-13.
 
-    Gated at 1e-13, i.e. ~100-500x margin. The residual is XLA re-fusing the
-    recomputed forward -- the same 1-2 ulp drift the delensing scans show.
+    The difference is XLA re-fusing the recomputed forward.
     """
     ctx, cleaner = _SETUPS[estimator](6)
     g_on = jax.grad(lambda w: _sq_cov(w, ctx, cleaner, remat=True))(W_INV)
@@ -1403,16 +1336,11 @@ def test_remat_gradient_agrees_to_a_few_ulp(estimator) -> None:
 @pytest.mark.slow
 @pytest.mark.parametrize("estimator", ["master", "wiener"])
 def test_remat_makes_the_tape_flat_in_n_sims(estimator) -> None:
-    """The point of the change: the tape stops carrying a factor of ``n_sims``.
+    """With remat the reverse-mode tape does not grow with ``n_sims``.
 
-    Gating flatness rather than a ratio, because the ratio is just whatever
-    ``n_sims`` happens to be -- at this fixture it is only 2.3-4.9x, while the
-    same structural change is worth orders of magnitude at the nside=1024
-    production shape. Flatness is the invariant; the ratio is a property of the
-    fixture.
-
-    Measured: remat 6.11 MB at both 6 and 12 sims (master) and 11.41 MB (wiener),
-    against a plain arm growing 14.31 -> 22.94 MB and 33.73 -> 55.34 MB.
+    Flatness is gated (5% from 6 to 12 sims) because the on/off ratio depends on the
+    fixture's ``n_sims``. Measured: remat 6.11 MB (master) and 11.41 MB (wiener) at both,
+    against 14.31 -> 22.94 MB and 33.73 -> 55.34 MB without.
     """
     setup = _SETUPS[estimator]
     lo_ctx, lo_cleaner = setup(6)
@@ -1427,8 +1355,7 @@ def test_remat_makes_the_tape_flat_in_n_sims(estimator) -> None:
         f"remat'd tape grew with n_sims: {on_lo} -> {on_hi} bytes. The per-sim "
         "residuals are being retained after all."
     )
-    # Anti-vacuity: if the control arm ever stops growing for an unrelated reason,
-    # the flatness assertion above becomes trivially true and must fail loudly.
+    # Control: without remat the tape must grow, or the check above proves nothing.
     assert off_hi > 1.3 * off_lo, (
         f"control arm did not grow with n_sims ({off_lo} -> {off_hi} bytes), so "
         "the flatness check above proves nothing."
@@ -1438,10 +1365,9 @@ def test_remat_makes_the_tape_flat_in_n_sims(estimator) -> None:
 
 @pytest.mark.slow
 def test_sim_batch_agrees_with_the_unbatched_scan() -> None:
-    """Measured, not exact: vmapping reassociates the trailing reductions.
+    """sim_batch 2 / 3 / 4 agrees with the sequential scan; vmap reassociates reductions.
 
-    Max relative difference 3.3e-14 on values and 2.4e-15 on the gradient across
-    sim_batch 2/3/4. Gated at 1e-11, ~300x margin.
+    Measured max relative difference 3.3e-14 on values, 2.4e-15 on the gradient; gate 1e-11.
     """
     ctx, cleaner = _master_setup(6)
     ref = mc_cutsky_cov_traced(W_INV, ctx, cleaner, remat=True).covariance
@@ -1563,12 +1489,11 @@ def _shard_child(tmp_path, tag, *, devices, backend="ducc", mode="run", opt_out=
 
 
 def test_master_is_sharded_and_wiener_is_not_on_cpu(tmp_path) -> None:
-    """Trace-only, 4 CPU devices: a live ``shard_map`` on MASTER; none on the CG Wiener
-    branch (its ``while_loop`` makes a batch cost its slowest member) nor, on CPU, the
-    dense one (concurrent LAPACK under OpenMP OpenBLAS, ``_DENSE_SHARD_CPU``) unless forced.
+    """Trace-only, 4 CPU devices: MASTER has a ``shard_map``; the Wiener branches do not.
 
-    Values cannot tell a sharded map from an unsharded one (they agree to ~1e-15),
-    so liveness is checked on the trace.
+    The CG branch is never sharded (its ``while_loop`` makes a batch cost its slowest
+    member). The dense branch is not sharded on CPU (concurrent LAPACK under OpenMP
+    OpenBLAS, ``_DENSE_SHARD_CPU``) unless forced.
     """
     out = _shard_child(tmp_path, "trace", devices=4, mode="trace")
     assert out["sharded1"] == 1 and out["sharded3"] == 1, "MASTER sim map not sharded"
@@ -1579,12 +1504,12 @@ def test_master_is_sharded_and_wiener_is_not_on_cpu(tmp_path) -> None:
 
 @pytest.mark.slow
 def test_dense_wiener_sharded_matches_one_device(tmp_path) -> None:
-    """Dense branch forced onto 4 CPU devices (``OMP_NUM_THREADS=1``), values (incl. the FG
-    components) and gradient, at ``sim_batch`` 1 and 3.
+    """Dense branch forced onto 4 CPU devices (``OMP_NUM_THREADS=1``): values, FG components and
+    gradient, at ``sim_batch`` 1 and 3.
 
-    Against the one-device path in the same child env (``AUGR_SIM_NO_SHARD=1``): exact on
-    values, 2.3e-16 on one gradient. Against this process (default OpenBLAS threading,
-    which reorders the solve's sums): <= 8.4e-15. Both gated at 1e-12 as for MASTER.
+    Against one device in the same child environment (``AUGR_SIM_NO_SHARD=1``): exact on
+    values, 2.3e-16 on the gradient. Against this process (default OpenBLAS threading, which
+    reorders the solve's sums): <= 8.4e-15. Both gated at 1e-12.
     """
     ctx, cleaner, _kw = _dense_setup(6)
     w = jnp.asarray(W_INV)
@@ -1607,9 +1532,8 @@ def test_dense_wiener_sharded_matches_one_device(tmp_path) -> None:
 def test_sharded_sim_axis_matches_one_device(tmp_path, backend) -> None:
     """Sharded value and gradient against the same ``sim_batch`` on one device.
 
-    Measured on 2 and 4 CPU devices, both backends, sim_batch 1/2/3: max relative
-    difference 6.5e-16 on the covariance and 2.6e-15 on the gradient. Gated at
-    1e-12, ~400x margin. ``AUGR_SIM_NO_SHARD=1`` is the one-device path: exact.
+    Measured max relative difference 6.5e-16 on the covariance and 2.6e-15 on the gradient;
+    gate 1e-12. ``AUGR_SIM_NO_SHARD=1`` is the one-device path: exact.
     """
     from augr import sht
 
@@ -1638,12 +1562,9 @@ def test_sharded_sim_axis_matches_one_device(tmp_path, backend) -> None:
 
 
 def _skies_with_constant_fg(n_sims, n_band, lmax, *, vary=False):
-    """A batched CMB-only sky given a synthetic per-band foreground.
+    """A batched sky with a synthetic per-band foreground, built without PySM.
 
-    Built by hand rather than through PySM so these stay in the fast tier: the
-    mechanism under test is the sharing, not the foreground model. ``vary=True``
-    gives an ensemble that genuinely differs per sim, standing in for a
-    stochastic preset (d10s6 / s6).
+    ``vary=True`` makes the foreground differ per sim, as a stochastic preset does.
     """
     from augr.compsep_sims import HarmonicSky
     from augr.sht import alm_size
@@ -1664,11 +1585,7 @@ def _skies_with_constant_fg(n_sims, n_band, lmax, *, vary=False):
 
 
 def test_share_constant_fg_collapses_only_a_constant_ensemble():
-    """Rank marks the shared case; a varying ensemble is refused, not averaged.
-
-    The refusal is the anti-vacuity half: a check that accepted anything would
-    silently replace a stochastic foreground ensemble with its first realization.
-    """
+    """A constant ensemble collapses to rank 3; a varying one raises."""
     keep = _skies_with_constant_fg(4, 3, 24)
     shared = share_constant_fg(keep)
     assert shared.fg_eb_alm.ndim == 3
@@ -1685,13 +1602,10 @@ def test_share_constant_fg_collapses_only_a_constant_ensemble():
 
 
 def test_shared_fg_is_bit_identical_and_survives_the_scan_knobs():
-    """Sharing changes storage, not arithmetic -- so nothing may move at all.
+    """Sharing changes storage, not arithmetic: the covariance is byte-identical.
 
-    Byte-identical rather than ``allclose``: the shared foreground is re-attached
-    inside the body, so every sim sees exactly the array it saw before. The
-    ``sim_batch`` leg is the real trap -- ``jax.vmap`` maps over every positional
-    argument by default, so a scan constant passed through the vmap rather than
-    bound before it would be mapped along the sim axis and silently mismatch.
+    The ``sim_batch`` leg matters because ``jax.vmap`` maps every positional argument by
+    default, so a shared constant passed through it would be mapped along the sim axis.
     """
     n_sims, lmax = 6, 24  # > n_bins + 2, or the Hartlap guard fires first
     per_sim = _skies_with_constant_fg(n_sims, 3, lmax)
@@ -1716,10 +1630,7 @@ def test_shared_fg_is_bit_identical_and_survives_the_scan_knobs():
             mc_cutsky_cov_traced(jnp.asarray(W_INV), ctx, cleaner, **extra).covariance
         )
 
-    # Vary ONE thing: sharing, at each fixed setting of the other knobs. Comparing
-    # a shared sim_batch=2 run against an unshared sim_batch=1 run would fold in
-    # that knob's own documented reassociation (measured 2.7e-15 here, and
-    # identical with and without sharing -- so it is not ours).
+    # Compare at fixed knobs: sim_batch reassociates on its own (2.7e-15 here).
     for knobs in (dict(sim_batch=1), dict(sim_batch=3), dict(sim_batch=1, remat=False)):
         assert np.array_equal(cov("per_sim", **knobs), cov("shared", **knobs)), (
             f"sharing moved the covariance at {knobs}"
@@ -1727,13 +1638,10 @@ def test_shared_fg_is_bit_identical_and_survives_the_scan_knobs():
 
 
 def test_share_fg_defaults_on_and_keeps_a_varying_ensemble():
-    """The default shares a constant ensemble and leaves a varying one alone.
+    """The default shares a constant ensemble and leaves a varying one unchanged.
 
-    Defaulting to the strict form would break the stochastic presets (d10s6 / s6)
-    at context build, where a per-sim ensemble is the *correct* representation
-    rather than an error -- so the builder uses the non-raising form. The varying
-    leg is the anti-vacuity half: a builder that shared unconditionally would
-    replace the ensemble with its first realization and still pass the first.
+    Stochastic presets (d10s6 / s6) need a per-sim ensemble, so the builder must not raise
+    on one or collapse it. ``share_fg=False`` turns sharing off.
     """
     n_sims, lmax = 6, 24
     kw = _ctx_kwargs(n_sims, lmax=lmax, ell_max=lmax)
@@ -1789,16 +1697,12 @@ def _tables_cov_grad(ctx, cleaner, tabs, sim_batch):
 
 @pytest.mark.skipif(not _has_jht_tables(), reason="jht without legendre_tables")
 def test_stored_jht_tables_leave_the_mc_forward_unchanged(jht_jax_kernels) -> None:
-    """MASTER ``residual="unmodelled"`` covariance with scoped stored tables, ``sim_batch=3``.
+    """MASTER covariance with scoped stored Legendre tables equals the recursion path.
 
     On jht's JAX kernels (``jht_jax_kernels``), the only ones that read stored tables.
-    Measured bitwise (2026-11-21, CPU, sim_batch 1 and 3) against the recursion path.
-    Gated at 1e-12 (same values; another backend may fuse differently). The tables
-    are live: scaling the spin-2 table by 1.01 moved the covariance 3.5e-2, the
-    spin-0 table 7.9e-7 (the map2alm iteration absorbs most of a scale error).
-
-    Gradients with tables: ``test_sht_tables.py`` for the transforms, and
-    ``test_stored_jht_tables_sharded_sim_axis`` (slow) for this forward.
+    Measured bitwise; gate 1e-12, since another backend may fuse differently. Scaling the
+    tables by 1.01 moves the covariance by ~3.5e-2 (gate > 1e-3), so they are in use.
+    Gradients: ``test_sht_tables.py`` and ``test_stored_jht_tables_sharded_sim_axis``.
     """
     import dataclasses
 
@@ -1849,8 +1753,9 @@ def _recording_cleaner(base):
 
 
 def test_cleaner_cov_mask_reaches_the_cleaner_and_moves_the_bandpowers():
-    """MASTER: "mask" hands the analysis mask to every per-sim clean, "full" hands none,
-    the two ensembles differ, and the mask-fit forward stays jit/grad-finite in w_inv."""
+    """MASTER: cleaner_cov="mask" hands the mask to every per-sim clean, "full" none; the
+    bandpowers differ, and the "mask" forward has a finite gradient in w_inv under jit.
+    """
     kw = _ctx_kwargs(6)
     rec, seen = _recording_cleaner(nilc_cleaner())
     ctx_full = make_cutsky_mc_context(cleaner=rec, estimator="master", **kw)
@@ -1873,7 +1778,7 @@ def test_cleaner_cov_mask_reaches_the_cleaner_and_moves_the_bandpowers():
 
 
 def test_cleaner_cov_mask_reaches_the_wiener_setup_clean():
-    """Wiener: the var_pix_ref setup clean gets the mask too, so filter and data agree."""
+    """Wiener: the var_pix_ref setup clean gets the mask under cleaner_cov="mask" only."""
     kw = _ctx_kwargs(2)
     rec, seen = _recording_cleaner(nilc_cleaner(clean_e=True))
     make_cutsky_mc_context(cleaner=rec, estimator="wiener", cleaner_cov="mask", **kw)

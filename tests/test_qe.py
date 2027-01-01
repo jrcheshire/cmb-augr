@@ -1,15 +1,10 @@
 """Tests for augr._qe (port of plancklens QE-leg machinery).
 
-Compares augr._qe.get_qes against plancklens.qresp.get_qes qe-by-qe
-for each estimator in scope: ptt, pee, p_eb, p_te, p_tb, p_p, p.
+Compares augr._qe.get_qes against plancklens.qresp.get_qes qe-by-qe for each
+estimator in scope: ptt, pee, p_eb, p_te, p_tb, p_p, p.
 
-plancklens is not installed in the pixi env (it lives in the user's
-``n0val`` conda env). The whole module is skipped if plancklens is
-not importable, so this file is CI-safe; the user must run it
-manually in ``n0val`` to validate the port:
-
-    conda activate n0val
-    pytest tests/test_qe.py -v
+plancklens is not a dependency of the pixi environment. The module is skipped when it
+is not importable; to run it, put a plancklens checkout on ``PYTHONPATH``.
 """
 
 from __future__ import annotations
@@ -76,12 +71,10 @@ def test_qe_signatures_match(qe_key):
 
 @pytest.mark.parametrize("qe_key", QE_KEYS)
 def test_qe_legcls_match(qe_key):
-    """Per-qe leg cls match plancklens to bit-precision after grouping by sig.
+    """Per-qe leg cls match plancklens (rtol 1e-12, atol 1e-15) within each spin signature.
 
-    The internal sweep order of qe_simplify is sensitive to numpy
-    arithmetic so we don't compare element-by-element; instead we
-    group qes by canonical signature and compare the multisets of
-    (lega.cl, legb.cl) within each signature bucket.
+    The sweep order of qe_simplify is sensitive to numpy arithmetic, so the multisets of
+    (lega.cl, legb.cl) are compared per signature, not element by element.
     """
     lmax = 200
     cls = _make_cls(lmax)
@@ -105,8 +98,7 @@ def test_qe_legcls_match(qe_key):
             f"{qe_key} sig {sig}: augr {len(ag_pairs)} vs plancklens {len(pl_pairs)}"
         )
 
-        # Within a signature bucket, every augr pair must match exactly
-        # one plancklens pair. Use a greedy match.
+        # Greedy one-to-one match within the signature bucket.
         unmatched = list(range(len(pl_pairs)))
         for ag_la, ag_lb in ag_pairs:
             for j in unmatched:
@@ -130,7 +122,7 @@ def test_qe_legcls_match(qe_key):
 
 @pytest.mark.parametrize("qe_key", QE_KEYS)
 def test_qe_cL_match(qe_key):
-    """qe.cL(L) returns the same array as plancklens for L in [0, lmax]."""
+    """qe.cL(L) equals plancklens's for L in [0, 2 lmax], as multisets rounded to 14 decimals."""
     lmax = 200
     cls = _make_cls(lmax)
     pl_qes = pl_qresp.get_qes(qe_key, lmax, cls)
