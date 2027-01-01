@@ -1,4 +1,4 @@
-"""Tests for ``augr._chi2alpha`` -- the JAX port of BK's ``chi2alpha.m``."""
+"""Tests for ``augr._chi2alpha``, the BICEP/Keck chi2alpha convention in JAX."""
 from __future__ import annotations
 
 import jax
@@ -34,7 +34,7 @@ def test_boresight_closed_form(ra, dec, chi, thetaref):
 
 @pytest.mark.parametrize("delta_ra", [0.5, 12.0, 73.0, -150.0])
 def test_offaxis_ra_invariance(delta_ra):
-    """At fixed dec, alpha must be invariant under a common ra shift."""
+    """At fixed dec, alpha is invariant under an ra shift."""
     base = dict(dec=-55.0, r=2.5, theta=37.0, chi=11.0, thetaref=68.0)
     a0 = chi2alpha(ra=10.0, **base)
     a1 = chi2alpha(ra=10.0 + delta_ra, **base)
@@ -56,22 +56,19 @@ def test_deck_equivariance(delta_d, r):
 # -- r -> 0 limit consistency --------------------------------------------------
 
 def test_r_zero_limit_continuity():
-    """Off-axis formula at small r should match the r=0 branch."""
+    """The off-axis formula at r = 1e-6 deg matches the r=0 branch to 1e-5 deg."""
     base = dict(ra=20.0, dec=-55.0, theta=37.0, chi=11.0, thetaref=68.0)
     a0 = chi2alpha(r=0.0, **base)
     a_eps = chi2alpha(r=1e-6, **base)
-    # r=1e-6 deg means a ~1.7e-8 rad step; should match r=0 to ~1e-8 deg.
     assert np.isclose(a0, a_eps, atol=1e-5)
 
 
 # -- spot check against an independent NumPy great-circle reference ------------
 
 def _numpy_reference(ra, dec, r, theta, chi, thetaref):
-    """Independent NumPy implementation of chi2alpha for cross-checking.
+    """chi2alpha in NumPy from the great-circle destination and bearing formulae.
 
-    Uses the same great-circle formulae as the JAX port, but re-derived
-    from the textbook (Vincenty's reckon + initial bearing) so that the
-    two paths share only the underlying spherical geometry, not code.
+    Shares no code with the JAX version. Angles in degrees.
     """
     lat1 = np.deg2rad(dec)
     lon1 = np.deg2rad(ra)
@@ -100,7 +97,6 @@ def _numpy_reference(ra, dec, r, theta, chi, thetaref):
     return (alpha + 180.0) % 360.0 - 180.0
 
 
-# Spot-check geometries shared by the NumPy and MATLAB reference tests.
 _SPOT_CASES = [
     dict(ra=0.0, dec=-30.0, r=10.0, theta=0.0, chi=0.0, thetaref=0.0),
     dict(ra=20.0, dec=-55.0, r=2.5, theta=45.0, chi=11.0, thetaref=68.0),
@@ -111,29 +107,25 @@ _SPOT_CASES = [
 
 @pytest.mark.parametrize("case", _SPOT_CASES)
 def test_against_numpy_reference(case):
+    """Matches the NumPy reference to 1e-10 deg."""
     expected = _numpy_reference(**case)
     actual = float(chi2alpha(**case))
     assert np.isclose(actual, expected, atol=1e-10), f"case={case}"
 
 
-# Reference values produced by running BK's chi2alpha.m on _SPOT_CASES (raw
-# MATLAB output is in [0, 360); these have been wrapped to [-180, 180) to
-# match the JAX port's convention). Generated 2026-04-27 via:
-#
-#   matlab -batch "addpath(genpath('<bk_analysis>/pipeline/util'));
-#                  for case = _SPOT_CASES: chi2alpha(...)"
+# Output [deg] of the BICEP/Keck MATLAB chi2alpha on _SPOT_CASES, wrapped to [-180, 180).
 _MATLAB_ALPHA = [
-    -84.274894826624,   # 275.725105173376 wrapped
-    -8.609064823796,    # 351.390935176204 wrapped
-    -14.975725873472,   # already in [-180, 180)
-    -113.000000000000,  # already in [-180, 180)
+    -84.274894826624,
+    -8.609064823796,
+    -14.975725873472,
+    -113.000000000000,
 ]
 
 
 @pytest.mark.parametrize("case,expected",
                          list(zip(_SPOT_CASES, _MATLAB_ALPHA, strict=False)))
 def test_against_matlab_chi2alpha(case, expected):
-    """Bit-exact match against BK's production chi2alpha.m at spot points."""
+    """Matches the BICEP/Keck MATLAB chi2alpha at four geometries to 1e-10 deg."""
     actual = float(chi2alpha(**case))
     assert np.isclose(actual, expected, atol=1e-10), f"case={case}"
 
@@ -141,7 +133,7 @@ def test_against_matlab_chi2alpha(case, expected):
 # -- JAX differentiability -----------------------------------------------------
 
 def test_grad_thetaref():
-    """d alpha / d thetaref should be 1 (modulo wrap-discontinuity points)."""
+    """d alpha / d thetaref = 1 away from the wrap."""
     def f(thetaref):
         return chi2alpha(20.0, -55.0, 2.5, 37.0, 11.0, thetaref)
     g = jax.grad(f)
@@ -156,7 +148,7 @@ def test_grad_chi():
 
 
 def test_grad_dec_offaxis():
-    """d alpha / d dec is non-trivial off-axis but should be finite."""
+    """d alpha / d dec is finite off-axis."""
     def f(dec):
         return chi2alpha(20.0, dec, 2.5, 37.0, 11.0, 68.0)
     g = jax.grad(f)
@@ -167,11 +159,10 @@ def test_grad_dec_offaxis():
 # -- vectorization -------------------------------------------------------------
 
 def test_vectorized():
-    """Inputs of compatible shape broadcast as expected."""
+    """Array ra and dec broadcast; at r=0 alpha does not depend on ra."""
     n = 5
     ra = jnp.linspace(0.0, 60.0, n)
     dec = jnp.full((n,), -55.0)
     out = chi2alpha(ra, dec, 0.0, 37.0, 11.0, 68.0)
     assert out.shape == (n,)
-    # All r=0 outputs should be equal regardless of ra.
     assert np.allclose(out, out[0], atol=1e-10)

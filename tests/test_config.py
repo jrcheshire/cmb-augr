@@ -18,8 +18,7 @@ from augr.instrument import white_noise_power
 
 
 def test_fiducial_has_all_params():
-    """FIDUCIAL_BK15 contains the GaussianForegroundModel params + r + A_lens
-    + the residual-template amplitude A_res."""
+    """FIDUCIAL_BK15 has exactly r, A_lens, A_res and the Gaussian model parameters."""
     fg_names = GaussianForegroundModel().parameter_names
     expected = {"r", "A_lens", "A_res"} | set(fg_names)
     assert set(FIDUCIAL_BK15.keys()) == expected
@@ -35,18 +34,14 @@ def test_fiducial_a_res_unity():
 
 
 def test_default_priors_keys():
-    """DEFAULT_PRIORS covers the multifrequency-FG nuisance amplitudes
-    (beta_dust, beta_sync). A_res lives in DEFAULT_PRIORS_POST_COMPSEP
-    instead, so vanilla forecasts don't carry an irrelevant prior."""
+    """DEFAULT_PRIORS covers the spectral indices; A_res is in the post-compsep set."""
     assert "beta_dust" in DEFAULT_PRIORS
     assert "beta_sync" in DEFAULT_PRIORS
     assert "A_res" not in DEFAULT_PRIORS
 
 
 def test_default_priors_post_compsep():
-    """Post-CompSep priors carry only the residual-template amplitude.
-    Compose with DEFAULT_PRIORS for forecasts that mix component
-    separation with a multifrequency FG model."""
+    """The post-component-separation priors contain only A_res."""
     assert DEFAULT_PRIORS_POST_COMPSEP == {"A_res": 0.3}
 
 
@@ -82,12 +77,12 @@ PICO_CBE_AGGREGATE_UK_ARCMIN = 0.61  # Table 1.1 / 3.2 "Total"
 
 
 def test_pico_like_reproduces_published_cbe_depths():
-    """cmb-augr #49: the preset's NET / N_bolo / efficiency chain must land on PICO's
-    published CBE map depths -- per band and the inverse-variance aggregate.
-    validate_pico.py builds from the depth tables directly and never exercises this
-    chain, which is how a 1.8x-too-deep table survived. Measured 2026-08-27 with the
-    Table 3.2 array-NET anchoring: worst bands 268 GHz at 0.960 and 129 GHz at 1.032
-    (the table prints array NETs to 2 s.f.: 1.5 and 1.1), aggregate 0.605 vs 0.612."""
+    """The preset's NET, bolometer count and efficiency give PICO's published CBE
+    full-sky map depths: 5% per band, 2% for the inverse-variance aggregate.
+
+    Measured: worst bands 268 GHz at 0.960 and 129 GHz at 1.032 (Table 3.2 prints
+    array NETs to 2 significant figures), aggregate 0.605 against 0.612.
+    """
     inst = pico_like()
     arcmin_per_rad = 180.0 * 60.0 / np.pi
     inv_var = 0.0
@@ -121,49 +116,48 @@ def test_pico_frequency_range():
 
 
 def test_litebird_like_returns_instrument():
-    """Matches PTEP Table 3: 15 unique frequencies exposed as 22 sub-array
-    channels (LFT mixed pixels at 68/78/89, LFT+MFT overlaps at
-    100/119/140, MFT+HFT overlap at 195), 40 to 402 GHz, 4508 detectors."""
+    """LiteBIRD PTEP Table 3: 15 frequencies from 40 to 402 GHz in 22 sub-array
+    channels (mixed LFT pixels at 68/78/89 GHz, LFT+MFT at 100/119/140, MFT+HFT
+    at 195), 4508 detectors."""
     inst = litebird_like()
     assert len(inst.channels) == 22
     freqs = sorted({ch.nu_ghz for ch in inst.channels})
     assert len(freqs) == 15
     assert freqs[0] == 40.0
     assert freqs[-1] == 402.0
-    # PTEP Table 3 total detector count
     assert sum(ch.n_detectors for ch in inst.channels) == 4508
 
 
 def test_all_channels_positive_net():
-    """All channels must have positive NET."""
+    """Every preset channel has positive detector count and beam."""
     for factory in [simple_probe, pico_like, litebird_like]:
         inst = factory()
         for ch in inst.channels:
-            if ch.net_per_detector > 0:  # last PICO band has NET=0 (dust-only)
+            if ch.net_per_detector > 0:
                 assert ch.net_per_detector > 0
             assert ch.n_detectors > 0
             assert ch.beam_fwhm_arcmin > 0
 
 
 # ---------------------------------------------------------------------------
-# cleaned_map_instrument (post-CompSep placeholder)
+# cleaned_map_instrument
 # ---------------------------------------------------------------------------
 
 def test_cleaned_map_instrument_single_channel():
-    """Post-CompSep placeholder has exactly one dummy channel."""
+    """The placeholder instrument for a cleaned map has one dummy channel."""
     inst = cleaned_map_instrument(f_sky=0.6)
     assert len(inst.channels) == 1
     assert inst.f_sky == 0.6
 
 
 def test_cleaned_map_instrument_fsky_propagates():
-    """f_sky is the meaningful knob on this preset."""
+    """f_sky is passed through to the Instrument."""
     for fs in [0.4, 0.6, 1.0]:
         assert cleaned_map_instrument(f_sky=fs).f_sky == fs
 
 
 def test_cleaned_map_instrument_channel_fields_valid():
-    """Dummy channel has sane (positive) values so the dataclass validates."""
+    """The dummy channel's fields are all positive."""
     inst = cleaned_map_instrument(f_sky=0.6)
     ch = inst.channels[0]
     assert ch.n_detectors > 0

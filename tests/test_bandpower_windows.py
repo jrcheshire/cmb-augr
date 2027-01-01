@@ -9,12 +9,12 @@ from augr.bandpower_windows import (
 )
 
 # -----------------------------------------------------------------------
-# Synthetic BPWF builder (overlapping Gaussians)
+# Synthetic BPWF builder
 # -----------------------------------------------------------------------
 
 def _make_bpwf(n_bins: int = 4, ell_min: int = 20, ell_max: int = 200
                ) -> tuple[np.ndarray, np.ndarray]:
-    """Return (ells, W) with W shape (n_bins, n_ells)."""
+    """(ells, W) of overlapping unit-sum Gaussians, W shape (n_bins, n_ells)."""
     ells = np.arange(ell_min, ell_max + 1, dtype=float)
     centers = np.linspace(ell_min + 10, ell_max - 10, n_bins)
     W = np.array([
@@ -30,7 +30,7 @@ def _make_bpwf(n_bins: int = 4, ell_min: int = 20, ell_max: int = 200
 
 def test_load_npy_round_trip(tmp_path):
     ells, W = _make_bpwf()
-    # Canonical layout: (n_ells, 1 + n_bins) with ell as column 0.
+    # Layout (n_ells, 1 + n_bins) with ell in column 0.
     table = np.column_stack([ells, W.T])
     path = tmp_path / "bpwf.npy"
     np.save(path, table)
@@ -85,9 +85,7 @@ def test_load_txt_with_extra_comments(tmp_path):
 
     ells_back, W_back = load_bandpower_window(path)
     np.testing.assert_allclose(ells_back, ells, rtol=1e-12)
-    # Hand-formatted text round-trip loses precision past the format
-    # spec; the format-specific round-trips above are what test full
-    # numerical fidelity.
+    # The file holds 11 significant digits.
     np.testing.assert_allclose(W_back, W, rtol=1e-9)
 
 
@@ -124,7 +122,7 @@ def test_load_npy_one_column_raises(tmp_path):
 
 
 def test_load_npz_missing_keys_raises(tmp_path):
-    """An .npz lacking 'ells' / 'window' arrays should raise a clear error."""
+    """An .npz without 'ells' and 'window' raises."""
     path = tmp_path / "bad.npz"
     np.savez(path, foo=np.arange(5))
     with pytest.raises(ValueError, match="'ells' and 'window'"):
@@ -142,7 +140,7 @@ def test_load_npz_mismatched_shapes_raises(tmp_path):
 
 
 # -----------------------------------------------------------------------
-# Per-spectrum loader (Phase 2)
+# Per-spectrum loader
 # -----------------------------------------------------------------------
 
 def _build_pair_dict(pairs, ells, n_bins=2):
@@ -159,12 +157,11 @@ def _build_pair_dict(pairs, ells, n_bins=2):
 
 
 def test_load_set_multi_file_round_trip(tmp_path):
-    """Directory of bpwf_i_j files round-trips through the loader."""
+    """A directory of bpwf_i_j files, mixing .npy and .csv, round-trips."""
     ells = np.arange(20, 201, dtype=float)
     pairs = [(0, 0), (0, 1), (1, 1)]
     expected = _build_pair_dict(pairs, ells)
     for (i, j), W in expected.items():
-        # Mix formats (.npy and .csv) to exercise both per-file paths.
         ext = ".npy" if i == j else ".csv"
         path = tmp_path / f"bpwf_{i}_{j}{ext}"
         table = np.column_stack([ells, W.T])
@@ -181,7 +178,7 @@ def test_load_set_multi_file_round_trip(tmp_path):
 
 
 def test_load_set_canonicalisation(tmp_path):
-    """`bpwf_1_0` is canonicalised to (0, 1); `bpwf_0_1` collides."""
+    """`bpwf_1_0` and `bpwf_0_1` name the same pair, so having both raises."""
     ells = np.arange(20, 100, dtype=float)
     pair = _build_pair_dict([(0, 1)], ells)[(0, 1)]
     table = np.column_stack([ells, pair.T])

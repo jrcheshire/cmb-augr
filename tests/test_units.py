@@ -36,21 +36,20 @@ def test_rj_to_cmb_reciprocal():
 
 
 def test_rj_to_cmb_known_value():
-    """rj_to_cmb(150 GHz) ≈ 0.576 = ΔT_RJ/ΔT_CMB with x≈2.641."""
+    """rj_to_cmb(150 GHz) = ΔT_RJ/ΔT_CMB = x²eˣ/(eˣ-1)² ≈ 0.576 with x ≈ 2.641."""
     val = rj_to_cmb(150.0)
-    # x=2.641, eˣ=14.03, x²eˣ/(eˣ-1)² = 6.975*14.03/13.03² ≈ 0.576
     assert abs(val - 0.576) < 0.001
 
 
 def test_cmb_to_rj_known_value():
-    """cmb_to_rj(150 GHz) ≈ 1.735 — factor to multiply a RJ map to get CMB units."""
+    """cmb_to_rj(150 GHz) ≈ 1.735, the factor that takes an RJ map to CMB units."""
     val = cmb_to_rj(150.0)
     assert abs(val - 1.735) < 0.001
 
 
 def test_rj_to_cmb_low_freq_approaches_one():
     """In the RJ limit (low ν, x→0), conversion factor → 1."""
-    val = rj_to_cmb(1.0)  # 1 GHz, deep RJ regime
+    val = rj_to_cmb(1.0)
     assert abs(val - 1.0) < 0.01
 
 
@@ -125,10 +124,10 @@ def test_sync_sed_curved_reduces_to_uncurved():
 
 def test_sync_sed_curved_negative_c_steepens():
     """Negative curvature steepens the spectrum at high frequencies."""
-    nu = 150.0  # well above nu_ref=23 GHz
+    nu = 150.0  # the reference frequency is 23 GHz
     flat = sync_sed_curved(nu, beta_s=-3.1, c_s=0.0)
     steep = sync_sed_curved(nu, beta_s=-3.1, c_s=-0.05)
-    assert steep < flat  # c_s < 0 makes high-freq dimmer
+    assert steep < flat
 
 
 # ---------------------------------------------------------------------------
@@ -160,7 +159,7 @@ def test_sync_deriv_c_vanishes_at_ref():
 
 
 def test_dust_deriv_beta_is_log_ratio():
-    """∂ ln f_d / ∂ β_d = ln(ν/353) — exact analytic result."""
+    """∂ ln f_d / ∂ β_d = ln(ν/353)."""
     for nu in [90.0, 150.0, 220.0]:
         val = dust_sed_deriv_beta(nu)
         expected = jnp.log(nu / NU_DUST_REF_GHZ)
@@ -168,7 +167,7 @@ def test_dust_deriv_beta_is_log_ratio():
 
 
 def test_dust_deriv_T_numerical():
-    """Compare analytic ∂ ln f_d/∂T_d against finite difference."""
+    """Analytic ∂ ln f_d/∂T_d matches a central finite difference (rel. 1e-4)."""
     nu = 150.0
     T_d = 19.6
     dT = 0.001
@@ -181,7 +180,7 @@ def test_dust_deriv_T_numerical():
 
 
 def test_sync_deriv_c_is_log_ratio_squared():
-    """∂ ln f_s / ∂ c_s = [ln(ν/23)]² — exact analytic result."""
+    """∂ ln f_s / ∂ c_s = [ln(ν/23)]²."""
     for nu in [30.0, 90.0, 150.0]:
         val = sync_sed_deriv_c(nu)
         expected = jnp.log(nu / NU_SYNC_REF_GHZ) ** 2
@@ -229,7 +228,6 @@ def test_color_correct_grad_wrt_nu_center():
     fd = (cc(150.0 + h) - cc(150.0 - h)) / (2 * h)
     assert jnp.isfinite(g)
     assert abs(float(g) - float(fd)) / abs(float(fd)) < 1e-4
-    # Same under jit.
     g_jit = jax.jit(jax.grad(cc))(150.0)
     assert abs(float(g_jit) - float(g)) / abs(float(g)) < 1e-4
 
@@ -246,21 +244,17 @@ def test_color_correct_grad_wrt_frac_bw_finite():
 
 
 def test_color_correct_matches_pysm():
-    """Kernel cross-check: color_correct reproduces PySM's bandpass integration.
+    """color_correct matches PySM's bandpass integration of a dust SED to 1e-3.
 
-    Build the μK_CMB band value the way PySM does — integrate the RJ emission
-    (dust_sed · cmb_to_rj) with PySM-normalized weights, then convert to μK_CMB
-    via PySM's bandpass_unit_conversion — and confirm color_correct matches it.
-    Pure-numeric (no Sky build / network). Guards the g = w·ν²·cmb_to_rj kernel.
+    As in PySM's Sky.get_emission, the reference integrates the μK_RJ emission
+    (dust_sed · rj_to_cmb) with PySM-normalized weights and converts the band
+    value to μK_CMB with bandpass_unit_conversion.
     """
     pytest.importorskip("pysm3")
     import pysm3.units as pu
     from pysm3.utils import bandpass_unit_conversion, normalize_weights
 
-    # PySM 3.4.2's normalize_weights / bandpass_unit_conversion call np.trapz,
-    # removed in numpy 2.0. Shim it locally so we can use them as ground truth.
-    # (Production avoids these functions entirely — compsep_sims band-averages
-    # monochromatic maps with this same kernel; see pysm_fg_iqu.)
+    # PySM 3.4.2's weight helpers call np.trapz, which numpy 2.0 removed.
     had_trapz = hasattr(np, "trapz")
     if not had_trapz:
         np.trapz = np.trapezoid  # noqa: NPY201  (shim PySM's removed call)
@@ -270,9 +264,6 @@ def test_color_correct_matches_pysm():
             nu = np.asarray(bp.nu_ghz)
             weights = np.asarray(bp.weights)
 
-            # PySM ground truth: RJ emission integrated with PySM-normalized
-            # weights, then unit-converted to μK_CMB as Sky.get_emission does.
-            # A μK_CMB SED maps to μK_RJ emission via rj_to_cmb.
             m_rj = np.asarray(dust_sed(nu, 1.6, 19.6)) * np.asarray(rj_to_cmb(nu))
             w_n = normalize_weights(nu, weights)
             i_rj = np.trapezoid(m_rj * w_n, nu)

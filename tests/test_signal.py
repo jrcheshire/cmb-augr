@@ -85,7 +85,6 @@ FIDUCIAL_DICT = {
 def test_bin_edges_per_ell():
     """Per-ℓ bins for ℓ < 30: each bin is a single multipole."""
     edges = _make_bin_edges(2, 100, ell_per_bin_below=30, delta_ell=35)
-    # First 28 bins should be (2,2), (3,3), ..., (29,29)
     for i, (lo, hi) in enumerate(edges[:28]):
         assert lo == hi == i + 2
 
@@ -93,7 +92,6 @@ def test_bin_edges_per_ell():
 def test_bin_edges_uniform_above():
     """Uniform Δℓ=35 bins above the per-ℓ threshold."""
     edges = _make_bin_edges(2, 100, ell_per_bin_below=30, delta_ell=35)
-    # Bins above 30: (30, 64), (65, 99), (100, 100)
     uniform = edges[28:]
     assert uniform[0] == (30, 64)
     assert uniform[1] == (65, 99)
@@ -130,7 +128,6 @@ def test_per_ell_bin_is_delta():
     ells = np.arange(2, 50, dtype=float)
     edges = _make_bin_edges(2, 49, 30, 35)
     W, _ = _build_bin_matrix(ells, edges, "tophat")
-    # First bin (ℓ=2): row should be [1, 0, 0, ...]
     assert float(W[0, 0]) == 1.0
     assert float(jnp.sum(W[0, 1:])) == 0.0
 
@@ -170,7 +167,6 @@ def test_parameter_names(signal_model, fg_model):
 
 def test_n_spectra_3chan(signal_model):
     """3 channels → 6 unique cross-spectra."""
-    # (0,0), (0,1), (0,2), (1,1), (1,2), (2,2)
     assert signal_model.n_spectra == 6
 
 
@@ -197,7 +193,6 @@ def test_data_vector_positive(signal_model):
 
 def test_cmb_same_all_pairs(simple_instrument, cmb_spectra):
     """With zero foregrounds, all cross-spectra are identical (pure CMB)."""
-    # Use a foreground model with all amplitudes zero
     fg = GaussianForegroundModel()
     model = SignalModel(simple_instrument, fg, cmb_spectra,
                         ell_min=20, ell_max=200, delta_ell=35,
@@ -208,7 +203,6 @@ def test_cmb_same_all_pairs(simple_instrument, cmb_spectra):
     params = flatten_params(params_dict, model.parameter_names)
     mu = model.data_vector(params)
 
-    # Extract each spectrum and compare
     n_bins = model.n_bins
     first_spec = mu[:n_bins]
     for s in range(1, model.n_spectra):
@@ -236,7 +230,6 @@ def test_jacobian_r_nonzero(signal_model):
     J = signal_model.jacobian(params)
     r_idx = names.index("r")
     dmu_dr = J[:, r_idx]
-    # Tensor BB is nonzero, so derivative w.r.t. r should be nonzero
     assert jnp.any(jnp.abs(dmu_dr) > 1e-10)
 
 
@@ -255,19 +248,17 @@ def test_jacobian_r_same_all_pairs(signal_model):
 
 
 def test_jacobian_matches_finite_diff(signal_model):
-    """JAX Jacobian matches numerical central finite difference (cross-check)."""
+    """JAX Jacobian matches central finite differences for four parameters (rtol 1e-2)."""
     names = signal_model.parameter_names
     params = flatten_params(FIDUCIAL_DICT, names)
     J_auto = signal_model.jacobian(params)
 
-    # Numerical finite difference for a few parameters
     eps = 1e-5
     for p_idx in [0, 1, 2, 4]:  # r, A_lens, A_dust, A_sync
         params_p = params.at[p_idx].add(eps)
         params_m = params.at[p_idx].add(-eps)
         dmu_fd = (signal_model.data_vector(params_p)
                   - signal_model.data_vector(params_m)) / (2 * eps)
-        # Use generous tolerance: finite diff is approximate
         assert jnp.allclose(J_auto[:, p_idx], dmu_fd, rtol=1e-2, atol=1e-10), \
             f"Jacobian mismatch for param {names[p_idx]}"
 
@@ -289,7 +280,7 @@ def test_spectrum_slice(signal_model):
 
 @pytest.fixture(scope="module")
 def null_signal_model(simple_instrument, cmb_spectra):
-    """SignalModel with NullForegroundModel (post-CompSep-style use)."""
+    """SignalModel with NullForegroundModel, as for component-separated maps."""
     return SignalModel(
         simple_instrument, NullForegroundModel(), cmb_spectra,
         ell_min=20, ell_max=200, delta_ell=35,
@@ -304,10 +295,9 @@ def test_null_model_parameter_names(null_signal_model):
 
 def test_null_model_fg_contribution_zero(null_signal_model,
                                          simple_instrument, cmb_spectra):
-    """Data vector equals the CMB-only binned bandpower (foregrounds are zero)."""
+    """All cross-spectra are identical: only the CMB enters the data vector."""
     params = jnp.array([0.01, 1.0])  # r, A_lens
     mu = null_signal_model.data_vector(params)
-    # CMB-only bandpower: all cross-spectra must be identical
     n_bins = null_signal_model.n_bins
     ref = mu[:n_bins]
     for s in range(1, null_signal_model.n_spectra):
@@ -318,7 +308,6 @@ def test_null_model_fg_contribution_zero(null_signal_model,
 # Residual template (A_res) plumbing
 # -----------------------------------------------------------------------
 
-# Flat residual template, distinctive amplitude so it's easy to see.
 RESIDUAL_TEMPLATE_AMPLITUDE = 1e-4     # uK^2
 
 
@@ -333,11 +322,7 @@ def residual_template():
 @pytest.fixture(scope="module")
 def signal_model_with_template(simple_instrument, fg_model, cmb_spectra,
                                residual_template):
-    """SignalModel with a residual template carried by the foreground model.
-
-    The residual now lives in a ResidualTemplateForegroundModel; composing
-    it with the Gaussian FG model keeps A_res as the trailing parameter.
-    """
+    """SignalModel with Gaussian foregrounds plus a residual template (A_res last)."""
     ells, cl = residual_template
     fg = CompositeForegroundModel(
         [fg_model, ResidualTemplateForegroundModel(cl, ells)])
@@ -364,18 +349,12 @@ def test_a_res_appended_to_parameter_names(signal_model_with_template,
 
 
 def test_fg_params_from_includes_a_res(signal_model_with_template, fg_model):
-    """fg_params_from returns the whole fg block, now including A_res.
-
-    A_res is a genuine foreground parameter (the residual-template
-    amplitude carried by the composite FG model), so it is the trailing
-    entry of the block passed to foreground_model.cl_bb.
-    """
+    """fg_params_from returns the whole foreground block, with A_res last."""
     names = signal_model_with_template.parameter_names
     params = _fiducial_with_a_res(names, 1.0)
     fg = signal_model_with_template.fg_params_from(params)
-    # 9 Gaussian params + 1 A_res.
     assert fg.shape == (len(fg_model.parameter_names) + 1,)
-    assert float(fg[-1]) == 1.0  # trailing entry is A_res
+    assert float(fg[-1]) == 1.0
 
 
 def test_a_res_zero_matches_no_template(signal_model, signal_model_with_template):
@@ -402,11 +381,9 @@ def test_a_res_affects_only_auto_spectra(signal_model_with_template):
     for idx, (i_ch, j_ch) in enumerate(signal_model_with_template.freq_pairs):
         block = delta[idx * n_bins:(idx + 1) * n_bins]
         if i_ch == j_ch:
-            # Auto: template was added. Shape matches the flat amplitude.
             expected = RESIDUAL_TEMPLATE_AMPLITUDE * jnp.ones(n_bins)
             assert jnp.allclose(block, expected, rtol=1e-8)
         else:
-            # Cross: residual absent, block should not have moved.
             assert jnp.allclose(block, 0.0, atol=1e-14)
 
 
@@ -442,12 +419,7 @@ def test_deprecated_residual_template_kwarg_warns(
 
 def test_deprecated_residual_template_kwarg_matches_model(
         simple_instrument, fg_model, cmb_spectra, residual_template):
-    """The deprecated kwarg is bit-identical to the FG-model path.
-
-    SignalModel(residual_template_cl=...) routes through
-    CompositeForegroundModel([fg_model, ResidualTemplateForegroundModel(...)]),
-    so the parameter vector and data vector must match the explicit model.
-    """
+    """residual_template_cl= equals composing a ResidualTemplateForegroundModel (rtol 1e-12)."""
     ells, cl = residual_template
     with pytest.warns(DeprecationWarning):
         sm_kwarg = SignalModel(
@@ -470,7 +442,7 @@ def test_deprecated_residual_template_kwarg_matches_model(
 
 def test_deprecated_residual_template_requires_ells(
         simple_instrument, fg_model, cmb_spectra):
-    """cl without ells still errors loudly through the deprecation shim."""
+    """residual_template_cl without residual_template_ells raises."""
     cl = np.full(100, 1e-4)
     with pytest.raises(ValueError, match="residual_template_ells"):
         SignalModel(
@@ -482,12 +454,10 @@ def test_deprecated_residual_template_requires_ells(
 
 def test_delensed_bb_range_must_cover_signal_model(
         simple_instrument, fg_model, cmb_spectra):
-    """delensed_bb_ells that does not span [ell_min, ell_max] must raise.
+    """delensed_bb_ells that does not span [ell_min, ell_max] raises.
 
-    Pre-fix this silently zero-extrapolated, nulling the reionization
-    bump or the high-ell tail where sigma(r) is most sensitive.
+    Zero-extrapolation would null the reionization bump or the high-ell tail.
     """
-    # Input covers ell=20..200 but SignalModel wants ell=2..200.
     ells_in = np.arange(20, 201, dtype=float)
     cl_in = np.full_like(ells_in, 1e-6)
     with pytest.raises(ValueError, match="must cover the SignalModel ell range"):
@@ -499,7 +469,7 @@ def test_delensed_bb_range_must_cover_signal_model(
 
 
 def test_delensed_bb_requires_ells(simple_instrument, fg_model, cmb_spectra):
-    """Passing delensed_bb without delensed_bb_ells should error loudly."""
+    """delensed_bb without delensed_bb_ells raises."""
     cl = np.full(200, 1e-6)
     with pytest.raises(ValueError, match="delensed_bb_ells"):
         SignalModel(
@@ -539,7 +509,6 @@ def test_measured_bpwf_basic(simple_instrument, fg_model, cmb_spectra):
     assert sm.bin_edges is None
     assert sm.n_bins == 3
     assert sm.bin_matrix.shape == (3, ells_in.size)
-    # Bin centres reflect the supplied Gaussian centres to within the grid step.
     for c_target, c_actual in zip(centers, sm.bin_centers, strict=True):
         assert abs(float(c_actual) - c_target) < 1.0
 
@@ -594,15 +563,12 @@ def test_measured_bpwf_shape_validation(simple_instrument, fg_model, cmb_spectra
 
 def test_measured_bpwf_normalization_preserved(simple_instrument, fg_model,
                                                 cmb_spectra):
-    """User-supplied BPWFs are NOT auto-normalised (rows do not get
-    forced to sum to 1).
+    """User-supplied BPWFs are used as given: rows summing to 2 stay at 2.
 
-    BICEP/Keck-style pipelines release windows already-normalised so
-    that <C_b> = Σ W_bℓ C_ℓ matches the bandpower estimator. Forcing
-    row-sum=1 would corrupt that calibration.
+    Released windows satisfy <C_b> = Σ_ℓ W_bℓ C_ℓ for the pipeline's own
+    calibration, which forcing unit row sums would change.
     """
     ells_in = np.arange(20, 201, dtype=float)
-    # Two Gaussian BPWFs scaled by 2 so the rows sum to 2, not 1.
     rows = _gaussian_bpwf([60.0, 120.0], [15.0, 15.0], ells_in)
     W = 2.0 * rows
 
@@ -618,8 +584,7 @@ def test_measured_bpwf_normalization_preserved(simple_instrument, fg_model,
 
 def test_measured_bpwf_data_vector_matches_W_at_Cl(
         simple_instrument, cmb_spectra):
-    """With NullForegroundModel + Gaussian BPWFs, data_vector reproduces
-    W @ C_ℓ^CMB exactly on every cross-spectrum (CMB is freq-independent)."""
+    """Without foregrounds, every cross-spectrum equals W @ C_ℓ^CMB (rtol 1e-8)."""
     ell_min, ell_max = 20, 200
     ells_in = np.arange(ell_min, ell_max + 1, dtype=float)
     W = _gaussian_bpwf([50.0, 100.0, 150.0], [12.0, 12.0, 12.0], ells_in)
@@ -629,15 +594,13 @@ def test_measured_bpwf_data_vector_matches_W_at_Cl(
         ell_min=ell_min, ell_max=ell_max,
         bandpower_window=W, bandpower_window_ells=ells_in,
     )
-    params = jnp.array([0.01, 1.0])  # r, A_lens (no foreground params)
+    params = jnp.array([0.01, 1.0])  # r, A_lens
     mu = sm.data_vector(params)
 
-    # All cross-spectra must be identical (pure CMB).
     n_bins = sm.n_bins
     ref = mu[:n_bins]
     for s in range(1, sm.n_spectra):
         assert jnp.allclose(ref, mu[s * n_bins:(s + 1) * n_bins], rtol=1e-8)
-    # And the reference matches W @ C_ℓ^BB on the SignalModel ell grid.
     cl = cmb_spectra.cl_bb(sm.ells, 0.01, 1.0)
     expected = jnp.asarray(W) @ cl
     assert jnp.allclose(ref, expected, rtol=1e-8)
@@ -668,7 +631,7 @@ def test_measured_bpwf_per_ell_identity_matches_default(
 
 
 def test_measured_bpwf_jacobian_shape(simple_instrument, fg_model, cmb_spectra):
-    """Jacobian of a BPWF SignalModel has shape (n_data, n_params)."""
+    """Jacobian with a BPWF has shape (n_data, n_params) and a nonzero r column."""
     ells_in = np.arange(20, 201, dtype=float)
     W = _gaussian_bpwf([60.0, 120.0], [15.0, 15.0], ells_in)
     sm = SignalModel(
@@ -679,25 +642,18 @@ def test_measured_bpwf_jacobian_shape(simple_instrument, fg_model, cmb_spectra):
     params = flatten_params(FIDUCIAL_DICT, sm.parameter_names)
     J = sm.jacobian(params)
     assert J.shape == (sm.n_data, sm.n_params)
-    # ∂μ/∂r is nonzero (tensor BB contributes through W).
     r_idx = sm.parameter_names.index("r")
     assert jnp.any(jnp.abs(J[:, r_idx]) > 1e-12)
 
 
 # -----------------------------------------------------------------------
-# Per-spectrum BPWFs (Phase 2)
+# Per-spectrum BPWFs
 # -----------------------------------------------------------------------
 
 def _per_spec_bpwf_dict(freq_pairs, ells, scale=None):
-    """Build a {(i,j): W} dict of distinct Gaussian BPWFs per pair.
-
-    ``scale`` lets a caller bias different pairs by a known multiplier
-    so tests can detect that the per-pair window was actually used.
-    """
+    """{(i, j): W} dict of distinct Gaussian BPWFs, pair s multiplied by scale[s]."""
     out = {}
     for s, (i, j) in enumerate(freq_pairs):
-        # Slightly different center / width per pair to make the rows
-        # distinguishable.
         centers = [40.0 + 5.0 * s, 100.0 + 3.0 * s]
         sigmas = [12.0 + 0.5 * s, 12.0 + 0.5 * s]
         rows = _gaussian_bpwf(centers, sigmas, ells)
@@ -708,7 +664,7 @@ def _per_spec_bpwf_dict(freq_pairs, ells, scale=None):
 
 
 def test_per_spectrum_bpwf_basic(simple_instrument, fg_model, cmb_spectra):
-    """Dict input populates the 3-D tensor and the per-spectrum flags."""
+    """Dict input sets the 3-D tensor and flags; the accessor takes (i, j) or (j, i)."""
     ells_in = np.arange(20, 201, dtype=float)
     sm_probe = SignalModel(   # only used to read freq_pairs
         simple_instrument, fg_model, cmb_spectra,
@@ -724,7 +680,6 @@ def test_per_spectrum_bpwf_basic(simple_instrument, fg_model, cmb_spectra):
     assert sm.is_per_spectrum_bpwf
     assert sm.bin_matrix_per_spectrum.shape == (
         len(sm.freq_pairs), 2, ells_in.size)
-    # Per-pair accessor returns the right slice with canonicalisation.
     for s, (i, j) in enumerate(sm.freq_pairs):
         np.testing.assert_allclose(
             np.asarray(sm.bandpower_window_for(i, j)),
@@ -759,7 +714,6 @@ def test_per_spectrum_key_canonicalisation(simple_instrument, fg_model,
                            delta_ell=35, ell_per_bin_below=30)
     ells_in = np.arange(20, 201, dtype=float)
     canonical = _per_spec_bpwf_dict(sm_probe.freq_pairs, ells_in)
-    # Flip every (i, j) with i != j to (j, i) ordering.
     swapped = {(j, i) if i != j else (i, j): W
                for (i, j), W in canonical.items()}
     sm_a = SignalModel(simple_instrument, fg_model, cmb_spectra,
@@ -777,7 +731,7 @@ def test_per_spectrum_key_canonicalisation(simple_instrument, fg_model,
 
 def test_per_spectrum_validation_errors(simple_instrument, fg_model,
                                          cmb_spectra):
-    """Missing / extra / malformed dict entries fail loudly."""
+    """Missing, extra and malformed dict entries raise."""
     sm_probe = SignalModel(simple_instrument, fg_model, cmb_spectra,
                            ell_min=20, ell_max=200,
                            delta_ell=35, ell_per_bin_below=30)
@@ -817,7 +771,6 @@ def test_per_spectrum_inconsistent_n_bins(simple_instrument, fg_model,
                            delta_ell=35, ell_per_bin_below=30)
     ells_in = np.arange(20, 201, dtype=float)
     base = _per_spec_bpwf_dict(sm_probe.freq_pairs, ells_in)
-    # Replace the first pair's BPWF with a 3-bin version.
     pair0 = sm_probe.freq_pairs[0]
     base[pair0] = _gaussian_bpwf([40.0, 100.0, 160.0],
                                   [12.0, 12.0, 12.0], ells_in)
@@ -830,15 +783,11 @@ def test_per_spectrum_inconsistent_n_bins(simple_instrument, fg_model,
 
 def test_per_spectrum_data_vector_differentiates_pairs(
         simple_instrument, cmb_spectra):
-    """Distinct per-pair BPWFs produce distinct bandpowers per pair.
+    """Each pair's bandpowers use that pair's BPWF.
 
-    With NullForegroundModel + identical CMB across pairs, the only
-    thing varying across the data vector is the per-pair BPWF; if the
-    SignalModel ignored ``s`` and applied a shared W, all pairs would
-    still come out identical. They must not. We use a single base
-    Gaussian shape and a per-pair scale factor, which makes the
-    bandpowers in pair s simply ``scales[s]`` times the bandpowers in
-    pair 0 -- a quantitative check that the right window was applied.
+    Without foregrounds the CMB is common to all pairs, so windows
+    ``scales[s] * W`` must give bandpowers proportional to ``scales[s]``
+    (rtol 1e-10).
     """
     sm_probe = SignalModel(simple_instrument, NullForegroundModel(),
                            cmb_spectra, ell_min=20, ell_max=200,
@@ -864,11 +813,7 @@ def test_per_spectrum_data_vector_differentiates_pairs(
 
 def test_per_spectrum_identical_rows_matches_shared(
         simple_instrument, fg_model, cmb_spectra):
-    """A per-spectrum dict with all rows equal reproduces the shared path.
-
-    Both the public data vector and the underlying 3-D tensor must match
-    a Phase 1 shared-BPWF SignalModel built from the same window.
-    """
+    """A per-spectrum dict of one common W gives the shared-W data vector (rtol 1e-10)."""
     ells_in = np.arange(20, 201, dtype=float)
     W = _gaussian_bpwf([55.0, 110.0], [15.0, 15.0], ells_in)
     sm_shared = SignalModel(

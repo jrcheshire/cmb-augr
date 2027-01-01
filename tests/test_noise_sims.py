@@ -1,4 +1,4 @@
-"""Stage-1 gate for augr.noise_sims: normalization, CRN scaling, differentiability."""
+"""Tests of augr.noise_sims: normalization, common-random-number scaling, gradients."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ OMEGA_PIX = 4.0 * np.pi / NPIX
 
 
 def _anisotropic_hits(seed: int = 0) -> np.ndarray:
-    """Smooth-ish positive hit map with real spatial variation."""
+    """Positive hit map, uniform random in [1, 1.8)."""
     rng = np.random.default_rng(seed)
     return (1.0 + 0.8 * rng.random(NPIX)).astype(np.float64)
 

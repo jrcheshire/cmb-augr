@@ -127,8 +127,8 @@ def test_mixed_global_and_localized_bands_run_under_jit(name):
 @pytest.mark.slow
 @pytest.mark.parametrize("n_band", [4, 8])
 def test_predicted_cmb_loss_matches_a_simulation(n_band):
-    """The fraction of CMB removed by chance, ``(n_band - 1) / modes``, which sets the
-    warning, against the measured ``1 - <cleaned x CMB> / <CMB x CMB>``."""
+    """The predicted chance loss of CMB, ``(n_band - 1) / modes``, which sets the warning,
+    matches the simulated ``1 - <cleaned x CMB> / <CMB x CMB>`` to 25%."""
     nside, lmax, fwhm = 32, 48, 1800.0
     bands = cosine_needlet_bands(lmax, default_needlet_peaks(lmax))
     rng = np.random.default_rng(1)
@@ -150,7 +150,7 @@ def test_predicted_cmb_loss_matches_a_simulation(n_band):
         )
         w = _localized_weights(beta, fwhm, lmax=lmax, nside=nside, n_iter=3, ridge=1e-10,
                                active=jnp.ones((len(bands), n_band)))
-        # cleaned - CMB, needlet band by needlet band, against the CMB
+        # cleaned - CMB in each needlet band
         err = jnp.sum(w * (beta - beta_c), axis=1)
         lost.append(-jnp.mean(err * beta_c[:, 0], axis=1) / jnp.mean(beta_c[:, 0] ** 2, axis=1))
     lost = np.mean(lost, axis=0)

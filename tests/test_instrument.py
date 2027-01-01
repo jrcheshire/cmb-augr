@@ -30,7 +30,7 @@ def _channel(**kw):
 
 
 def test_channel_defaults_monochromatic():
-    """New fields default to the monochromatic (band-center) limit."""
+    """A Channel is monochromatic by default: zero bandwidth, no bandpass."""
     ch = _channel()
     assert ch.fractional_bandwidth == 0.0
     assert ch.bandpass is None
@@ -59,12 +59,9 @@ def test_channel_bandpass_explicit_profile_wins():
 # -----------------------------------------------------------------------
 
 def test_efficiency_default_matches_l2():
-    """Empty-arg ``ScalarEfficiency()`` must match the public ``L2_EFFICIENCY``
-    preset, so a ``Channel`` constructed without explicit ``efficiency=``
-    silently picks up the documented L2 baseline rather than a different,
-    looser set of factors."""
+    """``ScalarEfficiency()``, the Channel default, equals ``L2_EFFICIENCY``."""
     eff = ScalarEfficiency()
-    expected = 0.85 * 0.85 * 0.90 * 0.97 * 0.95   # L2 preset, eta_total = 0.711
+    expected = 0.85 * 0.85 * 0.90 * 0.97 * 0.95   # 0.599
     assert abs(eff.total - expected) < 1e-6
     assert eff == L2_EFFICIENCY
 
@@ -102,19 +99,13 @@ def test_instrument_frozen():
 
 
 # -----------------------------------------------------------------------
-# White noise power — hand calculation
+# White noise power
 # -----------------------------------------------------------------------
 
 def test_white_noise_hand_calc():
-    """Verify w⁻¹ against an explicit hand calculation.
+    """w⁻¹ = (√2 NET)² 4π f_sky / (N_det η t_obs), here 1.003e-5 μK² sr.
 
-    Setup: NET_det = 300 μK√s, N_det = 1000, f_sky = 0.7,
-           mission = 5 yr, η_total = 1.0 (perfect efficiency).
-
-    w⁻¹ = (300 × √2)² × 4π × 0.7 / (1000 × 1.0 × 5 × 31557600)
-         = 180000 × 8.7964 / 1.57788e11
-         = 1.583e6 / 1.57788e11
-         = 1.003e-5 μK² sr
+    NET = 300 μK√s per detector, N_det = 1000, f_sky = 0.7, 5 yr, η = 1.
     """
     eff = ScalarEfficiency(1.0, 1.0, 1.0, 1.0, 1.0)
     ch = Channel(nu_ghz=150.0, n_detectors=1000,
@@ -122,9 +113,8 @@ def test_white_noise_hand_calc():
                  efficiency=eff)
     w_inv = float(white_noise_power(ch, mission_years=5.0, f_sky=0.7))
 
-    # Hand calculation
     t_obs = 5.0 * SECONDS_PER_YEAR
-    net_pol_sq = (300.0 * np.sqrt(2)) ** 2  # 180000
+    net_pol_sq = (300.0 * np.sqrt(2)) ** 2
     omega = 4.0 * np.pi * 0.7
     expected = net_pol_sq * omega / (1000 * 1.0 * t_obs)
 
@@ -186,15 +176,14 @@ def test_beam_bl_wider_beam_more_suppression():
 
 
 def test_beam_sigma_value():
-    """Check σ_beam for a 30 arcmin FWHM beam.
-    σ = 30' × (π/10800) / √(8 ln 2) = 8.727e-3 / 2.3548 = 3.706e-3 rad."""
+    """σ_beam = FWHM / √(8 ln 2) is 3.706e-3 rad for a 30 arcmin FWHM."""
     fwhm_rad = 30.0 * float(ARCMIN_TO_RAD)
     sigma = fwhm_rad / np.sqrt(8.0 * np.log(2.0))
     assert abs(sigma - 3.706e-3) < 1e-5
 
 
 def test_beam_bl_p1_byte_identical_to_gaussian():
-    """p=1 reproduces the plain Gaussian beam exactly (the back-compat default)."""
+    """p=1 is the default and is bit-identical to omitting p."""
     ells = jnp.arange(0, 600, dtype=float)
     np.testing.assert_array_equal(
         np.asarray(beam_bl(ells, fwhm_arcmin=20.0)),
@@ -233,15 +222,11 @@ def test_beam_bl_grad_in_fwhm_finite():
 
 
 def test_deconvolve_noise_bb_roundtrip():
-    """Deconvolving beam-convolved noise should recover the input noise.
-
-    The map-level auto-spectrum of a beam-smoothed noise realization is
-    N_l^map = N_l^instr × B_l^2, so deconvolution divides by B_l^2.
-    """
+    """Deconvolving N_l B_l^2 recovers N_l (rtol 1e-10)."""
     ells = jnp.arange(2, 300, dtype=float)
     n_raw = jnp.full_like(ells, 1e-6)
     fwhm = 30.0
-    n_conv = n_raw * beam_bl(ells, fwhm) ** 2      # anafast of beam-smoothed map
+    n_conv = n_raw * beam_bl(ells, fwhm) ** 2
     n_back = deconvolve_noise_bb(n_conv, ells, fwhm)
     np.testing.assert_allclose(np.asarray(n_back), np.asarray(n_raw), rtol=1e-10)
 
@@ -283,16 +268,13 @@ def test_noise_nl_1f_raises_low_ell():
                  knee_ell=50.0, alpha_knee=2.0, efficiency=eff)
     ells = jnp.array([5.0, 100.0])
     nl = noise_nl(ch, ells, mission_years=5.0, f_sky=0.7)
-    # At ℓ=5 with knee=50, 1/f factor = 1 + (50/5)^2 = 101
-    # At ℓ=100, 1/f factor = 1 + (50/100)^2 = 1.25
-    # With 1' beam, beam suppression is negligible at these ℓ
-    # So N_5 / N_100 ≈ 101 / 1.25 ≈ 80.8
+    # Expected (1 + (50/5)^2) / (1 + (50/100)^2) = 80.8; a 1' beam is negligible here.
     ratio = float(nl[0]) / float(nl[1])
-    assert ratio > 50.0  # conservative check
+    assert ratio > 50.0
 
 
 def test_noise_nl_1f_factor_value():
-    """Check exact 1/f factor at a specific ℓ."""
+    """The 1/f factor 1 + (knee/ℓ)^α is 4 at ℓ=10 for knee=30, α=1."""
     eff = ScalarEfficiency(1.0, 1.0, 1.0, 1.0, 1.0)
     ch_white = Channel(nu_ghz=150.0, n_detectors=1000,
                        net_per_detector=300.0, beam_fwhm_arcmin=30.0,
@@ -303,7 +285,6 @@ def test_noise_nl_1f_factor_value():
     ells = jnp.array([10.0])
     nl_white = noise_nl(ch_white, ells, 5.0, 0.7)
     nl_1f = noise_nl(ch_1f, ells, 5.0, 0.7)
-    # 1/f factor at ℓ=10 with knee=30, α=1: 1 + (30/10)^1 = 4.0
     ratio = float(nl_1f[0]) / float(nl_white[0])
     assert abs(ratio - 4.0) < 1e-4
 
