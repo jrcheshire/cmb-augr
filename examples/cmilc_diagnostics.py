@@ -12,8 +12,8 @@ The per-band ``cMILC ÷ NILC`` residual ratio shows *which* ℓ-scales (and, by 
 ``--moments cmilc06`` vs ``cmilc08``, which moments) drive the surviving foreground.
 
 Usage:
-    pixi run python scripts/cmilc_diagnostics.py --fg-model d10s5 --nside 64
-    pixi run python scripts/cmilc_diagnostics.py --fg-model d10s5 --moments cmilc06
+    pixi run python examples/cmilc_diagnostics.py --fg-model d10s5 --nside 64
+    pixi run python examples/cmilc_diagnostics.py --fg-model d10s5 --moments cmilc06
 """
 
 from __future__ import annotations

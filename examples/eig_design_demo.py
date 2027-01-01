@@ -18,7 +18,7 @@ have no cost term, so they are held fixed: optimizing them is the runaway the bu
 *not* fix). Tiny (nside=16, CMB-only, no PySM) so it runs on a laptop CPU in a few
 minutes; pass ``--backend jht`` to run the transforms on a GPU.
 
-Run:  pixi run python scripts/eig_design_demo.py
+Run:  pixi run python examples/eig_design_demo.py
 """
 
 from __future__ import annotations

@@ -16,7 +16,7 @@ This is the estimator-level check behind the gated tests in
 covariance, instrument sweep) lands separately.
 
 Usage:
-    pixi run python scripts/masking_diagnostics.py --nside 256 --f-sky 0.6 --nsims 4
+    pixi run python examples/masking_diagnostics.py --nside 256 --f-sky 0.6 --nsims 4
 """
 
 from __future__ import annotations

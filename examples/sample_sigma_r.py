@@ -14,7 +14,7 @@ construction). Requires the ``[sampling]`` extra (blackjax).
 
 Example::
 
-    pixi run python scripts/sample_sigma_r.py --ell-min 2 --ell-max 200 --f-sky 0.6
+    pixi run python examples/sample_sigma_r.py --ell-min 2 --ell-max 200 --f-sky 0.6
 
 Pass ``--init-from-mle`` to locate the mode by L-BFGS multistart and start the
 chains in a small dither cloud around it (a more robust init than the ~1σ Fisher

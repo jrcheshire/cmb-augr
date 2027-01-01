@@ -342,7 +342,7 @@ def cutsky_mc_bandpowers(cleaned: CleanedSky, config: ForecastConfig):
     (:func:`augr.spectrum_stages.mc_cutsky_bandpowers`), and selects the
     residual-foreground template. Returns ``(mc, template_ells, template_cl)``, so
     both the Gaussian-Fisher tail (:func:`forecast_cleaned_cutsky_mc`) and the
-    Bayesian HL tail (``scripts/cutsky_hl_headline.py`` via
+    Bayesian HL tail (``examples/cutsky_hl_headline.py`` via
     :func:`augr.likelihood.hl_forecast_from_cutsky_mc`) consume one identical
     ensemble + template.
     """

@@ -1,6 +1,6 @@
 """cutsky_hl_headline.py — honest non-Gaussian σ(r) for the cut-sky map-based forecast.
 
-The Bayesian companion to ``scripts/cutsky_headline.py``: take the *same* cut-sky
+The Bayesian companion to ``examples/cutsky_headline.py``: take the *same* cut-sky
 masked-Wiener Monte-Carlo ensemble (one spin-2 Q/U clean + three masked-Wiener solves
 per sim) and, instead of reading σ(r) off a Gaussian-Fisher on the MC covariance, feed
 the ensemble into augr's inference layer to get the **Hamimeche-Lewis posterior σ(r)** —
@@ -18,7 +18,7 @@ The MC ensemble is the cost driver; it needs the ``[compsep]`` extra (ducc0; pys
 profile paths. Use ``--workers`` once the cleaner is picklable, else run serial.
 
 Usage:
-    pixi run python scripts/cutsky_hl_headline.py --nside 64 --f-sky 0.6 --nsims-cov 80 --fg-model d1s1
+    pixi run python examples/cutsky_hl_headline.py --nside 64 --f-sky 0.6 --nsims-cov 80 --fg-model d1s1
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ from augr.pipeline import (
     cutsky_mc_bandpowers,
 )
 
-# Same illustrative wide-band configuration as scripts/cutsky_headline.py so the two
+# Same illustrative wide-band configuration as examples/cutsky_headline.py so the two
 # headlines are directly comparable (LiteBIRD-PTEP-ish; not a study design).
 FREQS = (30.0, 44.0, 95.0, 150.0, 280.0)
 BEAMS = (72.0, 52.0, 28.0, 20.0, 12.0)  # arcmin

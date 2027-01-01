@@ -13,7 +13,7 @@ bias Delta r from the Fisher wiring. The band list / beams here are illustrative
 the aperture sweep that turns these into D_min is the JPL-side Stage-6 driver.
 
 Usage:
-    pixi run python scripts/nilc_diagnostics.py --fg-model d1s1 --out nilc_diag.png
+    pixi run python examples/nilc_diagnostics.py --fg-model d1s1 --out nilc_diag.png
 """
 
 from __future__ import annotations

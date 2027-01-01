@@ -13,7 +13,7 @@ things the cut-sky HL bridge (:mod:`augr.likelihood.from_cutsky`) delivers:
   the :func:`augr.likelihood.bandpower_ks` verdict that *decides* which likelihood to
   headline.
 
-Run:  pixi run python scripts/plot_cutsky_hl_demo.py --out cutsky_hl_demo.png
+Run:  pixi run python examples/plot_cutsky_hl_demo.py --out cutsky_hl_demo.png
 """
 
 from __future__ import annotations

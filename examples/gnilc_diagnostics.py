@@ -13,7 +13,7 @@ selects the foreground subspace and the template decouples in shape (see
 ``augr.gnilc`` module docstring).
 
 Usage:
-    pixi run python scripts/gnilc_diagnostics.py --fg-model d1s1 --nside 64
+    pixi run python examples/gnilc_diagnostics.py --fg-model d1s1 --nside 64
 """
 
 from __future__ import annotations
