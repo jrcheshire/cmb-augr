@@ -120,7 +120,7 @@ def test_against_numpy_reference(case):
 # MATLAB output is in [0, 360); these have been wrapped to [-180, 180) to
 # match the JAX port's convention). Generated 2026-04-27 via:
 #
-#   matlab -batch "addpath(genpath('/Users/jamie/bicepkeck/bk_analysis/pipeline/util'));
+#   matlab -batch "addpath(genpath('<bk_analysis>/pipeline/util'));
 #                  for case = _SPOT_CASES: chi2alpha(...)"
 _MATLAB_ALPHA = [
     -84.274894826624,   # 275.725105173376 wrapped

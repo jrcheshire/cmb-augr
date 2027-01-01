@@ -18,9 +18,8 @@ brightness, distinct from the polarized C_ℓ foreground amplitudes):
 - **Region** — Planck HFI galactic-plane mask, GAL070 column (f_sky 0.7005),
   matching the probe-study fiducial f_sky = 0.7.
 
-The GNILC Temperature + Spectral-Index maps are NOT shipped with the study;
-fetch them once from the Planck Legacy Archive (see ``--help`` for URLs) and
-pass their paths.
+None of the maps ship with augr; fetch them once from the Planck Legacy Archive
+and pass their paths.
 
 Usage:
     pixi run python scripts/calibrate_galactic_loading.py \\
@@ -39,18 +38,11 @@ import healpy as hp
 import numpy as np
 from astropy.io import fits
 
-# Verified local paths (see the map-inspection in the issue-#43 work).
-DEF_TAU = (
-    "/Users/jamie/spherex/SPHEREx-L4-Cosmology-Pipeline/data/dustmaps/planck/"
-    "COM_CompMap_Dust-GNILC-Model-Opacity_2048_R2.01.fits"
-)
-DEF_SYNC = (
-    "/Users/jamie/spherex/astrophysical_templates/cache/"
-    "COM_CompMap_Synchrotron-commander_0256_R2.00.fits"
-)
-DEF_MASK = "/Users/jamie/Downloads/HFI_Mask_GalPlane-apo0_2048_R2.00.fits"
-# PLA (must be downloaded once):
+# File names in the working directory; download each once from the PLA:
 #   https://pla.esac.esa.int/pla/aio/product-action?MAP.MAP_ID=<filename>
+DEF_TAU = "COM_CompMap_Dust-GNILC-Model-Opacity_2048_R2.01.fits"
+DEF_SYNC = "COM_CompMap_Synchrotron-commander_0256_R2.00.fits"
+DEF_MASK = "HFI_Mask_GalPlane-apo0_2048_R2.00.fits"
 DEF_TDUST = "COM_CompMap_Dust-GNILC-Model-Temperature_2048_R2.01.fits"
 DEF_BETA = "COM_CompMap_Dust-GNILC-Model-Spectral-Index_2048_R2.01.fits"
 

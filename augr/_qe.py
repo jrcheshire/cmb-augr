@@ -12,7 +12,7 @@ plancklens/utils_spin.py:106-114; this is load-bearing for the
 nhl GG_N0 = 0.5*R_sutv + 0.5*(-1)^(to+so)*R_msmtuv combination
 that recovers the spin-lowering branch of the lensing source action.
 
-References (plancklens commit at /Users/jamie/cmb/plancklens):
+References (plancklens source):
     plancklens/utils_qe.py    -- qeleg, qe, qe_simplify, qe_proj
     plancklens/qresp.py       -- get_qes, get_resp_legs, get_covresp
     plancklens/utils_spin.py  -- get_spin_raise, get_spin_lower, spin_cls
