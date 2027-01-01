@@ -618,9 +618,10 @@ def test_purity_null_multimask():
 def test_fidelity_recovers_input_bb():
     """The transfer + leakage debias recovers the input BB of an E + B sky in the mean.
 
-    F_b comes from 1000 B-only sims, the leakage from 1000 E-only ones, and the recovery from
-    1000 others. One sim scatters by 40% in the lowest bin, so the ratio there is known to
-    1.8%; the noise is negligible. F_b absorbs the beam B_ℓ² and the Wiener gain. Gate 8%.
+    F_b comes from 1000 noiseless B-only sims, the leakage from 1000 noiseless E-only ones, as
+    in ``mc_cutsky_bandpowers``, and the recovery from 1000 others with noise, whose own power is
+    subtracted. F_b absorbs the beam B_ℓ² and the Wiener gain. The sampling error is 1.8% in the
+    lowest bin (one sim scatters by 40%) and 0.3% in the highest. Gates: 8%, and 2% above it.
     """
     nside, lmax, fwhm, r, n_sims = 32, 48, 180.0, 0.01, 1000
     npix, var_pix = hp.nside2npix(nside), 1e-5 / 16
@@ -644,12 +645,12 @@ def test_fidelity_recovers_input_bb():
         cl = mk.masked_wiener_bb_dense(qu, unit / var_pix, factor, nside=nside, lmax=lmax)
         return jax.vmap(lambda c: mk.bin_spectrum(c, bm, 2))(cl)
 
-    def run(draw, seed0):
+    def run(draw, seed0, noise_rms=0.0):
         """Binned estimates of ``n_sims`` skies, ``draw(seed) -> (alm_e, alm_b)``."""
         out = []
         for start in range(seed0, seed0 + n_sims, 50):
             e, b = zip(*[draw(s) for s in range(start, start + 50)], strict=True)
-            noise = np.random.default_rng(start).normal(0.0, np.sqrt(var_pix), (50, 2, npix))
+            noise = np.random.default_rng(start).normal(0.0, noise_rms, (50, 2, npix))
             out.append(estimate(jnp.stack(e), jnp.stack(b), jnp.asarray(noise), factor))
         return jnp.concatenate(out)
 
@@ -660,11 +661,14 @@ def test_fidelity_recovers_input_bb():
     transfer = mk.transfer_function(run(b_only, 0), true_b)
     assert np.all(np.asarray(transfer) > 0) and np.all(np.asarray(transfer) < 1.2)
     leak = mk.leakage_template(run(e_only, 10_000))
-    both = run(lambda s: (e_only(s)[0], b_only(s)[1]), 20_000)
-    ratio = np.asarray(jnp.mean(mk.debias_bandpower(both, transfer, leak), axis=0) / true_b)
-    raw = np.asarray(jnp.mean(both, axis=0) / transfer / true_b)
-    print("recovered / input:", np.round(ratio, 3), "without the leakage term:", np.round(raw, 3))
-    assert np.all(np.abs(ratio - 1.0) < 0.08), ratio
+    rms = np.sqrt(var_pix)
+    both = run(lambda s: (e_only(s)[0], b_only(s)[1]), 20_000, rms)
+    noise = jnp.mean(run(lambda s: (zero, zero), 30_000, rms), axis=0)
+    recovered = jnp.mean(mk.debias_bandpower(both - noise, transfer, leak), axis=0)
+    ratio = np.asarray(recovered / true_b)
+    print("recovered / input:", np.round(ratio, 4))
+    assert abs(ratio[0] - 1.0) < 0.08, ratio
+    assert np.all(np.abs(ratio[1:] - 1.0) < 0.02), ratio
 
 
 @pytest.mark.slow
