@@ -1,74 +1,32 @@
-# falcons_validation
+# Crosslinking against Falcons.jl
 
-Validation of `augr.crosslinks` against
-[Falcons.jl](https://github.com/yusuke-takase/Falcons.jl) (Takase 2025,
-arXiv:2503.03176), and the literature trail backing the
-"plausibly novel" tag on the year-averaged closed form.
+Compares the year-averaged spin coefficients `h_k` of `augr.crosslinks` with the time-domain scan simulator
+[Falcons.jl](https://github.com/yusuke-takase/Falcons.jl) (Takase 2025, arXiv:2503.03176). The formula, its derivation
+and the results are in [derivation_and_lit_search.md](derivation_and_lit_search.md).
 
-This directory is the load-bearing evidence for two claims made in the
-package:
+| file | purpose |
+|---|---|
+| `validate_hk.jl`, `validate_hk_planck.jl` | run Falcons.jl for a LiteBIRD-like and a Planck-like scan; write FITS maps |
+| `compare_yearavg.py` | the closed form against the Falcons.jl maps, in rings of ecliptic latitude |
+| `mc_truth.py` | the closed form against random scan phases, without a time stream |
+| `compare_hk_to_envelope.py` | a simpler single-precession formula against the same maps; it does not agree, which is why the year average is needed |
+| `plot_hitmaps.py` | hit maps from Falcons.jl |
 
-  1. The closed-form `h_k(theta_ecl)` quadrature implemented in
-     `augr/crosslinks.py` reproduces the Falcons.jl ergodic-limit
-     result to within 0.008 (absolute) for k in {1, 2, 4} at
-     LiteBIRD-standard parameters, and matches the bulk at
-     Planck-extreme parameters with the pole-region disagreement
-     traced to non-ergodicity of the integer-minute Falcons preset.
-  2. The 1-D quadrature with the precession * spin Jacobian split
-     does not appear in the published CMB scan-strategy literature
-     surveyed (Wallis et al. 2017, McCallum et al. 2021, Takase 2025
-     thesis, Falcons.jl source, and the pseudo-Cl asymmetric-beam
-     stream).
+The Python scripts carry their own implementation of the formula. `tests/test_crosslinks.py` ties `augr.crosslinks` to
+the values found here.
 
-The lit-search write-up plus closed-form derivation lives in
-[`derivation_and_lit_search.md`](derivation_and_lit_search.md).
+## Running
 
-## Layout
-
-Python (analysis + comparison plots, run with the augr pixi env):
-
-  - `compare_hk_to_envelope.py`  — `h_k` from `augr.crosslinks` vs the
-    Falcons.jl FITS for k in {1, 2, 4}; emits `compare_h{k}.png` to
-    `data/falcons_validation/`.
-  - `compare_yearavg.py`  — bulk 1-D residual across `theta_ecl`;
-    emits `compare_yearavg_1D.png`.
-  - `mc_truth.py`  — independent Monte-Carlo realization of the
-    closed form, used as a fixed-time-series cross-check.
-  - `plot_hitmaps.py`  — Mollview plots of the LiteBIRD and
-    Planck-preset hit maps (envelope from `augr.hit_maps`).
-
-Julia (Falcons.jl driver, run with the local Julia project):
-
-  - `validate_hk.jl`         — Falcons.jl run at LiteBIRD-standard
-    parameters; writes `h{k}_litebird_nside128.fits` and
-    `hitmap_litebird_nside128.fits`.
-  - `validate_hk_planck.jl`  — same at Planck-default parameters.
-  - `Project.toml` / `Manifest.toml` — Julia environment lockfile
-    (Falcons.jl + deps).
-
-## Reproducing the validation outputs
-
-Outputs live in `data/falcons_validation/`. The PNGs and `metadata*.txt`
-are tracked; the regenerable FITS files (~27 MB) are gitignored.
+Julia (1.10 or later) is not part of the pixi environment.
 
 ```bash
-# 1. Generate the Falcons.jl reference FITS (Julia)
 cd scripts/falcons_validation
-julia --project=. validate_hk.jl
+julia --project=. -e 'using Pkg; Pkg.instantiate()'
+julia --project=. validate_hk.jl              # about 10 minutes
 julia --project=. validate_hk_planck.jl
-
-# 2. Compare augr.crosslinks against Falcons.jl, regenerate PNGs
 cd ../..
-pixi run python scripts/falcons_validation/compare_hk_to_envelope.py
 pixi run python scripts/falcons_validation/compare_yearavg.py
 pixi run python scripts/falcons_validation/plot_hitmaps.py
 ```
 
-Julia is not part of the pixi environment; install separately from
-[julialang.org](https://julialang.org/downloads/) (1.10+ recommended)
-and resolve the Julia env once with
-`julia --project=. -e 'using Pkg; Pkg.instantiate()'` from this
-directory before running the `.jl` scripts.
-
-The first FITS-generation step takes O(10) minutes per preset at
-nside=128. Subsequent comparison-plot regenerations take seconds.
+Outputs go to `data/falcons_validation/`. Figures and metadata are tracked; the FITS maps are not.

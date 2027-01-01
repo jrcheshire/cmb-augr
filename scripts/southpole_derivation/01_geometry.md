@@ -1,81 +1,31 @@
-# Stop 1 — South Pole geometry
+# 1. Geometry at the South Pole
 
-Goal: derive `α(boresight, deck) = const + deck` at lat = −90°, with no
-calculus.
+At latitude −90° the polarization angle of a detector on the sky changes only when the telescope rotates about its
+boresight. This is why `augr.crosslinks_southpole` needs a sum over deck angles and no integral.
 
-## Setting
+## Two facts
 
-MAPO is at lat ≈ −89.99°. We treat it as exactly −90° to leading order;
-the perturbative correction is bounded in Stop 5. The BICEP CMB field is
-RA ∈ [−60°, +60°], Dec ∈ [−73°, −38°]. The instrument runs fixed-elevation
-azimuth scans, with multiple deck angles between schedules.
+**Altitude is minus declination.** From `sin(alt) = sin(lat) sin(δ) + cos(lat) cos(δ) cos(HA)` with lat = −90°,
+`alt = −δ`. Sources move along circles of constant altitude. A scan at fixed elevation covers a strip of fixed
+declination, and the hour angle sets only the azimuth.
 
-## Two geometric facts
-
-### Fact 1 — `alt = −δ`
-
-From `sin(alt) = sin(φ) sin(δ) + cos(φ) cos(δ) cos(HA)` at φ = −90°, the
-`cos(φ)` term dies and we get `sin(alt) = −sin(δ)`, i.e. `alt = −δ`. A
-celestial object at fixed `(RA, Dec)` traces a horizontal diurnal circle
-in the local sky at constant altitude. Fixed-elevation scans therefore
-select fixed declination strips; HA only sets the azimuth at which the
-boresight reaches a given pixel, not the elevation.
-
-### Fact 2 — parallactic angle is frozen
-
-Parallactic angle is the angle, at a sky pixel, between the great circle
-from the pixel to the local zenith and the great circle from the pixel to
-the celestial north pole.
-
-At lat = −90° the local zenith *is* the south celestial pole. The great
-circle from any pixel to the zenith is the pixel's own meridian. The
-great circle from the pixel to the NCP is the same meridian, traversed in
-the opposite direction. Parallactic angle = 180° at every pixel, every
-time, independent of RA, HA, LST, azimuth, or season.
+**The parallactic angle is constant.** It is the angle at a pixel between the directions to the zenith and to the north
+celestial pole. At the South Pole the zenith is the south celestial pole, so both directions lie along the pixel's
+meridian and the angle is 180°, at every pixel and every time.
 
 ## Consequence
 
-The only instrument-side rotation of the polarization-sensitive axis on
-sky is the **telescope deck angle**. For the boresight (focal-plane radius
-`r = 0`), the polarization angle on sky reduces to
+For the boresight,
 
-    α(boresight, deck) = const + deck
+    α = const + deck
 
-with the constant absorbing the polarization fiducial (`χ`) and zero-point
-conventions. The BK pipeline encodes the same fact in `chi2alpha.m:10`:
+where the constant holds the detector's polarization angle χ and the zero points. The average over observations becomes
+a weighted sum over the deck angles `d` of the schedule:
 
-> "Polarization angle on sky for a given deck angle is a function of
-> declination only, so only compute for unique declinations."
+    h_k = ⟨exp(−i k α)⟩ = exp(−i k · const) · Σ_d w_d exp(−i k d)
 
-(Even simpler at the boresight: declination only enters through off-axis
-focal-plane corrections, treated in Stop 2.)
+This is `h_k_boresight`. Detectors away from the boresight are treated in [02_offaxis_map.md](02_offaxis_map.md).
+The telescopes stand at −89.99°, and [03_validation.md](03_validation.md) shows that the difference is negligible.
 
-## h_k at the boresight
-
-The year-averaged crosslink coefficient `h_k = ⟨exp(−i k α)⟩_hits` becomes
-a discrete weighted sum over the deck distribution `{w_d}`:
-
-    h_k(boresight) = exp(−i k · const) · Σ_d w_d exp(−i k · d)
-
-No orbital phase-space integral, no precession Jacobian, no spin-tangency
-Jacobian, no Chebyshev quadrature. Just a finite weighted sum over the
-deck angles in the schedule.
-
-## Forward pointers
-
-* **Stop 2** — read `chi2alpha.m` line by line; pin the constant from
-  conventions; add the off-axis-detector correction; port to JAX.
-* **Stop 3** — implement `h_k_southpole_boresight(deck_distribution, k)`;
-  validate against a 5-line direct MC.
-* **Stop 4** — lift to off-axis detectors and a 2-D BICEP-field map,
-  with a `southpole_hit_map` for integration-time weighting.
-* **Stop 5** — direct time-domain MC validation against a real BICEP
-  schedule from `~/bicepkeck/gcp/config/sch/CMB/`; bound the lat = −89.99°
-  perturbative correction.
-
-## Diagram
-
-`01_geometry_diagram.py` produces `01_pole_sky.png`: the celestial sphere
-viewed from the pole's perspective (polar projection, `r = 90° + δ = alt`),
-showing diurnal circles, the BICEP CMB field, and a representative
-boresight pointing at fixed elevation with a deck rotation arc.
+`01_geometry_diagram.py` draws `01_pole_sky.png`: the sky from the pole with circles of constant declination, a BICEP-like
+field, and one pointing with its deck rotation.
