@@ -269,8 +269,7 @@ def compute_n0_eb(Ls: jnp.ndarray,
         spectra: LensingSpectra.
         nl_ee, nl_bb:  Noise spectra [μK²], beam-deconvolved, indexed by ell, with
                  the same length as spectra.ells.
-        l_min, l_max:  Multipole range of l₁ and l₂. The full-sky path cuts only the
-                 E leg at these limits; its B leg runs over the whole triangle.
+        l_min, l_max:  Multipole range of l₁ and l₂, for both maps.
         n_phi:   Azimuthal quadrature nodes (flat-sky only).
         fullsky: Use the numpy full-sky Wigner-3j drivers.
         remat:   Gradient checkpointing, see :func:`_scan` (flat-sky only).
@@ -412,8 +411,7 @@ def compute_n0_ee(Ls: jnp.ndarray,
         f_EE = [C_{l₁}^{EE,unl} (L·l₁) + C_{l₂}^{EE,unl} (L·l₂)] cos(2φ_{l₁,l₂})
         F_EE = f_EE / (2 × C_{l₁}^{EE,tot} × C_{l₂}^{EE,tot})
 
-    Arguments as in :func:`compute_n0_eb`. The full-sky path cuts only l₁ at
-    ``l_max``; its l₂ runs over the whole triangle.
+    Arguments as in :func:`compute_n0_eb`.
     """
     if fullsky:
         return _compute_n0_ee_fullsky(Ls, spectra, nl_ee, l_min, l_max,
@@ -610,7 +608,7 @@ def _compute_n0_mv_body(Ls, spectra, nl_tt, nl_ee, nl_bb,
 # -----------------------------------------------------------------------
 
 
-def _per_L_eb(L_in, *, l_E_arr, l_E_weight, cl_bb_tot):
+def _per_L_eb(L_in, *, l_E_arr, l_E_weight, cl_bb_tot, l_min, l_max):
     """1/N_0^{EB}(L) at one L (scalar)."""
     from augr.wigner import wigner3j_vectorized
     L = int(L_in)
@@ -631,7 +629,7 @@ def _per_L_eb(L_in, *, l_E_arr, l_E_weight, cl_bb_tot):
     odd_mask = (parity_sum % 2 == 1).astype(float)
 
     f_eb_sq = (prefactor * w3j * geom) ** 2 * odd_mask
-    inv_bb = _fullsky_inv_spectrum(cl_bb_tot, l_B_grid)
+    inv_bb = _fullsky_inv_spectrum(cl_bb_tot, l_B_grid, l_min, l_max)
 
     l_B_sum = f_eb_sq @ inv_bb
     return np.sum(l_E_weight * l_B_sum) / (2 * L + 1)
@@ -650,7 +648,7 @@ def _compute_n0_eb_fullsky(Ls: jnp.ndarray,
         [C_{l_E}^{EE,unl}]^2 × |f^{EB}(l_B, l_E, L)|^2
         / (C_{l_E}^{EE,tot} × C_{l_B}^{BB,tot})
 
-    with the parity-odd coupling (l_E+l_B+L odd)
+    with l_E and l_B in [l_min, l_max] and the parity-odd coupling (l_E+l_B+L odd)
 
     |f^{EB}|^2 = [-l_B(l_B+1)+l_E(l_E+1)+L(L+1)]^2
                  × (2l_B+1)(2l_E+1)(2L+1)/(16π)
@@ -674,7 +672,7 @@ def _compute_n0_eb_fullsky(Ls: jnp.ndarray,
 
     n0_inv_samples = np.array(_per_L_map(
         partial(_per_L_eb, l_E_arr=l_E_arr, l_E_weight=l_E_weight,
-                cl_bb_tot=cl_bb_tot),
+                cl_bb_tot=cl_bb_tot, l_min=l_min, l_max=l_max),
         L_samples))
 
     log_n0_inv = np.log(np.maximum(n0_inv_samples, 1e-300))
@@ -694,7 +692,7 @@ def default_n_L_sample(L_max: int) -> int:
 
     100 at L_max=1000, 108 at 1500, 125 at 3000, 132 at 4000: the log-L interpolation
     error is set by the number of points per e-fold of L. Keeps ``A_lens_eff`` and its
-    noise derivative within 4.2e-4 (relative) of the every-L result for PICO-like and
+    noise derivative within 4.5e-4 (relative) of the every-L result for PICO-like and
     LiteBIRD-like noise at l_max_qe 1000 and 1500
     (``scripts/n0_validation/l_sampling_convergence.py``).
     """
@@ -781,21 +779,26 @@ def _fullsky_spin2_coupling(L: int, l_E_arr: np.ndarray):
     return l_B_grid, f_odd_sq, f_even_sq
 
 
-def _fullsky_inv_spectrum(cl_tot: np.ndarray, l2_grid: np.ndarray) -> np.ndarray:
-    """1/C_l at the multipoles ``l2_grid``; 0 where C_l <= 0 or out of range."""
+def _fullsky_inv_spectrum(cl_tot: np.ndarray, l2_grid: np.ndarray,
+                          l_min: int, l_max: int) -> np.ndarray:
+    """1/C_l at the multipoles ``l2_grid``; 0 where C_l <= 0 or outside [l_min, l_max].
+
+    This is what cuts the second map of an estimator: the Wigner recursion needs each
+    row's full triangle, so ``l2_grid`` extends beyond the range used.
+    """
     l2_int = l2_grid.astype(int)
-    valid = (l2_int >= 0) & (l2_int < len(cl_tot))
+    valid = (l2_int >= l_min) & (l2_int <= l_max) & (l2_int < len(cl_tot))
     inv_cl = np.zeros(len(l2_grid))
     inv_cl[valid] = np.where(cl_tot[l2_int[valid]] > 0,
                              1.0 / cl_tot[l2_int[valid]], 0.0)
     return inv_cl
 
 
-def _per_L_tb(L_in, *, l_E_arr, l1_weight, cl_bb_tot):
+def _per_L_tb(L_in, *, l_E_arr, l1_weight, cl_bb_tot, l_min, l_max):
     """1/N_0^{TB}(L) at one L (scalar)."""
     L = int(L_in)
     l_B_grid, f_odd_sq, _ = _fullsky_spin2_coupling(L, l_E_arr)
-    inv_bb = _fullsky_inv_spectrum(cl_bb_tot, l_B_grid)
+    inv_bb = _fullsky_inv_spectrum(cl_bb_tot, l_B_grid, l_min, l_max)
     l2_sum = f_odd_sq @ inv_bb
     return np.sum(l1_weight * l2_sum) / (2 * L + 1)
 
@@ -818,7 +821,7 @@ def _compute_n0_tb_fullsky(Ls, spectra, nl_tt, nl_bb, l_min, l_max,
 
     n0_inv_samples = np.array(_per_L_map(
         partial(_per_L_tb, l_E_arr=l_E_arr, l1_weight=l1_weight,
-                cl_bb_tot=cl_bb_tot),
+                cl_bb_tot=cl_bb_tot, l_min=l_min, l_max=l_max),
         L_samples))
 
     log_n0_inv = np.log(np.maximum(n0_inv_samples, 1e-300))
@@ -851,7 +854,7 @@ def _per_L_tt(L_in, *, l1_arr, l1_ll1, tt_l1, inv_tt_l1, cl_tt_unl,
     f_sq = (tt_l1[:, None] * alpha1 + tt_l2[None, :] * alpha2) ** 2 \
            * pf**2 * w000**2
 
-    inv_tt_l2 = _fullsky_inv_spectrum(cl_tt_tot, l2_grid.astype(float))
+    inv_tt_l2 = _fullsky_inv_spectrum(cl_tt_tot, l2_grid, l_min, l_max)
     integrand = f_sq * inv_tt_l1[:, None] * inv_tt_l2[None, :] / 2.0
     return np.sum(integrand) / (2 * L + 1)
 
@@ -883,7 +886,7 @@ def _compute_n0_tt_fullsky(Ls, spectra, nl_tt, l_min, l_max, n_L_sample=None):
 
 
 def _per_L_ee(L_in, *, l1_arr, l1_ll1, ee_l1, inv_ee_l1, cl_ee_unl,
-              cl_ee_tot, l_min):
+              cl_ee_tot, l_min, l_max):
     """1/N_0^{EE}(L) at one L (scalar)."""
     from augr.wigner import wigner3j_vectorized
     L = int(L_in)
@@ -911,7 +914,7 @@ def _per_L_ee(L_in, *, l1_arr, l1_ll1, ee_l1, inv_ee_l1, cl_ee_unl,
     f_sq = (ee_l1[:, None] * alpha1 + ee_at_l2[None, :] * alpha2) ** 2 \
            * pf**2 * w3j**2 * even_mask
 
-    inv_ee_l2 = _fullsky_inv_spectrum(cl_ee_tot, l2_grid)
+    inv_ee_l2 = _fullsky_inv_spectrum(cl_ee_tot, l2_grid, l_min, l_max)
     integrand = f_sq * inv_ee_l1[:, None] * inv_ee_l2[None, :] / 2.0
     return np.sum(integrand) / (2 * L + 1)
 
@@ -946,7 +949,7 @@ def _compute_n0_ee_fullsky(Ls, spectra, nl_ee, l_min, l_max, n_L_sample=None):
     n0_inv_samples = np.array(_per_L_map(
         partial(_per_L_ee, l1_arr=l1_arr, l1_ll1=l1_ll1, ee_l1=ee_l1,
                 inv_ee_l1=inv_ee_l1, cl_ee_unl=cl_ee_unl,
-                cl_ee_tot=cl_ee_tot, l_min=l_min),
+                cl_ee_tot=cl_ee_tot, l_min=l_min, l_max=l_max),
         L_samples))
 
     log_n0_inv = np.log(np.maximum(n0_inv_samples, 1e-300))
@@ -1359,12 +1362,10 @@ def _delens_core(spectra: LensingSpectra,
     ``backend="jax"``; full-sky with ``backend="numpy"`` runs eagerly only. ``spectra``
     is a compile-time constant: close over it when jitting. ``Ls`` must be concrete.
 
-    The BB in the EB/TB filters is delensed at every multipole the filters use, on the
-    grid of :func:`_filter_ls`, which reaches l_max_qe in flat-sky and
-    l_max_qe + max(Ls) in full-sky (only the E or T leg is cut there). ``ls`` only sets
-    where the final residual is returned. Most of the EB reconstruction noise comes from
-    lensing B at ell of several hundred and above, so the filters must not be limited
-    to ``ls``.
+    The BB in the EB/TB filters is delensed at every multipole the filters use, up to
+    l_max_qe, on the grid of :func:`_filter_ls`. ``ls`` only sets where the final residual
+    is returned. Most of the EB reconstruction noise comes from lensing B at ell of several
+    hundred and above, so the filters must not be limited to ``ls``.
 
     Returns:
         (cl_bb_res, n0_mv, A_lens_eff, a_lens_history): at ls, at Ls, a scalar, and the
@@ -1378,8 +1379,7 @@ def _delens_core(spectra: LensingSpectra,
     cl_bb_res = jnp.zeros_like(ls)
     n0 = jnp.zeros_like(Ls)
     a_lens_hist = []
-    l_max_b = int(l_max_qe) + (int(np.asarray(Ls)[-1]) if fullsky else 0)
-    filter_ls = _filter_ls(min(l_max_b, len(spectra.cl_bb_len) - 1))
+    filter_ls = _filter_ls(min(int(l_max_qe), len(spectra.cl_bb_len) - 1))
     cl_bb_lens_at_filter_ls = _interp_at(spectra.cl_bb_len, jnp.asarray(filter_ls))
 
     for iteration in range(n_iter):
@@ -1489,7 +1489,7 @@ def iterate_delensing(spectra: LensingSpectra,
         ls:         BB multipoles for output (default: 2..300). The filters are
                     delensed at every multipole they use, whatever ``ls`` is.
         L_max:      Maximum lensing multipole for reconstruction.
-        l_min_qe, l_max_qe:  Multipole range of the QE integrals.
+        l_min_qe, l_max_qe:  Multipole range of the maps used in the reconstruction.
         n_phi:      Quadrature nodes (flat-sky only).
         n_iter:     Number of iterations (3-5 typically sufficient).
         verbose:    Print A_lens_eff at each iteration.

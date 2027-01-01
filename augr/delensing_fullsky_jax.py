@@ -5,10 +5,10 @@ jit- and grad-traceable counterparts of the numpy full-sky drivers in
 loop is a ``lax.map`` over the static ``_fullsky_L_samples`` grid, optionally batched
 and sharded (:func:`_map`), log-interpolated onto the requested Ls.
 
-``L`` is traced inside the map, so the l2 grid bounds are static: the spin-2
-estimators use ``l2_max = l_max + max(L_samples)`` for every L, and the Wigner mask
-zeroes the columns outside each triangle. ``ls``, ``Ls`` and the integer arguments
-must be concrete.
+``L`` is traced inside the map, so the l2 grid bounds are static: [l_min, l_max] for the
+estimators, whose two maps are cut alike, and ``l2_max = l_max + max(L_samples)`` for the
+lensing kernel, where l2 is the output multipole. The Wigner tables are zero outside each
+triangle. ``ls``, ``Ls`` and the integer arguments must be concrete.
 """
 
 from __future__ import annotations
@@ -174,7 +174,6 @@ def compute_n0_eb_fullsky_jax(Ls, spectra: LensingSpectra,
     """Full-sky N_0^{EB}(L); see :func:`augr.delensing._compute_n0_eb_fullsky`."""
     Ls_np = np.asarray(Ls)
     L_samples = _fullsky_L_samples(Ls_np, n_L_sample)
-    Lmax_s = int(L_samples.max())
 
     l_E_arr = jnp.arange(l_min, l_max + 1, dtype=float)
     cl_ee_tot = spectra.cl_ee_len + nl_ee
@@ -184,8 +183,7 @@ def compute_n0_eb_fullsky_jax(Ls, spectra: LensingSpectra,
     ee_tot = cl_ee_tot[l_min:l_max + 1]
     l_E_weight = jnp.where(ee_tot > 0, ee_unl ** 2 / jnp.where(ee_tot > 0, ee_tot, 1.0), 0.0)
 
-    l2_min = max(0, abs(-(-2 + 0)))         # |m3| for (m1,m2)=(-2,0)
-    l2_max = l_max + Lmax_s
+    l2_min, l2_max = max(2, l_min), l_max   # |m3| = 2
     l_B_grid = jnp.arange(l2_min, l2_max + 1, dtype=float)
     l_E_ll = l_E_arr * (l_E_arr + 1)
     l_B_ll = l_B_grid * (l_B_grid + 1)
@@ -216,7 +214,6 @@ def compute_n0_tb_fullsky_jax(Ls, spectra: LensingSpectra,
     """Full-sky N_0^{TB}(L): the EB coupling with C_TE^2 / C_TT weights."""
     Ls_np = np.asarray(Ls)
     L_samples = _fullsky_L_samples(Ls_np, n_L_sample)
-    Lmax_s = int(L_samples.max())
 
     l_E_arr = jnp.arange(l_min, l_max + 1, dtype=float)
     cl_tt_tot = spectra.cl_tt_len + nl_tt
@@ -226,8 +223,7 @@ def compute_n0_tb_fullsky_jax(Ls, spectra: LensingSpectra,
     tt_tot = cl_tt_tot[l_min:l_max + 1]
     l1_weight = jnp.where(tt_tot > 0, te_unl ** 2 / jnp.where(tt_tot > 0, tt_tot, 1.0), 0.0)
 
-    l2_min = 2
-    l2_max = l_max + Lmax_s
+    l2_min, l2_max = max(2, l_min), l_max   # |m3| = 2
     l_B_grid = jnp.arange(l2_min, l2_max + 1, dtype=float)
     l_E_ll = l_E_arr * (l_E_arr + 1)
     l_B_ll = l_B_grid * (l_B_grid + 1)
@@ -298,7 +294,6 @@ def compute_n0_ee_fullsky_jax(Ls, spectra: LensingSpectra, nl_ee,
     """Full-sky N_0^{EE}(L); see :func:`augr.delensing._compute_n0_ee_fullsky`."""
     Ls_np = np.asarray(Ls)
     L_samples = _fullsky_L_samples(Ls_np, n_L_sample)
-    Lmax_s = int(L_samples.max())
 
     l1_arr = jnp.arange(l_min, l_max + 1, dtype=float)
     cl_ee_tot = spectra.cl_ee_len + nl_ee
@@ -309,10 +304,10 @@ def compute_n0_ee_fullsky_jax(Ls, spectra: LensingSpectra, nl_ee,
     tot_l1 = cl_ee_tot[l_min:l_max + 1]
     inv_ee_l1 = jnp.where(tot_l1 > 0, 1.0 / jnp.where(tot_l1 > 0, tot_l1, 1.0), 0.0)
 
-    l2_min, l2_max = 2, l_max + Lmax_s
+    l2_min, l2_max = max(2, l_min), l_max   # |m3| = 2
     l2_grid = jnp.arange(l2_min, l2_max + 1, dtype=float)
     l2_ll2 = l2_grid * (l2_grid + 1)
-    ee_at_l2 = _gather_spectrum_jax(cl_ee_unl, l2_grid, l_min_valid=l_min)
+    ee_at_l2 = _gather_spectrum_jax(cl_ee_unl, l2_grid)
     inv_ee_l2 = _inv_spectrum_jax(cl_ee_tot, l2_grid)
 
     def body(L_f, inv1, inv2):
