@@ -78,7 +78,7 @@ def _r_samples(mc, sm, inst, fid, kind, fisher_cov, key, *, n_chains, warmup, sa
     inits_mle = draw_fisher_inits(x_fid, fisher_cov, transform, k_mle, 6, scale=0.5)
     dither = jnp.sqrt(jnp.diag(fisher_cov))
     mle = run_mle_search(post.log_prob, inits_mle, scale=dither)
-    inits = make_dithered_starts(mle.best.x, dither, n_chains, k_init)
+    inits = make_dithered_starts(mle.best.x, dither, n_chains, k_init, log_prob=post.log_prob)
     positions, _info = run_nuts_chains(
         post.log_prob,
         inits,

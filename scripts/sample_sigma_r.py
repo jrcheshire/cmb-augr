@@ -130,7 +130,7 @@ def sigma_r_nuts(
         fisher_sigma = jnp.sqrt(jnp.diag(fisher_cov))
         mle = run_mle_search(post.log_prob, mle_inits, scale=fisher_sigma)
         dither = 0.5 * fisher_sigma
-        u0 = make_dithered_starts(mle.best.x, dither, num_chains, mle_key)
+        u0 = make_dithered_starts(mle.best.x, dither, num_chains, mle_key, log_prob=post.log_prob)
         r_idx = list(post.free_names).index("r")
         mle_info = {
             "r": float(constrain(mle.best.x[None, :], transform)[0, r_idx]),
