@@ -1,4 +1,4 @@
-"""Tests for optimize.py — differentiable Fisher forecast for instrument optimization."""
+"""Tests for optimize.py: the differentiable sigma(r) for instrument optimization."""
 
 import dataclasses
 from typing import ClassVar
@@ -35,7 +35,7 @@ from augr.signal import SignalModel, flatten_params
 from augr.spectra import CMBSpectra
 from augr.telescope import count_pixels, count_pixels_continuous
 
-# Measured 2026-11-05 on the simple_probe fixture: the depth identity holds bit-for-bit.
+# Measured on the simple_probe fixture: the depth identity holds bit-for-bit.
 DEPTH_IDENTITY_RTOL = 1e-12
 
 # -----------------------------------------------------------------------
@@ -61,7 +61,7 @@ def ctx(instrument):
 
 
 # -----------------------------------------------------------------------
-# Step 1: Functional noise consistency
+# Functional noise consistency
 # -----------------------------------------------------------------------
 
 class TestNoiseConsistency:
@@ -92,7 +92,7 @@ class TestNoiseConsistency:
 
 
 # -----------------------------------------------------------------------
-# Step 2: Covariance consistency
+# Covariance consistency
 # -----------------------------------------------------------------------
 
 class TestCovarianceConsistency:
@@ -123,7 +123,7 @@ class TestCovarianceConsistency:
 
 
 # -----------------------------------------------------------------------
-# Step 3: count_pixels_continuous
+# count_pixels_continuous
 # -----------------------------------------------------------------------
 
 class TestCountPixelsContinuous:
@@ -147,18 +147,12 @@ class TestCountPixelsContinuous:
 
 
 # -----------------------------------------------------------------------
-# Step 4: End-to-end sigma(r) consistency
+# End-to-end sigma(r) consistency
 # -----------------------------------------------------------------------
 
 class TestSigmaRConsistency:
     def test_matches_fisher_forecast(self, instrument, ctx):
-        """sigma_r_from_channels approximately matches FisherForecast.sigma('r').
-
-        The optimize path uses jnp.linalg.solve for gradient stability,
-        while FisherForecast uses eigendecomposition with eigenvalue zeroing.
-        For instruments with high condition-number covariance blocks (~10^17),
-        these differ by a few percent due to near-degenerate directions.
-        """
+        """sigma_r_from_channels matches FisherForecast.sigma('r') to 5%."""
         ff = FisherForecast(
             ctx.signal_model, instrument, dict(FIDUCIAL_BK15),
             priors={"beta_dust": 0.11, "beta_sync": 0.3},
@@ -198,7 +192,7 @@ class TestDepthFsky:
 
 
 # -----------------------------------------------------------------------
-# Step 5: Gradient tests
+# Gradients
 # -----------------------------------------------------------------------
 
 class TestGradients:
@@ -223,17 +217,14 @@ class TestGradients:
             mission_years=instrument.mission_duration_years,
             f_sky=instrument.f_sky,
         )
-        # All gradients should be negative (more detectors = lower sigma(r))
         assert jnp.all(grads < 0), (
             f"Expected all negative, got {np.array(grads)}")
 
     def test_gradient_vs_finite_differences(self, ctx, instrument):
-        """Analytical gradient matches central finite differences.
+        """The n_det gradient matches central finite differences to 2%.
 
-        Uses a multiplicative step (10% of n_det) to get clean FD estimates.
-        The simple_probe has O(10-100) detectors per channel and gradients
-        ~1e-7, so small absolute steps produce FD noise from matrix
-        inversion precision.
+        The step is 10% of n_det: gradients are ~1e-7, so a small absolute step is
+        dominated by roundoff in the matrix inversion.
         """
         def loss(n_det):
             return sigma_r_from_channels(
@@ -245,7 +236,6 @@ class TestGradients:
 
         grad_analytical = jax.grad(loss)(ctx.n_det)
 
-        # Central finite differences with 10% relative step
         grad_fd = jnp.zeros_like(ctx.n_det)
         for i in range(len(ctx.n_det)):
             h = 0.1 * float(ctx.n_det[i])
@@ -284,7 +274,7 @@ class TestGradients:
 
 
 # -----------------------------------------------------------------------
-# Step 6: JIT compilation
+# JIT compilation
 # -----------------------------------------------------------------------
 
 class TestJIT:
@@ -304,7 +294,7 @@ class TestJIT:
 
 
 # -----------------------------------------------------------------------
-# Step 7: Tier 2 — design-level optimization
+# Design-level optimization
 # -----------------------------------------------------------------------
 
 class TestDesignLevel:
@@ -354,13 +344,11 @@ class TestDesignLevel:
 
 
 # -----------------------------------------------------------------------
-# Step 8: External-covariance sigma(r) (cut-sky masked-Wiener MC consumer)
+# External-covariance sigma(r)
 # -----------------------------------------------------------------------
 
 class TestExternalCovSigmaR:
-    """sigma_r_from_external_cov: the jnp-returning sigma(r) for the dense
-    external-covariance path (cut-sky masked-Wiener Monte-Carlo covariance),
-    the differentiable consumer end of the end-to-end map-based optimization."""
+    """sigma_r_from_external_cov: sigma(r) from a dense external bandpower covariance."""
 
     @pytest.fixture(scope="class")
     def cleaned_ctx(self):
@@ -384,11 +372,8 @@ class TestExternalCovSigmaR:
         return jnp.asarray(A @ A.T + n_data * np.eye(n_data))
 
     def test_matches_fisher_forecast(self, cleaned_ctx):
-        """fp64 parity with FisherForecast(external_covariance=...).sigma('r').
-
-        Both route through the same prewhitened dense solve
-        (fisher._fisher_from_full); the optimize path just keeps the JAX array
-        instead of casting to float in sigma()."""
+        """Equals FisherForecast(external_covariance=...).sigma('r') to 1e-10; both use
+        ``fisher._fisher_from_full``."""
         ctx, inst = cleaned_ctx
         n_data = len(ctx.signal_model.freq_pairs) * ctx.signal_model.n_bins
         cov = self._random_cov(n_data)
@@ -403,9 +388,9 @@ class TestExternalCovSigmaR:
         np.testing.assert_allclose(sigma_opt, sigma_ref, rtol=1e-10)
 
     def test_gradient_finite_and_matches_fd(self, cleaned_ctx):
-        """jax.grad w.r.t. a covariance scaling is finite, matches central FD,
-        and hits the closed form: with priors off, scaling cov by s scales F by
-        1/s, so sigma(r)(s) = sigma0 * sqrt(s) and d(sigma_r)/ds|_{s=1} = sigma0/2."""
+        """jax.grad with respect to a covariance scaling s matches central FD (1e-4) and the
+        closed form (1e-6): with priors off, sigma(r)(s) = sigma0 * sqrt(s), so the
+        derivative at s=1 is sigma0/2."""
         ctx, _ = cleaned_ctx
         n_data = len(ctx.signal_model.freq_pairs) * ctx.signal_model.n_bins
         cov0 = self._random_cov(n_data)
@@ -420,11 +405,10 @@ class TestExternalCovSigmaR:
         h = 1e-4
         g_fd = (float(loss(1.0 + h)) - float(loss(1.0 - h))) / (2 * h)
         np.testing.assert_allclose(g, g_fd, rtol=1e-4)
-        # Closed form (priors off): grad = sigma0 / 2.
         np.testing.assert_allclose(g, 0.5 * sigma0, rtol=1e-6)
 
     def test_jit(self, cleaned_ctx):
-        """Runs under jax.jit — the traceability prerequisite shared with grad."""
+        """Runs under jax.jit."""
         from functools import partial
 
         ctx, _ = cleaned_ctx
@@ -437,7 +421,7 @@ class TestExternalCovSigmaR:
 
 
 # -----------------------------------------------------------------------
-# Self-consistent delensing in the design forward (issue #45 Stage 2)
+# Self-consistent delensing in the design forward
 # -----------------------------------------------------------------------
 
 @pytest.fixture(scope="module")
@@ -451,7 +435,7 @@ _S2_DELENS_KW = dict(delens_l_max_qe=300, delens_n_iter=2)
 
 
 class TestDelensedDesignForward:
-    """Design-dependent delensing wired into the analytic forward (#45 Stage 2)."""
+    """Design-dependent delensing in the analytic forward."""
 
     def _common(self, instrument):
         return dict(
@@ -491,8 +475,8 @@ class TestDelensedDesignForward:
                 lensing_spectra=lensing, **_S2_SIG_KW)
 
     def test_recompute_reproduces_frozen_and_tightens(self, instrument, ctx_recompute):
-        """recompute at the reference design == frozen-delensed forecast, and
-        delensing tightens sigma(r) vs the A_lens=1 forecast."""
+        """recompute at the reference design equals the frozen-residual forecast to 1e-9,
+        and delensing tightens sigma(r) relative to A_lens=1."""
         ctx_rec = ctx_recompute
         # A_lens drops from the parameter vector in delensed mode.
         assert "A_lens" not in ctx_rec.signal_model.parameter_names
@@ -503,7 +487,6 @@ class TestDelensedDesignForward:
             delensed_bb_ells=ctx_rec.delens_ls, **_S2_SIG_KW)
         s_rec = float(self._eval(ctx_rec, instrument))
         s_frozen = float(self._eval(ctx_frozen, instrument))
-        # Exact: the reference recompute reproduces the frozen residual.
         np.testing.assert_allclose(s_rec, s_frozen, rtol=1e-9)
 
         ctx_alens = make_optimization_context(
@@ -518,14 +501,10 @@ class TestDelensedDesignForward:
         assert jnp.all(g < 0)
 
     def test_delens_chain_grad_matches_fd(self, instrument, lensing, ctx_recompute):
-        """Rigorous gradient check on the design -> delensing chain, isolated
-        from the ill-conditioned Fisher inversion.
+        """The design -> delensing gradient matches central FD to 1e-3.
 
-        The scalar is sum(cl_bb_res) as a function of n_det, routed through the
-        exact same combined-white-noise -> QE-residual chain the forward uses.
-        Central FD along the design direction (multiplicative n_det step)
-        converges to autodiff as h shrinks (the sum(cl_bb_res) map is smooth;
-        only the downstream sigma(r) inv() carries the known FD-noise floor).
+        The scalar is sum(cl_bb_res) as a function of n_det, which leaves out the
+        ill-conditioned Fisher inversion and its FD noise.
         """
         ctx = ctx_recompute
         my = instrument.mission_duration_years
@@ -541,20 +520,16 @@ class TestDelensedDesignForward:
         g = jax.grad(f)(ctx.n_det)
         assert jnp.all(jnp.isfinite(g))
         ad = float(jnp.dot(g, ctx.n_det))         # directional along n_det
-        # sum(cl_bb_res) at l_max_qe=300 is strongly curved and carries a
-        # ~1e-7 fp64 floor from the lax.scan reductions, so central FD is only
-        # reliable at a small step (h ~ 1e-5); larger h is curvature/noise
-        # dominated. At h = 1e-5 FD reproduces autodiff to < 1e-3.
+        # sum(cl_bb_res) is strongly curved and has a ~1e-7 roundoff floor from the
+        # summed reductions, so central FD needs a step near 1e-5.
         h = 1e-5
         fd = float((f(ctx.n_det * (1 + h)) - f(ctx.n_det * (1 - h))) / (2 * h))
         np.testing.assert_allclose(fd, ad, rtol=1e-3)
 
     @pytest.mark.slow
     def test_depth_f_sky_reaches_the_delensing_reference(self, instrument, lensing):
-        """A full-sky-depth design evaluated on a smaller analysis mask: the
-        linearized reference must be built at the same depth, so linearized ==
-        recompute at the reference design. A reference built at the mask's
-        f_sky instead would leave nl_bb - nl_bb0 != 0 there."""
+        """With full-sky depth on a smaller mask, linearized equals recompute at the
+        reference design (1e-9), so the linearization point is built at ``depth_f_sky``."""
         sig_kw = dict(ell_min=2, ell_max=60, delta_ell=10, ell_per_bin_below=10)
         dkw = dict(delens_l_max_qe=200, delens_n_iter=2,
                    delens_ls=jnp.arange(2, 61, dtype=float), depth_f_sky=1.0)
@@ -571,9 +546,9 @@ class TestDelensedDesignForward:
         np.testing.assert_allclose(s["linearized"], s["recompute"], rtol=1e-9)
 
     def test_linearized_matches_recompute_at_reference(self, instrument, lensing):
-        """linearized == recompute at the reference (nl_bb - nl_bb0 = 0), and
-        its gradient is finite. Uses a small ell range so the jacrev precompute
-        (O(n_ls) delensing solves) stays cheap."""
+        """linearized equals recompute at the reference (nl_bb - nl_bb0 = 0) and its
+        gradient is finite. The ell range is small because the jacrev precompute costs
+        O(n_ls) delensing solves."""
         sig_kw = dict(ell_min=2, ell_max=30, delta_ell=10, ell_per_bin_below=10)
         dkw = dict(delens_l_max_qe=100, delens_n_iter=1,
                    delens_ls=jnp.arange(2, 31, dtype=float))
@@ -596,7 +571,7 @@ class TestDelensedDesignForward:
 
 @pytest.fixture(scope="module")
 def _coupling_design():
-    """A tiny 3-band reference design + a light QE config (keeps the solve fast)."""
+    """A 3-band reference design."""
     return dict(
         n_det=jnp.asarray((200.0, 400.0, 200.0)),
         net=jnp.asarray((60.0, 50.0, 80.0)),
@@ -622,11 +597,9 @@ def test_delens_coupling_reference_is_exact(_coupling_design):
 
 @pytest.mark.slow
 def test_delens_coupling_deeper_design_delenses_better(_coupling_design):
-    """More detectors -> lower noise -> a smaller residual, at every multipole.
+    """Four times the detectors gives a smaller residual at every multipole.
 
-    The monotonicity is the physics the design forward is meant to see; a coupling
-    that ignored its arguments would return the reference residual and pass a
-    "finite and positive" check.
+    Guards against a coupling that ignores its arguments and returns the reference.
     """
     d = _coupling_design
     c = DelensCoupling.build(
@@ -637,13 +610,13 @@ def test_delens_coupling_deeper_design_delenses_better(_coupling_design):
                         d["mission_years"], d["f_sky"])
     ref = np.asarray(c.cl_bb_res0)
     assert np.all(np.asarray(deeper) < ref)
-    # and it is a real delensing, not a rounding-level move
+    # the change is well above rounding level
     assert np.median(np.asarray(deeper) / ref) < 0.97
 
 
 @pytest.mark.slow
 def test_delens_coupling_residual_is_below_full_lensing(_coupling_design):
-    """The residual is a *fraction* of the lensing BB it replaces -- 0 < res < C_lens."""
+    """The residual satisfies 0 < res < C_lens at every multipole."""
     d = _coupling_design
     spec = load_lensing_spectra()
     ls = jnp.arange(2, 30, dtype=float)
@@ -656,14 +629,10 @@ def test_delens_coupling_residual_is_below_full_lensing(_coupling_design):
 
 @pytest.mark.slow
 def test_delens_coupling_accepts_scalar_eta(_coupling_design):
-    """A SCALAR eta must work: it is what the physical entry point defaults to.
+    """A scalar eta gives bitwise the same residual as the same value per channel.
 
-    ``physical_design_objective``'s ``eta_total`` defaults to the scalar 0.5 and is
-    forwarded verbatim into ``DelensCoupling.residual``, but every other test here
-    passes a per-channel array. ``_combined_white_nl_bb`` indexes ``eta[i]``, so the
-    scalar raised ``IndexError: array is 0-dimensional`` and ``delens=`` was
-    unusable from the physical entry point -- the exact combination a design run
-    uses. Broadcasting a scalar must agree with passing it per channel.
+    ``physical_design_objective`` defaults ``eta_total`` to a scalar and forwards it
+    unchanged to ``DelensCoupling.residual``.
     """
     d = dict(_coupling_design)
     eta_scalar = 0.5
@@ -685,13 +654,8 @@ def test_delens_coupling_accepts_scalar_eta(_coupling_design):
 
 @pytest.mark.slow
 def test_delens_coupling_remat_flag_is_transparent(_coupling_design):
-    """``remat`` must reach BOTH build() and residual(), and change nothing.
-
-    The failure mode this guards is asymmetry, not arithmetic: remat is
-    forward-transparent, so wiring it into ``build`` but not ``residual`` (or
-    vice versa) leaves one path on the O(l_max_qe**2) reverse-mode tape while
-    every value assertion in this file still passes. Compare both halves.
-    """
+    """``remat`` is recorded on the coupling and changes neither the build() reference nor
+    residual(), bitwise."""
     d = _coupling_design
     kw = dict(lensing_spectra=load_lensing_spectra(), l_max_qe=300, n_iter=2,
               ls=jnp.arange(2, 30, dtype=float))
@@ -711,21 +675,19 @@ def test_delens_coupling_remat_flag_is_transparent(_coupling_design):
 class TestCombinedWhiteNoiseOverflow:
     """``_combined_white_nl_bb`` accumulates ``b_l**2 / w_inv``, not ``1 / nl_i``.
 
-    Regression for the NaN that killed a 96-design Vista EIG production run
-    (job 945271): every gradient came back non-finite while every *value* was
-    exact, and the only symptom was ``np.linalg.eigh`` raising "Eigenvalues did
-    not converge" seven hours in.
+    The second form overflows for a large beam at high ell, which leaves the value
+    exact and makes the gradient NaN.
     """
 
     ELLS = jnp.arange(0.0, 5001.0)
-    #: 20 GHz on a ~1.3 m aperture. The lowest band of a probe-class design has
-    #: the largest beam, so it is the one whose b_l**2 underflows first.
+    #: FWHM in arcmin of 20 GHz on a ~1.3 m aperture. The lowest band has the largest
+    #: beam, so its b_l**2 underflows first.
     BIG_BEAM = 47.83
     ARGS: ClassVar[dict] = dict(mission_years=4.0, f_sky=0.6)
 
     @staticmethod
     def _naive(n_det, net, beam, eta, ells, mission_years, f_sky):
-        """The pre-fix accumulation, kept as the negative control."""
+        """Accumulate ``1 / nl_i`` directly: the negative control."""
         inv = jnp.zeros_like(ells)
         for i in range(n_det.shape[0]):
             inv = inv + 1.0 / noise_nl_continuous(
@@ -739,7 +701,7 @@ class TestCombinedWhiteNoiseOverflow:
                 jnp.array([0.5, 0.5]))             # eta
 
     def test_large_beam_gradient_is_finite(self):
-        """The whole point: a large-beam channel must not poison the gradient."""
+        """A large-beam channel leaves the beam gradient finite."""
         n_det, net, beam, eta = self._design(self.BIG_BEAM)
 
         def f(b):
@@ -752,9 +714,8 @@ class TestCombinedWhiteNoiseOverflow:
         assert jnp.all(jnp.isfinite(grad)), f"non-finite beam gradient: {grad}"
 
     def test_naive_accumulation_is_the_negative_control(self):
-        """Pin the mechanism: forming ``nl_i = w_inv / b_l**2`` overflows, and the
-        backward pass then multiplies ``-1/nl**2 -> -0`` by ``dnl/dbeam -> inf``.
-        Value finite, gradient NaN -- exactly the production signature.
+        """Forming ``nl_i = w_inv / b_l**2`` overflows, and the backward pass then
+        multiplies ``-1/nl**2 -> -0`` by ``dnl/dbeam -> inf``: finite value, NaN gradient.
         """
         n_det, net, beam, eta = self._design(self.BIG_BEAM)
 
@@ -768,9 +729,7 @@ class TestCombinedWhiteNoiseOverflow:
         )
 
     def test_matches_naive_form_where_nothing_overflows(self):
-        """Away from the overflow the two forms are the same number: the fix is a
-        reassociation of a division, not a change of physics.
-        """
+        """Away from the overflow the two forms agree to 1e-14."""
         n_det, net, beam, eta = self._design(big_beam=8.0)
         ells = jnp.arange(0.0, 1001.0)
         got = _combined_white_nl_bb(n_det, net, beam, eta, ells, **self.ARGS)
@@ -779,14 +738,13 @@ class TestCombinedWhiteNoiseOverflow:
         np.testing.assert_allclose(np.asarray(got), np.asarray(want), rtol=1e-14)
 
 
-# --- DelensCoupling: full-sky Wigner-3j QE in the design forward (issue #48) ----
+# --- DelensCoupling: full-sky Wigner-3j QE in the design forward ---
 
 
 def test_design_forward_defaults_to_fullsky_sampled():
-    """Full-sky sampled is the design-forward default (2026-09-06), at every entry.
+    """Full-sky sampled QE with ``l_batch=1`` is the default at every design-forward entry.
 
-    No compute: reads the signature / dataclass defaults. Flipping any one of
-    them back silently would put that entry on the serial flat-sky scan.
+    Reads signature and dataclass defaults only.
     """
     import inspect
 
@@ -802,8 +760,6 @@ def test_design_forward_defaults_to_fullsky_sampled():
     fields = {f.name: f.default for f in dataclasses.fields(OptimizationContext)}
     assert fields["delens_fullsky"] is True and fields["delens_n_L_sample"] == "auto"
     assert fields["delens_l_batch"] == 1
-    # l_batch defaults to the sequential map at every entry until a measured
-    # table says otherwise (the flip is a deliberate, documented decision).
     assert inspect.signature(delens_residual_bb).parameters["l_batch"].default == 1
     assert inspect.signature(_delens_from_combined_bb).parameters["l_batch"].default == 1
     assert inspect.signature(DelensCoupling.build).parameters["l_batch"].default == 1
@@ -812,7 +768,7 @@ def test_design_forward_defaults_to_fullsky_sampled():
 
 @pytest.mark.slow
 def test_delens_coupling_fullsky_reference_is_exact(_coupling_design):
-    """residual() reproduces cl_bb_res0 at the reference on the full-sky path too."""
+    """residual() reproduces cl_bb_res0 bitwise at the reference on the full-sky path."""
     d = _coupling_design
     c = DelensCoupling.build(
         lensing_spectra=load_lensing_spectra(), l_max_qe=300, n_iter=2,
@@ -826,12 +782,10 @@ def test_delens_coupling_fullsky_reference_is_exact(_coupling_design):
 
 @pytest.mark.slow
 def test_delens_coupling_fullsky_flags_reach_both_solves(_coupling_design):
-    """``fullsky`` and ``n_L_sample`` must enter build() AND residual() alike.
+    """``fullsky`` and ``n_L_sample`` are honoured by both build() and residual().
 
-    If only one half honoured them, the reference contract above would break
-    silently: check that residual() with the flags flipped off does NOT
-    reproduce the full-sky reference, i.e. the flags are live on the per-design
-    path, while remat stays transparent (bit-identical) on the full-sky path.
+    residual() with the full-sky flags switched off must return the flat-sky
+    reference, while remat and l_batch leave the full-sky values bit-identical.
     """
     d = _coupling_design
     kw = dict(lensing_spectra=load_lensing_spectra(), l_max_qe=300, n_iter=2,
@@ -840,16 +794,13 @@ def test_delens_coupling_fullsky_flags_reach_both_solves(_coupling_design):
     c_full = DelensCoupling.build(**kw, **d, fullsky=True, n_L_sample=50)
     c_flat = DelensCoupling.build(**kw, **d, fullsky=False)
     assert not np.array_equal(np.asarray(c_full.cl_bb_res0), np.asarray(c_flat.cl_bb_res0))
-    # the same object with the flags off must give the flat answer, not the full one
     c_full_as_flat = dataclasses.replace(c_full, fullsky=False, n_L_sample=None)
     np.testing.assert_array_equal(np.asarray(c_full_as_flat.residual(*args)),
                                   np.asarray(c_flat.cl_bb_res0))
-    # remat is forward-transparent on the full-sky path
     c_off = DelensCoupling.build(**kw, **d, fullsky=True, n_L_sample=50, remat=False)
     np.testing.assert_array_equal(np.asarray(c_full.cl_bb_res0), np.asarray(c_off.cl_bb_res0))
     np.testing.assert_array_equal(np.asarray(c_full.residual(*args)),
                                   np.asarray(c_off.residual(*args)))
-    # l_batch likewise reaches both solves, and is recorded on the dataclass
     c_b = DelensCoupling.build(**kw, **d, fullsky=True, n_L_sample=50, l_batch=4)
     assert c_b.l_batch == 4
     np.testing.assert_array_equal(np.asarray(c_b.cl_bb_res0),
@@ -860,13 +811,11 @@ def test_delens_coupling_fullsky_flags_reach_both_solves(_coupling_design):
 
 @pytest.mark.slow
 def test_delens_coupling_fullsky_matches_flat_to_percent_level(_coupling_design):
-    """Full-sky vs flat-sky residual on the same design: the known geometric offset.
+    """Full-sky and flat-sky (``fullsky=False``) residuals agree to 5% on the same design,
+    and the full-sky one is a positive fraction of the lensing BB.
 
-    Measured on this fixture at l_max_qe=500: full/flat = 0.986-0.989 across
-    l=2..29 (full-sky N_0 differs from flat by the ``(L+1)^2/L^2`` factor and
-    the exact couplings). Gate: within 5% and both a genuine fraction of the
-    lensing BB. A larger gap would mean one path has broken, not that the
-    geometry changed.
+    They differ geometrically, through the ``(L+1)^2/L^2`` factor in N_0 and the exact
+    couplings: measured full/flat = 0.986-0.989 over l=2..29 at l_max_qe=500.
     """
     d = _coupling_design
     spec = load_lensing_spectra()
@@ -882,11 +831,9 @@ def test_delens_coupling_fullsky_matches_flat_to_percent_level(_coupling_design)
 
 @pytest.mark.slow
 def test_delens_coupling_fullsky_gradient_matches_finite_difference(_coupling_design):
-    """jax.grad through the full-sky QE vs central differences, along a beam scale.
+    """jax.grad through the full-sky QE matches central FD along a beam scale.
 
-    Measured AD/FD - 1 on this fixture: -1.3e-8 (l_max_qe=300, sampled and
-    dense grids alike) and +3.5e-10 (500); the flat-sky path measures ~5e-7 on
-    the same probe. Gate 1e-6. The remat'd lax.map (``_map``) is on this path.
+    Measured |AD/FD - 1| = 1.3e-8, gate 1e-6.
     """
     d = _coupling_design
     c = DelensCoupling.build(
@@ -930,18 +877,15 @@ def test_make_optimization_context_delens_fullsky(_coupling_design):
     s_flat = float(sigma_r_from_channels(ctx_flat.n_det, ctx_flat.net, ctx_flat.beam,
                                          ctx_flat.eta, ctx_flat))
     assert np.isfinite(s_full) and s_full > 0
-    # same design, same physics up to the flat/full geometry: same order of magnitude
+    # the flat and full-sky geometries give the same order of magnitude
     assert 0.5 < s_full / s_flat < 2.0, (s_full, s_flat)
 
 
 class TestDelensLBatchReachesEverySolve:
-    """``l_batch`` is observed at the ``_map`` call, not inferred from the answer.
+    """``l_batch`` reaches every ``_map`` call.
 
-    Values are bit-identical at every measured shape (see
-    ``tests/test_delensing.py::TestFullSkyBatchAgreement``), so a half-threaded
-    knob cannot be caught by comparing outputs -- the reference solve would just
-    stay sequential and still be right. These tests mock ``_map`` and read what
-    each call actually saw. Fast: a toy QE (l_max_qe=40, n_iter=1, n_L_sample=5).
+    The values do not depend on ``l_batch``, so these tests patch ``_map`` and record
+    the argument each call receives.
     """
 
     QE: ClassVar[dict] = dict(l_max_qe=40, n_iter=1, n_L_sample=5)
@@ -977,7 +921,7 @@ class TestDelensLBatchReachesEverySolve:
         assert set(seen) == {4}, seen
         assert c.l_batch == 4
 
-        # and the recorded value is what residual() uses, not build()'s argument
+        # residual() reads the value recorded on the dataclass
         seen2, patch2 = self._watch()
         with patch2:
             dataclasses.replace(c, l_batch=1).residual(*args)

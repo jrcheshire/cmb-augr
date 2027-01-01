@@ -1,35 +1,15 @@
-"""Regression tests for the prewhitened Fisher inversion.
+"""Numerical stability of sigma(r) and its gradient at PICO-like conditioning.
 
-These lock in:
+  1. The per-bin covariance at ell=2 has an enormous condition number.
+  2. sigma(r) agrees between jit and eager to 1e-4.
+  3. ``jax.grad`` agrees between jit and eager, and with finite differences.
+  4. ``optimize.sigma_r_from_channels`` and ``FisherForecast.sigma`` agree to 1e-6; both
+     use ``fisher._fisher_from_M_blocks``.
+  5. L-BFGS-B lowers sigma(r) under both functions.
 
-  1. Bit-equivalence between ``optimize.sigma_r_from_channels`` and
-     ``FisherForecast.sigma``: both paths route through
-     ``fisher._fisher_from_blocks`` (prewhiten + solve per bin), so they
-     agree to fp64 precision. Any future divergence indicates one path
-     forked off the other.
-  2. cov_b at PICO ell=2 has cond ~10^28 (regime sanity check) and
-     ``solve`` produces finite + correct F_b within mpmath truth (3e-5
-     rel) on the worst-conditioned bin.
-  3. JIT vs eager agreement on σ(r) to 1e-4. Residual XLA-fusion wobble
-     from the per-bin scan accumulator; not perfect but small.
-  4. Gradient stability: ``jax.grad`` is jit-equivalent per-axis
-     (rtol ~ 1e-3, no sign flips); finite-difference cosine-aligns at
-     h=1e-2. Pre-prewhitening these were 50-270% off and uncorrelated.
-  5. L-BFGS-B converges with σ_opt < σ_pico under both metrics.
-
-Background: at PICO conditioning the legacy ``eigh + (s>0)`` clip
-biased F upward by 5-44% per bin by face-valuing tiny positive
-eigenvalues that were fp64 rounding artifacts. The unification PR
-moved both paths to ``solve(cov_b, J_b)`` (forward-correct to ~0.6%
-per mpmath); the prewhiten+solve refinement here drops backward
-conditioning by 13 orders of magnitude and incidentally also tightens
-forward F by another ~0.5% (validated against mpmath @ 30 dps on bin
-0: 0.6% rel error → 3e-5 rel error).
-
-Fixture is intentionally PICO-class (21 channels, moment FG, ell down
-to 2) because the conditioning failure is driven by the per-channel
-noise spread across 21 frequencies; a smaller instrument does not
-exhibit it. Tests stay under a couple of minutes on Apple-silicon.
+The fixture has 21 channels, the moment foreground model and ell down to 2, because the
+conditioning comes from the noise spread across the channels; a smaller instrument does
+not show it.
 """
 
 from __future__ import annotations
@@ -55,12 +35,8 @@ from augr.optimize import make_optimization_context, sigma_r_from_channels
 from augr.signal import SignalModel
 from augr.spectra import CMBSpectra
 
-# Whole module is `slow`: these are PICO-class (21-channel, moment-FG, jacfwd over
-# ~20 params, multiple full Fisher evals) and BLAS-bound. In the parallel fast CI
-# gate on a 2-core runner they can't win — multithreaded BLAS oversubscribes the two
-# xdist workers, single-threaded BLAS makes them too slow (>300s). So they run in the
-# serial weekly `test-all` (multithreaded, untimed) instead of the per-PR fast gate.
-# (The expensive module-scope fixtures rebuilt per xdist worker compounded it.)
+# The whole module is slow: full 21-channel Fisher evaluations, bound by BLAS, which do
+# not fit in the parallel fast gate on a small CI runner.
 pytestmark = pytest.mark.slow
 
 # ---------------------------------------------------------------------------
@@ -115,27 +91,18 @@ def fisher_pico(signal_model, pico_instrument):
 
 
 # ---------------------------------------------------------------------------
-# Diagnostic — characterises the conditioning that motivated the fix
+# Conditioning of the per-bin covariance
 # ---------------------------------------------------------------------------
 
 class TestEigenvalueConditioningDiagnostic:
-    """Pure diagnostics. Always pass; documents the underlying numerics.
+    """The fixture stays in the ill-conditioned regime the other tests assume.
 
-    These print the spread that motivates prewhitening so a future
-    reader can verify the regime is unchanged before suspecting a
-    different root cause.
+    Checks the covariance matrix itself with numpy; augr's Fisher solver is not called.
     """
 
     def test_cov_b_is_ill_conditioned_at_low_ell(
             self, opt_ctx, pico_instrument):
-        """cov_b at PICO, ell=2 has huge condition number.
-
-        The reformulation does not aim to make cov_b itself well-
-        conditioned -- it whitens it. Here we just lock in that the
-        original cov_b *is* the high-cond matrix the plan describes,
-        so future regressions in unrelated noise modelling don't go
-        unnoticed.
-        """
+        """cov_b of the lowest bin has a condition number above 1e10."""
         ells = opt_ctx.ells
         n_chan = opt_ctx.n_det.shape[0]
         knee_arr = jnp.zeros(n_chan)
@@ -167,15 +134,10 @@ class TestEigenvalueConditioningDiagnostic:
 
     def test_solve_handles_negative_eigvals_cleanly(
             self, opt_ctx, pico_instrument):
-        """``jnp.linalg.solve`` works on cov_b even with sign-flipped eigvals.
+        """A plain fp64 LU solve of cov_b gives F_b[r, r] to 5% on the worst-conditioned bin.
 
-        At PICO ell=2, fp64 eigvalsh of cov_b returns ~84 of 231 eigvals
-        as numerically non-positive (the smallest reaching ~ -0.3, not a
-        rounding-floor artifact). LU/solve handles this regime as a
-        whole-matrix operation and gives the correct Fisher contribution
-        (validated against mpmath to <1% at bin 0, <1e-7 at higher
-        bins). Checked here on the worst-conditioned bin against a 40-digit
-        solve of the same matrix, so the reference follows the templates.
+        In fp64, ``eigvalsh`` returns many of cov_b's 231 eigenvalues as non-positive.
+        The reference is a 40-digit mpmath solve of the same matrix.
         """
         ells = opt_ctx.ells
         n_chan = opt_ctx.n_det.shape[0]
@@ -204,7 +166,7 @@ class TestEigenvalueConditioningDiagnostic:
             truth = float((j_r.T * mp.lu_solve(mp.matrix(cov_b0.tolist()), j_r))[0])
         print(f"\n[diag] bin 0 F_b[r,r] (fp64 solve) = {F_rr:.6e}; "
               f"mpmath truth = {truth:.6e}")
-        # Measured 0.4%; allow 5%.
+        # Measured 0.4%, gate 5%.
         assert abs(F_rr - truth) / truth < 0.05, (
             f"F_b[r,r] = {F_rr:.6e} is >5% from the mpmath truth {truth:.6e} "
             f"-- check the solve primitive.")
@@ -215,17 +177,10 @@ class TestEigenvalueConditioningDiagnostic:
 # ---------------------------------------------------------------------------
 
 def test_jit_eager_agreement(opt_ctx, pico_instrument):
-    """sigma_r_from_channels: top-level jit matches the unjit'd call.
+    """sigma_r_from_channels under jit matches the eager call to 1e-4.
 
-    At PICO conditioning a residual jit-vs-eager wobble remains because
-    XLA reorders associative summation in the per-bin scan that
-    accumulates F = sum_b J_b^T cov_b^{-1} J_b across 38 bins. F[r,r]
-    is dominated by bin 0 so it's stable; F's small off-diagonal
-    entries vary by orders of magnitude and the marginalised σ(r)
-    inherits a small shift. With prewhiten + solve the inherited
-    shift is around 1e-5 relative; we gate at 1e-4 for safety margin.
-    Tightening below this would require deterministic-summation
-    rewrites of the scan that are out of scope.
+    They are not bit-identical: XLA reorders the sum over bins that accumulates F, which
+    shifts sigma(r) by about 1e-5 at this conditioning.
     """
     n_det = opt_ctx.n_det
     net = opt_ctx.net
@@ -252,21 +207,12 @@ def test_jit_eager_agreement(opt_ctx, pico_instrument):
 # ---------------------------------------------------------------------------
 
 class TestGradientStability:
-    """Backward-pass gradient quality at PICO conditioning.
-
-    Pre-prewhitening, ``jax.grad(sigma_r)(z_pico)`` drifted 50-270%
-    per-axis between jit and eager (with sign flips on most axes), and
-    finite-difference references had ``cos(angle) < 0.5`` even at the
-    most favourable step size. Prewhitening + solve in the unified
-    Fisher primitive drops the backward conditioning by 13 orders of
-    magnitude (cov_b cond ~10^28 → cov_w cond ~10^15), and gradient
-    quality jumps accordingly.
-    """
+    """The gradient of sigma(r) is not dominated by roundoff at PICO conditioning."""
 
     def _build_loss(self, opt_ctx, pico_instrument):
-        """6-tier softmax around the PICO baseline allocation.
+        """sigma(r) against softmax logits z of the detector share of 6 frequency groups.
 
-        Returns ``(loss_fn, z_pico_jnp, z_pico_np)``.
+        Returns ``(loss, z_pico as jnp, z_pico as np)``, with z_pico the PICO allocation.
         """
         freqs = np.asarray(opt_ctx.freqs)
         tier_idx = np.array([_tier_index_for_freq(float(f)) for f in freqs])
@@ -297,10 +243,9 @@ class TestGradientStability:
 
     def test_jax_grad_jit_eager_agreement(
             self, opt_ctx, pico_instrument):
-        """jax.grad eager and jax.grad jit'd give per-axis-aligned gradients.
+        """jax.grad agrees between jit and eager in sign and to 2% on every axis.
 
-        Pre-fix: per-axis rel diff 0.49 to 2.71 with sign flips on 4/6
-        axes. Post-fix: ~1e-3 per axis.
+        Measured ~1e-3 per axis.
         """
         loss, z_pico, _ = self._build_loss(opt_ctx, pico_instrument)
         grad_eager = np.asarray(jax.grad(loss)(z_pico))
@@ -308,7 +253,6 @@ class TestGradientStability:
         per_axis = (np.abs(grad_jit - grad_eager) /
                     np.maximum(np.abs(grad_eager), 1e-300))
         print(f"\n[grad jit vs eager] per-axis rel diff: {per_axis}")
-        # Sign agreement on every axis.
         assert np.all(np.sign(grad_eager) == np.sign(grad_jit)), (
             f"jax.grad signs differ between jit and eager: "
             f"eager={np.sign(grad_eager)} jit={np.sign(grad_jit)}")
@@ -316,13 +260,9 @@ class TestGradientStability:
 
     def test_finite_difference_alignment(
             self, opt_ctx, pico_instrument):
-        """Central-difference gradient cosine-aligns with jax.grad at h=1e-2.
+        """The central-difference gradient at h=1e-2 has cosine > 0.97 with jax.grad.
 
-        Pre-fix: cos(angle) bounced between -0.77, -0.19, +0.27 across
-        h (signal indistinguishable from noise). Post-fix: cos(angle)
-        sits above 0.97 where signal clearly dominates. Cross-platform
-        fp64 fusion variance: Apple Silicon arm64 measures ~0.994,
-        Linux x86_64 ~0.988; gate at 0.97 leaves ~2% margin.
+        Measured >= 0.988 on arm64 and x86_64.
         """
         loss, z_pico, z_pico_np = self._build_loss(opt_ctx, pico_instrument)
         grad = np.asarray(jax.grad(loss)(z_pico))
@@ -349,14 +289,8 @@ class TestGradientStability:
 # ---------------------------------------------------------------------------
 
 class TestOptimizeMatchesFisherForecast:
-    """Single source of truth for sigma(r) at PICO.
-
-    The tier-1 ``sigma_r_from_channels`` and the canonical
-    ``FisherForecast.sigma`` must agree to floating-point precision at
-    the baseline allocation *and* at perturbed allocations. The
-    perturbations matter because the differentiable-design pitch is
-    only honest if the two metrics are tracking the same surface.
-    """
+    """``sigma_r_from_channels`` equals ``FisherForecast.sigma`` to 1e-6, at the baseline
+    detector allocation and at a perturbed one."""
 
     def test_baseline_allocation(self, opt_ctx, fisher_pico,
                                   pico_instrument):
@@ -373,16 +307,12 @@ class TestOptimizeMatchesFisherForecast:
 
     def test_perturbed_allocation(self, opt_ctx, signal_model,
                                   pico_instrument):
-        """Move detectors between high-nu and CMB-core channels and check.
+        """Agreement after moving detectors from a high-frequency to a CMB channel.
 
-        Constant / uniform-scale perturbations are measure-zero for
-        this bug (cov_b stays dominated by the same eigenvectors); use
-        an asymmetric reallocation that actually rebalances the
-        per-channel noise spread.
+        A uniform rescaling would leave the spread of noise across channels unchanged.
         """
         n_det_new = np.array(opt_ctx.n_det, dtype=float).copy()
-        # Move 20% of the highest-nu (799 GHz, idx 20) detectors to the
-        # CMB-core (108 GHz, idx 9).
+        # 20% of the 799 GHz (index 20) detectors go to 108 GHz (index 9).
         delta = 0.2 * n_det_new[20]
         n_det_new[20] -= delta
         n_det_new[9] += delta
@@ -393,7 +323,7 @@ class TestOptimizeMatchesFisherForecast:
             mission_years=5.0, f_sky=pico_instrument.f_sky,
         ))
 
-        # Build a Channel-tuple twin with the same reallocation.
+        # The same reallocation as an Instrument.
         from dataclasses import replace
         new_channels = list(pico_instrument.channels)
         new_channels[20] = replace(new_channels[20],
@@ -419,7 +349,7 @@ class TestOptimizeMatchesFisherForecast:
 
 
 # ---------------------------------------------------------------------------
-# L-BFGS-B finds a real minimum
+# L-BFGS-B
 # ---------------------------------------------------------------------------
 
 PICO_CHANNEL_TIERS = (
@@ -441,25 +371,11 @@ def _tier_index_for_freq(nu_ghz, tiers=PICO_CHANNEL_TIERS):
 
 @pytest.mark.slow
 def test_lbfgs_finds_real_minimum_on_pico(opt_ctx, pico_instrument):
-    """6-tier softmax reallocation: gradient-based L-BFGS is meaningful.
+    """L-BFGS-B over the detector share of 6 frequency groups converges and lowers sigma(r).
 
-    Locks in two properties of the gradient surface (post the
-    prewhiten + solve unification of the Fisher primitive):
-      1. L-BFGS-B reports ``success=True`` -- line-search Wolfe
-         conditions can be satisfied. (Pre-fix this aborted with
-         status=ABNORMAL at nit=0 because backward gradients through
-         ``solve(cov_b, J_b)`` at cond~10^28 were noise-dominated;
-         prewhitening drops the conditioning to ~10^15 and gradients
-         become signal-dominated.)
-      2. The optimized sigma(r) is strictly smaller than the baseline
-         under both metrics: optimize.sigma_r_from_channels and
-         FisherForecast.sigma. Cross-metric consistency rules out the
-         optimizer exploiting per-metric numerical noise.
-
-    Iteration count is intentionally not gated. With clean gradients,
-    L-BFGS-B can converge in a single line search at gtol=1e-7 if the
-    starting gradient already points usefully and ``|grad|`` falls
-    below tolerance after one step (which it does at PICO baseline).
+    The optimum must beat the PICO allocation under both ``sigma_r_from_channels`` and
+    ``FisherForecast.sigma``, which rules out an optimizer that exploits numerical noise.
+    The iteration count is not checked: one line search can reach gtol=1e-7.
     """
     freqs = np.asarray(opt_ctx.freqs)
     tier_idx = np.array([_tier_index_for_freq(float(f)) for f in freqs])
@@ -468,7 +384,7 @@ def test_lbfgs_finds_real_minimum_on_pico(opt_ctx, pico_instrument):
     n_det_pico = np.asarray(opt_ctx.n_det)
     n_total = float(n_det_pico.sum())
 
-    # Per-channel ratios within each tier (fixed by PICO).
+    # The split within each group stays at PICO's.
     in_tier_ratio = np.zeros_like(n_det_pico)
     for t in range(len(PICO_CHANNEL_TIERS)):
         mask = tier_idx == t
@@ -509,8 +425,7 @@ def test_lbfgs_finds_real_minimum_on_pico(opt_ctx, pico_instrument):
         f"sigma_opt ({res.fun:.6e}) >= sigma_pico ({sigma_pico:.6e}) "
         f"under the optimize.* metric -- optimizer found nothing.")
 
-    # Cross-metric consistency: the optimum should also be lower
-    # under FisherForecast.sigma. Build that path-by-hand.
+    # The same comparison with FisherForecast.sigma.
     from dataclasses import replace
     n_opt = np.asarray(tier_to_ndet(jnp.asarray(res.x)))
     new_channels = tuple(
