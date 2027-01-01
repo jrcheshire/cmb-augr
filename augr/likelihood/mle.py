@@ -78,6 +78,7 @@ def run_mle(
     log_prob: Callable[[jax.Array], jax.Array],
     init_position: jax.Array,
     *,
+    scale: jax.Array | None = None,
     max_iter: int = 200,
     g_tol: float = 1e-6,
     f_tol: float = 1e-12,
@@ -106,6 +107,12 @@ def run_mle(
         ``Posterior.log_prob``. Must be ``jax.value_and_grad``-able.
     init_position
         Initial unconstrained free vector ``(n_free,)``.
+    scale
+        Typical width of each parameter, ``(n_free,)``, e.g. ``sqrt(diag(fisher_cov))``.
+        The search then runs in ``(x - init_position) / scale``. Pass it for any
+        foreground posterior: the parameter widths span three decades, and without it
+        L-BFGS stops at ``max_iter`` short of the mode. ``g_tol`` and ``grad_norm`` are
+        then per unit of ``scale``. ``None`` searches in the raw parameters.
     max_iter
         Hard upper bound on L-BFGS update steps.
     g_tol
@@ -122,6 +129,14 @@ def run_mle(
     to return from a ``jax.jit``-ed function.
     """
     import optax
+
+    if scale is not None:
+        scale = jnp.asarray(scale)
+        res = run_mle(
+            lambda z: log_prob(init_position + scale * z), jnp.zeros_like(init_position),
+            max_iter=max_iter, g_tol=g_tol, f_tol=f_tol, memory_size=memory_size,
+        )
+        return eqx.tree_at(lambda r: r.x, res, init_position + scale * res.x)
 
     def loss_fn(u: jax.Array) -> jax.Array:
         return -log_prob(u)
@@ -244,6 +259,7 @@ def run_mle_search(
     log_prob: Callable[[jax.Array], jax.Array],
     init_positions: jax.Array,
     *,
+    scale: jax.Array | None = None,
     max_iter: int = 200,
     g_tol: float = 1e-6,
     f_tol: float = 1e-12,
@@ -255,7 +271,8 @@ def run_mle_search(
     or :func:`augr.likelihood.nuts.draw_fisher_inits`). The best-of-n is selected
     by ``nanargmax(all_log_prob)`` (NaN-safe; see Notes) regardless of per-start
     ``converged`` flags (non-convergence is a downstream diagnostic, not a filter
-    — matches MATLAB MLsearch).
+    — matches MATLAB MLsearch). ``scale`` is forwarded to :func:`run_mle`; pass
+    ``sqrt(diag(fisher_cov))`` for a foreground posterior.
 
     The starts run in a **Python loop**, not under ``jax.vmap``: each
     :func:`run_mle` is a ``jax.lax.while_loop`` whose vmapped iterates would sync
@@ -284,20 +301,15 @@ def run_mle_search(
         raise ValueError(
             f"init_positions must be 2-D (n_starts, n_free); got shape {init_positions.shape}"
         )
-    n_starts = init_positions.shape[0]
 
-    results: list[MLEResult] = []
-    for j in range(n_starts):
-        results.append(
-            run_mle(
-                log_prob,
-                init_positions[j],
-                max_iter=max_iter,
-                g_tol=g_tol,
-                f_tol=f_tol,
-                memory_size=memory_size,
-            )
+    @jax.jit  # one compilation for all starts
+    def fit(x0: jax.Array) -> MLEResult:
+        return run_mle(
+            log_prob, x0, scale=scale, max_iter=max_iter, g_tol=g_tol, f_tol=f_tol,
+            memory_size=memory_size,
         )
+
+    results = [fit(x0) for x0 in init_positions]
 
     all_x = jnp.stack([r.x for r in results], axis=0)
     all_log_prob = jnp.stack([r.log_prob for r in results], axis=0)

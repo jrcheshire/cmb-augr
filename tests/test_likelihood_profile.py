@@ -15,6 +15,8 @@ Two tiers:
 
 from __future__ import annotations
 
+import warnings
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -119,6 +121,38 @@ def test_profile_sigma_return_curve_and_guard():
         )
 
 
+def _badly_scaled_gaussian():
+    """Correlated 6-D Gaussian with widths over four decades: ``(log_prob, mean, cov)``."""
+    rng = np.random.default_rng(0)
+    a = rng.normal(size=(6, 6))
+    corr = a @ a.T + 2.0 * np.eye(6)
+    w = np.logspace(-3, 1, 6) / np.sqrt(np.diag(corr))
+    cov = corr * w[:, None] * w[None, :]
+    precision, mu = jnp.asarray(np.linalg.inv(cov)), jnp.asarray(rng.normal(size=6))
+
+    def log_prob(x):
+        d = x - mu
+        return -0.5 * d @ precision @ d
+
+    return log_prob, mu, cov
+
+
+def test_profile_sigma_is_exact_on_a_badly_scaled_gaussian():
+    """The inner fits converge when parameter widths span decades (foreground posteriors'
+    do), so the profile width equals the marginal one; fits cut short warn."""
+    log_prob, mu, cov = _badly_scaled_gaussian()
+    sigma = jnp.asarray(np.sqrt(np.diag(cov)))
+    names = list("abcdef")
+    transform = PositivityTransform.from_names(names, positive_params=frozenset())
+    kw = dict(n_grid=5, n_search=1, key=jax.random.PRNGKey(0))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        got = compute_profile_sigma(log_prob, names, "c", mu, sigma, transform, **kw)
+    np.testing.assert_allclose(got, float(sigma[2]), rtol=1e-6)
+    with pytest.warns(UserWarning, match="did not converge at"):
+        compute_profile_sigma(log_prob, names, "c", mu, sigma, transform, max_iter=1, **kw)
+
+
 # ---------------------------------------------------------------------------
 # Slow posterior tests
 # ---------------------------------------------------------------------------
@@ -163,7 +197,8 @@ def _setup(likelihood_cls, ell_max, delta_ell):
 
     x_fid = post.fiducial_full[post.free_idx]
     inits = draw_fisher_inits(x_fid, fisher_cov, transform, jax.random.PRNGKey(0), 4, scale=0.3)
-    mle = run_mle_search(post.log_prob, inits)
+    mle = run_mle_search(post.log_prob, inits, scale=fisher_sigma)
+    assert bool(mle.best.converged)
     return {
         "post": post,
         "transform": transform,
@@ -191,7 +226,7 @@ def test_gaussian_profile_and_hessian_match_fisher():
     hess_r = float(fam.sigmas[r_idx])
     # Gaussian likelihood → quadratic posterior: profile σ(r) == Hessian σ(r)
     # (both the full-covariance Gaussian curvature).
-    np.testing.assert_allclose(prof_r, hess_r, rtol=0.05)
+    np.testing.assert_allclose(prof_r, hess_r, rtol=5e-3)  # measured 1.1e-3
     # Both agree with the Knox FisherForecast; the residual gap is the per-bin
     # block (FisherForecast) vs dense (likelihood) Knox covariance at wide bins.
     np.testing.assert_allclose(prof_r, s["sigma_fisher_r"], rtol=0.12)

@@ -231,10 +231,10 @@ def _sample_posterior(
     inits_mle = draw_fisher_inits(
         x_fid, fisher_cov, transform, k_mle, n_starts_mle, scale=mle_scale
     )
-    mle = run_mle_search(post.log_prob, inits_mle)
+    dither = jnp.sqrt(jnp.diag(fisher_cov))
+    mle = run_mle_search(post.log_prob, inits_mle, scale=dither)
 
     # Over-dispersed NUTS starts dithered around the located mode.
-    dither = jnp.sqrt(jnp.diag(fisher_cov))
     inits = make_dithered_starts(mle.best.x, dither, n_chains, k_init)
     positions, info = run_nuts_chains(
         post.log_prob,
