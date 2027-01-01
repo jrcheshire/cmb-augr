@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+import mpmath as mp
 import numpy as np
 import pytest
 import scipy.optimize
@@ -172,9 +173,9 @@ class TestEigenvalueConditioningDiagnostic:
         as numerically non-positive (the smallest reaching ~ -0.3, not a
         rounding-floor artifact). LU/solve handles this regime as a
         whole-matrix operation and gives the correct Fisher contribution
-        (validated against mpmath @ 30 dps to <1% at bin 0, <1e-7 at
-        higher bins). This test confirms ``solve`` does not raise on the
-        worst-conditioned bin.
+        (validated against mpmath to <1% at bin 0, <1e-7 at higher
+        bins). Checked here on the worst-conditioned bin against a 40-digit
+        solve of the same matrix, so the reference follows the templates.
         """
         ells = opt_ctx.ells
         n_chan = opt_ctx.n_det.shape[0]
@@ -198,12 +199,15 @@ class TestEigenvalueConditioningDiagnostic:
             "linalg.solve produced non-finite F_b on the worst-conditioned "
             "bin; cov_b conditioning may have grown beyond LU's capacity.")
         F_rr = float(F_b0[opt_ctx.r_idx, opt_ctx.r_idx])
+        with mp.workdps(40):
+            j_r = mp.matrix(J_b0[:, opt_ctx.r_idx].tolist())
+            truth = float((j_r.T * mp.lu_solve(mp.matrix(cov_b0.tolist()), j_r))[0])
         print(f"\n[diag] bin 0 F_b[r,r] (fp64 solve) = {F_rr:.6e}; "
-              f"mpmath truth = 1.4356e+08")
-        # mpmath ground truth: 1.4356e8. Allow 5% (well above measured 0.6%).
-        assert abs(F_rr - 1.4356e+8) / 1.4356e+8 < 0.05, (
-            f"F_b[r,r] = {F_rr:.6e} drifted >5% from the mpmath truth "
-            f"1.4356e+8 -- check the cov_b build or the solve primitive.")
+              f"mpmath truth = {truth:.6e}")
+        # Measured 0.4%; allow 5%.
+        assert abs(F_rr - truth) / truth < 0.05, (
+            f"F_b[r,r] = {F_rr:.6e} is >5% from the mpmath truth {truth:.6e} "
+            f"-- check the solve primitive.")
 
 
 # ---------------------------------------------------------------------------

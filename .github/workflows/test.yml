@@ -49,8 +49,45 @@ jobs:
       - name: Run pytest (fast subset)
         run: pixi run test --durations=15 --shard ${{ matrix.shard }}/3
 
-  slow:
+  # PySM sky templates for the slow tests: downloaded once, with retries, then shared.
+  # Bump the key when scripts/fetch_pysm_templates.py needs more templates.
+  templates:
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_slow == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Look for cached templates
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.astropy/cache
+          key: pysm-templates-v1
+          lookup-only: true
+
+      - name: Set up pixi
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: prefix-dev/setup-pixi@v0.8.10
+        with:
+          pixi-version: v0.87.0
+          cache: true
+
+      - name: Download templates
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: pixi run python scripts/fetch_pysm_templates.py
+
+      - name: Save templates
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.astropy/cache
+          key: pysm-templates-v1
+
+  slow:
+    needs: templates
+    # Runs even if the download failed: most slow tests need no templates.
+    if: ${{ !cancelled() && needs.templates.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 180
     strategy:
@@ -70,13 +107,11 @@ jobs:
           pixi-version: v0.87.0
           cache: true
 
-      # PySM sky templates, so a run does not depend on the template server.
-      - name: Cache astropy downloads
-        uses: actions/cache@v4
+      - name: Restore PySM templates
+        uses: actions/cache/restore@v4
         with:
           path: ~/.astropy/cache
-          key: astropy-${{ matrix.shard }}-${{ github.run_id }}
-          restore-keys: astropy-${{ matrix.shard }}-
+          key: pysm-templates-v1
 
       - name: Run pytest (slow tests)
         run: pixi run test-slow --durations=15 --shard ${{ matrix.shard }}/8

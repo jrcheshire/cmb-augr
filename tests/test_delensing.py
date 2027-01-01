@@ -865,10 +865,10 @@ N0_REF_PATH = Path(__file__).resolve().parents[1] / "data" / "n0_reference_liteb
 TOL_FULLSKY_TT_BULK = 1e-3   # bulk-L window
 TOL_FULLSKY_TT_TAIL = 1e-3   # high-L (l > 2000) where both feel boundary trunc
 
-# TE carries a structural ~5% bulk-L residual the other four estimators do not;
-# see TestN0TEAgainstPlancklens. The band stops at L=1800 to avoid the C_TE
+# TE is weighted differently in augr and plancklens, so it agrees less closely than the
+# other four estimators; see TestN0TEAgainstPlancklens. The band stops at L=1800 to avoid the C_TE
 # zero-crossings near l~1850.
-TOL_FULLSKY_TE_BULK = 3e-2   # measured 2.35e-2
+TOL_FULLSKY_TE_BULK = 3e-2   # measured 2.35e-2 (te_filter='ho02_exact')
 L_BULK_TE = (10, 1800)
 
 L_BULK = (10, 2000)
@@ -1025,18 +1025,19 @@ class TestN0EBAgainstPlancklens:
 
 @pytest.mark.slow
 class TestN0TEAgainstPlancklens:
-    """Augr full-sky TE N_0 vs plancklens 'p_te' (symmetrized).
+    """Augr full-sky TE N_0, at its default filter, vs plancklens 'p_te' (symmetrized).
 
-    Locked at ``TOL_FULLSKY_TE_BULK`` (6e-2) in ``L_BULK_TE`` (10..1800), looser
-    than the <1e-3 lock-in for TT / EE / EB / TB. The looseness is structural:
+    Looser than the <1e-3 lock-in for TT / EE / EB / TB because the two estimators weight
+    the multipoles differently:
 
-    * Filters are aligned exactly -- the test passes
-      ``te_filter='strict_diagonal'`` to match plancklens's ``fal['te']=0``.
-    * ~5% symmetrization residual: plancklens ``p_te`` is ``g_pte + g_pet``, whose
-      variance carries a ``2 Cov(pte, pet)`` cross-Wick term that augr's
-      single-projection OkaHu Table I response does not reproduce.
-    * The band stops at L=1800 because the C_TE zero-crossings near L~1850 make
-      the relative error blow up to 10-20% where the response amplitude vanishes.
+    * augr's default ``te_filter='ho02_exact'`` is the minimum-variance TE filter. The
+      plancklens reference sets ``fal['te']=0``, so its weights leave out C_TE. augr's N_0
+      must therefore not exceed it, and measures 0-2.35% below it in ``L_BULK_TE``.
+    * ``te_filter='strict_diagonal'`` also leaves C_TE out, but is not the closer match
+      (5.4%, both signs): plancklens ``p_te`` is ``g_pte + g_pet``, whose
+      ``2 Cov(pte, pet)`` term augr's single-projection response does not reproduce.
+    * The band stops at L=1800 because the C_TE zero-crossings near L~1850 inflate the
+      relative error where the response amplitude vanishes.
 
     TE contributes ~1-2% to ``N_0^MV`` at space-experiment noise levels, so this
     propagates as <0.1% on N_0^MV and <1% on A_L.
@@ -1045,25 +1046,22 @@ class TestN0TEAgainstPlancklens:
     def test_te_max_rel_err_in_bulk(self):
         ref = _load_reference()
         spectra = _make_spectra(ref)
-        Ls = jnp.asarray(ref["Ls"], dtype=float)
-        nl_tt = jnp.asarray(ref["nl_tt"])
-        nl_ee = jnp.asarray(ref["nl_ee"])
+        Ls = np.asarray(ref["Ls"], dtype=float)
 
         augr_n0 = compute_n0_te(
-            Ls, spectra, nl_tt, nl_ee,
-            fullsky=True, te_filter='strict_diagonal',
+            jnp.asarray(Ls), spectra, jnp.asarray(ref["nl_tt"]), jnp.asarray(ref["nl_ee"]),
+            fullsky=True,
         )
-        ref_n0 = ref["n0_te"]
-        Ls_np = np.asarray(Ls)
-
-        err_bulk = _max_rel_err_in_window(augr_n0, ref_n0, Ls_np, *L_BULK_TE)
+        err_bulk = _max_rel_err_in_window(augr_n0, ref["n0_te"], Ls, *L_BULK_TE)
         assert err_bulk <= TOL_FULLSKY_TE_BULK, (
             f"full-sky N_0^TE: bulk-L max-rel-err = "
             f"{err_bulk:.4e} > {TOL_FULLSKY_TE_BULK:.4e}"
         )
+        bulk = (Ls >= L_BULK_TE[0]) & (Ls <= L_BULK_TE[1])
+        excess = np.max((np.asarray(augr_n0) / np.asarray(ref["n0_te"]) - 1.0)[bulk])
+        assert excess < 1e-3, f"minimum-variance N_0^TE exceeds plancklens by {excess:.2e}"
 
 
-@pytest.mark.slow
 class TestN0TBAgainstPlancklens:
     """Augr full-sky TB N_0 must match plancklens 'p_tb' (symmetrized)."""
 
