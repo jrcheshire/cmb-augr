@@ -161,3 +161,62 @@ def test_smooth_estimator_batches_and_rejects_bad_selection():
         np.testing.assert_allclose(m[i], mi, rtol=1e-10)
     with pytest.raises(ValueError, match="selection must be"):
         gnilc_fg_estimator(jnp.asarray(cov_t), jnp.asarray(cov_n), selection="soft")
+
+
+# --- CMB deprojection --------------------------------------------------------
+
+
+def _sky_covariances(n=7, n_fg=3, seed=0):
+    """(total, nuisance, FG mixing): CMB + noise nuisance and ``n_fg`` bright components."""
+    rng = np.random.default_rng(seed)
+    cov_n = np.ones((n, n)) + np.diag(rng.uniform(0.05, 0.3, n))
+    mix = rng.normal(size=(n, n_fg))
+    return cov_n + 50.0 * mix @ mix.T, cov_n, mix
+
+
+@pytest.mark.parametrize("selection", ["aic", "smooth"])
+def test_deprojection_removes_the_cmb_and_keeps_the_foregrounds(selection):
+    cov_t, cov_n, mix = _sky_covariances()
+    kw = dict(selection=selection, ridge=0.0)
+    plain, m = gnilc_fg_estimator(
+        jnp.asarray(cov_t), jnp.asarray(cov_n), deproject_cmb=False, **kw)
+    w, m_dep = gnilc_fg_estimator(jnp.asarray(cov_t), jnp.asarray(cov_n), deproject_cmb=True, **kw)
+    cmb = np.ones(len(cov_t))
+    assert np.max(np.abs(plain @ cmb)) > 0.05  # the leak being removed
+    np.testing.assert_allclose(w @ cmb, 0.0, atol=1e-12)
+    np.testing.assert_allclose(w @ mix, mix, atol=1e-8)
+    np.testing.assert_allclose(m, m_dep)
+    default, _ = gnilc_fg_estimator(jnp.asarray(cov_t), jnp.asarray(cov_n), **kw)
+    assert np.array_equal(default, w if selection == "smooth" else plain)
+
+
+def test_deprojection_matches_the_constrained_gls_form():
+    """BROOM ``gilcs.py`` with ``depro_cmb=0``: ``[F, 0] (GᵀR⁻¹G)⁻¹ GᵀR⁻¹``, ``G = [F, a]``.
+    Equal when the dropped modes carry no foreground (whitened eigenvalue 1)."""
+    cov_t, cov_n, mix = _sky_covariances()
+    w, m = gnilc_fg_estimator(jnp.asarray(cov_t), jnp.asarray(cov_n), ridge=0.0, deproject_cmb=True)
+    assert int(m) == mix.shape[1]
+    g = np.column_stack([mix, np.ones(len(cov_t))])
+    f0 = np.column_stack([mix, np.zeros(len(cov_t))])
+    ri = np.linalg.inv(cov_t)
+    np.testing.assert_allclose(w, f0 @ np.linalg.solve(g.T @ ri @ g, g.T @ ri), atol=1e-9)
+
+
+def test_deprojection_leaves_the_cmb_a_dimension():
+    """With every mode kept the AIC subspace is capped at n - 1, so the result is finite and
+    still blind to the CMB; the returned dimension is the one before the cap."""
+    cov_t, cov_n, _ = _sky_covariances(n=4, n_fg=4)
+    w, m = gnilc_fg_estimator(jnp.asarray(cov_t), jnp.asarray(cov_n), deproject_cmb=True)
+    assert int(m) == 4 and np.all(np.isfinite(w))
+    np.testing.assert_allclose(w @ np.ones(4), 0.0, atol=1e-8)
+
+
+def test_deprojected_smooth_estimator_derivative():
+    cov_t, cov_n, _ = _sky_covariances()
+
+    def w_of(c):
+        return gnilc_fg_estimator(
+            c, jnp.asarray(cov_n), selection="smooth", deproject_cmb=True)[0]
+
+    exact, fd = _jvp_vs_fd(w_of, cov_t, h=1e-6)
+    np.testing.assert_allclose(exact, fd, rtol=1e-6, atol=1e-6)

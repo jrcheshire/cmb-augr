@@ -315,7 +315,7 @@ def test_gnilc_localized_template_needs_enough_modes_per_patch() -> None:
     def ratio(**kw):
         _, cl, res = gnilc_residual_template(
             total, sky.cmb_qu, noise, BEAMS, lmax=lmax, nside=nside, selection="smooth",
-            localization_fwhm_arcmin=600.0, return_result=True, **kw
+            deproject_cmb=False, localization_fwhm_arcmin=600.0, return_result=True, **kw
         )
         bl2 = np.asarray(beam_bl(jnp.arange(lmax + 1.0), res.common_fwhm_arcmin)) ** 2
         truth = np.asarray(alm2cl(res.nilc_clean_alm(sky.fg_qu), lmax)) / bl2
@@ -327,6 +327,55 @@ def test_gnilc_localized_template_needs_enough_modes_per_patch() -> None:
     print("template / true residual: fixed", fixed, "scaled", scaled)
     assert np.all(fixed[:2] < 0.5)
     assert np.all((scaled > 0.6) & (scaled < 1.4))
+
+
+# --- CMB deprojection on maps ------------------------------------------------
+
+
+def _white_sky(n_band, n_fg, seed=0):
+    """(total, CMB, noise) white-noise band maps with ``n_fg`` independent foregrounds."""
+    rng = np.random.default_rng(seed)
+    npix = 12 * 16**2
+    cmb = np.broadcast_to(rng.normal(size=(1, 2, npix)), (n_band, 2, npix))
+    noise = 0.2 * rng.normal(size=(n_band, 2, npix))
+    mix = rng.normal(size=(n_band, n_fg))
+    fg = 5.0 * np.einsum("bk,kqp->bqp", mix, rng.normal(size=(n_fg, 2, npix)))
+    return jnp.asarray(cmb + noise + fg), jnp.asarray(cmb), jnp.asarray(noise)
+
+
+@pytest.mark.parametrize(
+    "localization", [None, pytest.param(2400.0, marks=pytest.mark.slow)])
+@pytest.mark.parametrize("selection", ["aic", "smooth"])
+def test_gnilc_deprojected_template_is_blind_to_the_cmb(selection, localization) -> None:
+    """The composed weights pass no CMB, for global and per-pixel weights, eager and jitted."""
+    total, cmb, noise = _white_sky(7, 2)
+    kw = dict(lmax=24, nside=16, selection=selection, localization_fwhm_arcmin=localization)
+    beams = (30.0,) * 7
+
+    def cmb_power(dep):
+        r = build_gnilc(total, cmb + noise, beams, deproject_cmb=dep, **kw)
+        return jnp.sum(alm2cl(r.fg_residual_alm(cmb), 24)[2:])
+
+    leak = float(cmb_power(False))
+    assert leak > 0.0
+    for p in (cmb_power(True), jax.jit(lambda: cmb_power(True))()):
+        assert float(p) < 1e-16 * max(leak, 1.0), (float(p), leak)
+
+
+def test_gnilc_deprojection_needs_a_spare_channel() -> None:
+    """Three foregrounds in three bands leave no dimension for the CMB: refused, also under
+    jit; fine with one band more than that."""
+    beams = (30.0,) * 7
+
+    def weights(n_band):
+        total, cmb, noise = _white_sky(n_band, 3)
+        return build_gnilc(total, cmb + noise, beams[:n_band], lmax=24, nside=16,
+                           selection="smooth").residual_weights  # deprojects by default
+
+    for run in (weights, lambda n: jax.jit(lambda: weights(n))()):
+        with pytest.raises(RuntimeError, match="do not fit in the active channels"):
+            run(3)
+        assert np.all(np.isfinite(run(5)))
 
 
 # --- gradients of the template, on a synthetic sky (no PySM download) --------
@@ -372,7 +421,8 @@ def _fd_over_ad(f, h):
 def test_gnilc_localized_smooth_gradient_matches_fd(fg_amp) -> None:
     """Per-pixel GNILC with ``selection="smooth"``: gradient == central FD at two steps,
     with foregrounds and without (measured 3e-5 at h = 1e-2, falling as h^2)."""
-    f = _synthetic_template(fg_amp, localization_fwhm_arcmin=1800.0, selection="smooth")
+    f = _synthetic_template(fg_amp, localization_fwhm_arcmin=1800.0, selection="smooth",
+                            deproject_cmb=False)  # 3 foregrounds in 4 bands
     assert abs(_fd_over_ad(f, 1e-2) - 1.0) < 3e-4
     assert abs(_fd_over_ad(f, 1e-3) - 1.0) < 3e-6
 

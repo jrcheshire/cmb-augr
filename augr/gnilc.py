@@ -60,12 +60,44 @@ and the gradient disagrees with finite differences at every useful step size. Wi
 foregrounds, ``m_bias=1`` keeps one arbitrary mode. ``selection="smooth"`` (cutoff 1.2, width
 0.1 in ``ln λ``) is differentiable in all these cases.
 
-Both selections pass CMB into the template. Measured on a |b| > 24-34 deg mask (d1s1, d10s5,
+Without ``deproject_cmb``, both selections pass CMB into the template. Measured on a |b| > 24-34 deg mask (d1s1, d10s5,
 d12s7; 4 and 9 bands; global and localized), as the mean over cases: 56% of the CMB B power
 for ``aic`` with ``m_bias=1``, 43% for ``smooth``, 5% for ``m_bias=0``. The template is then
 within a typical factor 1.4 of the true residual for the first two and 5 for the last. The
 leak is invisible where foregrounds dominate, and inflates the template (up to ~4x for
 ``aic``, ~2.6x for ``smooth``) where the true residual is below the lensing B power.
+
+``deproject_cmb``
+-----------------
+On by default for ``selection="smooth"``, off for ``"aic"``. Makes the foreground estimate
+blind to the CMB, at the price of whatever part of the
+foreground residual looks like the CMB (BROOM's ``depro_cmb=0``, and the same matrix when the
+dropped modes carry no foreground). The template over the true residual, on the mask above
+(three skies, 3 sims each):
+
+* PICO-like, 21 bands: without it up to ~120x too high at l > 45, where the residual is a few
+  percent of the lensing B power or less. With it, mostly 0.1-0.6 there, and 0.8-1.4 at
+  l < 6 for d1s1 and d10s5; for d12s7 the large-scale template can have the wrong sign.
+* 9 bands, bright residual: 0.5-0.9, against 0.3-4 without it.
+* 4 bands: the foregrounds take 3-4 modes, which leaves none for the CMB, and it raises.
+
+**For fitting r, a template that passes CMB also absorbs r.** Its CMB part holds the
+primordial B modes, so the fitted amplitude removes signal. 1000 simulations per sky with a
+PICO-like instrument, global weights, l = 2-99, template amplitude 1 +- 0.3, lensing known,
+true r = 0.01; bias on r in units of 1e-4 (the scatter is 7-22):
+
+============================  =====  =====  =====
+template                      d1s1   d10s5  d12s7
+============================  =====  =====  =====
+none                          -6     +1     +6
+``aic``, ``m_bias=1``         -15    -10    -29
+``smooth``                    -17    -38    -93
+``smooth``, deprojected       -6     0      +2
+============================  =====  =====  =====
+
+At r = 0 the deprojected template changes little: the foreground bias left without a template
+(+4 for d10s5, +10 for d12s7) stays at +3 and +8, because the part of the residual that looks
+like the CMB is the part it cannot see. With 9 bands the scatter on r exceeds these biases.
 
 Geometry-agnostic core
 ----------------------
@@ -79,8 +111,7 @@ Scope: **global** per-needlet-band weights by default (with ``m_bias=1`` the tem
 faithful without per-pixel domains); opt-in **per-pixel localization** via
 ``localization_fwhm_arcmin`` lets the AIC dimension and weights adapt to the local sky —
 the foreground subspace rises where the spectral index varies (e.g. near the Galactic
-plane), at the cost of per-pixel ``eigh``. ``depro_cmb`` (explicit CMB deprojection)
-deferred. B-only, full-sky, same conventions as :mod:`augr.nilc`. Requires the ``[compsep]``
+plane), at the cost of per-pixel ``eigh``. B-only, full-sky, same conventions as :mod:`augr.nilc`. Requires the ``[compsep]``
 extra (ducc0) for the SHTs.
 """
 
@@ -89,6 +120,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import partial
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -265,6 +297,25 @@ def _aic_m(lam_desc: jax.Array) -> jax.Array:
     return jnp.argmin(a_m, axis=-1)
 
 
+def _resolve_deproject(deproject_cmb: bool | None, selection: str) -> bool:
+    """``None`` means: on for ``selection="smooth"``, off for ``"aic"``."""
+    return selection == "smooth" if deproject_cmb is None else bool(deproject_cmb)
+
+
+def _deproject(proj: jax.Array, sed: jax.Array) -> jax.Array:
+    """Mode selector ``P`` changed so that it annihilates ``sed`` ``(..., n)``.
+
+    ``P' = P − (P a) (Qa)ᵀ / (aᵀ Q a)`` with ``Q = I − P``: then ``P' a = 0``, and ``P' u = u``
+    for every fully kept mode ``u``. It is the limit of a linear filter with signal
+    covariance ``P (I − P)⁻¹`` and infinite variance along ``a``, so it holds for the smooth
+    selector too. Undefined when ``a`` lies inside the kept subspace.
+    """
+    kept = jnp.einsum("...ij,...j->...i", proj, sed)
+    rest = sed - kept
+    norm = jnp.sum(sed * rest, axis=-1)[..., None, None]
+    return proj - kept[..., :, None] * rest[..., None, :] / norm
+
+
 def _gnilc_fg_estimator(
     cov_total: jax.Array,
     cov_nuis: jax.Array,
@@ -274,6 +325,7 @@ def _gnilc_fg_estimator(
     selection: str = "aic",
     cutoff: float = SMOOTH_CUTOFF,
     width: float = SMOOTH_WIDTH,
+    deproject_cmb: bool | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """GNILC foreground-estimator matrix ``W`` (n×n) and subspace dimension ``m``.
 
@@ -288,7 +340,14 @@ def _gnilc_fg_estimator(
     gradient is then wrong. ``selection="smooth"``: ``P`` is :func:`_smooth_projector` at
     ``cutoff`` / ``width``, differentiable everywhere; ``m`` is the (non-integer) effective
     dimension ``tr P``, and ``m_bias`` is not used.
+
+    ``deproject_cmb`` (``None``: on for ``"smooth"``, off for ``"aic"``) makes ``W``
+    annihilate the CMB (a vector of ones, in CMB
+    temperature units) while returning the fully kept modes unchanged (:func:`_deproject`).
+    The CMB then needs a dimension of its own: ``"aic"`` keeps at most ``n − 1`` modes, and
+    the result means little when the returned ``m`` (before that cap) exceeds ``n − 1``.
     """
+    deproject_cmb = _resolve_deproject(deproject_cmb, selection)
     r = _ridge(cov_total, ridge)
     r_n = _ridge(cov_nuis, ridge)
     cn_half, cn_ihalf = _matsqrt_pair(r_n)
@@ -296,12 +355,15 @@ def _gnilc_fg_estimator(
     if selection == "aic":
         lam = jax.lax.stop_gradient(jnp.linalg.eigvalsh(jax.lax.stop_gradient(m_mat)))
         m = _aic_m(jnp.flip(lam, axis=-1)) + int(m_bias)
-        proj = _top_projector(m_mat, m)
+        cap = m_mat.shape[-1] - int(deproject_cmb)
+        proj = _top_projector(m_mat, jnp.minimum(m, cap))
     elif selection == "smooth":
         proj = _smooth_projector(m_mat, float(cutoff), float(width))
         m = jnp.trace(proj, axis1=-2, axis2=-1)
     else:
         raise ValueError(f"selection must be 'aic' or 'smooth', got {selection!r}")
+    if deproject_cmb:
+        proj = _deproject(proj, jnp.sum(cn_ihalf, axis=-1))
     return cn_half @ proj @ cn_ihalf, m
 
 
@@ -334,6 +396,14 @@ def _localized_cov(beta_active, localization_fwhm_arcmin, *, lmax, nside, n_iter
         for i in range(n_act)
     ]
     return jnp.moveaxis(jnp.stack(rows, axis=0), 2, 0)  # (npix, n_act, n_act)
+
+
+_TOO_FEW_CHANNELS = (
+    "deproject_cmb=True: in some needlet band the foreground modes and the CMB do not fit in "
+    "the active channels (foreground dimension > channels - 1 in most of the sky), so the CMB "
+    "cannot be separated. Use more frequency bands, a higher smooth_cutoff or a lower m_bias, "
+    "or deproject_cmb=False (the template then contains CMB, and absorbs r in a fit)."
+)
 
 
 # ---------------------------------------------------------------------------
@@ -418,6 +488,7 @@ def build_gnilc(
     selection: str = "aic",
     smooth_cutoff: float = SMOOTH_CUTOFF,
     smooth_width: float = SMOOTH_WIDTH,
+    deproject_cmb: bool | None = None,
     n_iter: int = 3,
     beam_band_limit: float = 0.1,
     common_fwhm_arcmin: float | None = None,
@@ -444,6 +515,12 @@ def build_gnilc(
     ``selection`` / ``smooth_cutoff`` / ``smooth_width``: how foreground modes are kept
     (:func:`gnilc_fg_estimator`). Use ``selection="smooth"`` for gradients of the localized
     path: with the default ``"aic"`` they miss the per-pixel jumps in ``m``.
+
+    ``deproject_cmb`` (``None``: on for ``"smooth"``, off for ``"aic"``) removes the CMB from
+    the foreground estimate exactly. Use it with
+    many bands, for the level of a faint residual and for any fit of r: otherwise the
+    template absorbs part of r (module docstring). Raises when the channels are too few to
+    separate the two.
     """
     check_band_limit(lmax, nside)
     beams = tuple(float(b) for b in beam_fwhm_arcmin)
@@ -486,8 +563,10 @@ def build_gnilc(
     else:
         w_nilc = _global_weights(beta_tot, ridge, active)  # (J, n_band) NILC CMB weights
 
+    deproject_cmb = _resolve_deproject(deproject_cmb, selection)
     estimator_kw = dict(
-        m_bias=m_bias, ridge=ridge, selection=selection, cutoff=smooth_cutoff, width=smooth_width
+        m_bias=m_bias, ridge=ridge, selection=selection, cutoff=smooth_cutoff,
+        width=smooth_width, deproject_cmb=deproject_cmb,
     )
     n_j, n_band, npix = beta_tot.shape
     v_rows = []
@@ -520,6 +599,10 @@ def build_gnilc(
             v_rows.append(jnp.zeros(n_band).at[idx_j].set(v_active))
             if localized:
                 v_rows[-1] = jnp.broadcast_to(v_rows[-1][:, None], (n_band, npix))
+        if deproject_cmb:
+            v_rows[-1] = eqx.error_if(
+                v_rows[-1], jnp.mean(m > len(idx) - 1) > 0.5, _TOO_FEW_CHANNELS
+            )
         # Keep the AIC m as a JAX array (no int() — build_gnilc is traced under jax.grad
         # of the residual template); per-band scalar (global) or (npix,) map (localized).
         m_per_band.append(m)
@@ -554,6 +637,7 @@ def gnilc_residual_template(
     selection: str = "aic",
     smooth_cutoff: float = SMOOTH_CUTOFF,
     smooth_width: float = SMOOTH_WIDTH,
+    deproject_cmb: bool | None = None,
     n_iter: int = 3,
     f_sky: float = 1.0,
     beam_band_limit: float = 0.1,
@@ -577,7 +661,8 @@ def gnilc_residual_template(
         The nuisance covariance uses ``cmb_qu + noise_qu``.
     beam_fwhm_arcmin, lmax, nside, needlet_peaks, localization_fwhm_arcmin,
     localization_min_modes, m_bias, ridge,
-    selection, smooth_cutoff, smooth_width, n_iter, beam_band_limit, common_fwhm_arcmin
+    selection, smooth_cutoff, smooth_width, deproject_cmb, n_iter, beam_band_limit,
+    common_fwhm_arcmin
         As in :func:`build_gnilc` (``localization_fwhm_arcmin`` finite → per-pixel GNILC).
     f_sky
         Sky fraction (1/f_sky correction on the spectra).
@@ -603,6 +688,7 @@ def gnilc_residual_template(
         selection=selection,
         smooth_cutoff=smooth_cutoff,
         smooth_width=smooth_width,
+        deproject_cmb=deproject_cmb,
         n_iter=n_iter,
         beam_band_limit=beam_band_limit,
         common_fwhm_arcmin=common_fwhm_arcmin,
