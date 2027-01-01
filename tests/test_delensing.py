@@ -1115,6 +1115,7 @@ class TestN0TEAgainstPlancklens:
         assert excess < 1e-3, f"minimum-variance N_0^TE exceeds plancklens by {excess:.2e}"
 
 
+@pytest.mark.slow
 class TestN0TBAgainstPlancklens:
     """Augr full-sky TB N_0 must match plancklens 'p_tb' (symmetrized)."""
 
