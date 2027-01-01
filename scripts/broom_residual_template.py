@@ -1,35 +1,29 @@
-"""Produce MC-averaged post-NILC noise and Eq. 3.7 residual-template
-spectra via the BROOM pipeline, ready for consumption by augr.
+"""Run NILC + GNILC in BROOM and write binned noise and residual-template BB spectra.
 
-References:
-    Carones 2025 (arXiv:2510.20785) -- the residual-template / Eq. 3.7
-        noise-debiasing methodology this driver implements.
-    Carones et al. 2026 (arXiv:2604.14088) -- the BROOM package itself.
-
-Pipeline (per simulation):
-    get_input_data -> component_separation (NILC + GNILC)
-                   -> estimate_residuals (GNILC maps through NILC weights)
-                   -> _compute_spectra (anafast + mask)
-
-After the MC loop, the per-realization Cls are averaged and the Carones
-2025 (arXiv:2510.20785) Eq. 3.7 debiasing is applied:
+Per simulation: get_input_data, component_separation (NILC on B, GNILC on Q/U),
+estimate_residuals (GNILC foreground maps through the NILC weights), then masked anafast
+spectra. The spectra are averaged over simulations and the template is noise-debiased
+with Carones 2025 (arXiv:2510.20785) Eq. 3.7:
 
     C_ell^{f,res} = <C_ell^{f_tilde,res}> - <C_ell^{n_tilde}>
 
-Two npy products are written to data/broom_outputs/, each as an (n_bins, 2)
-array whose columns are (ell_center, C_ell^BB) in uK_CMB^2:
+BROOM itself is described in Carones et al. 2026 (arXiv:2604.14088).
 
-    {tag}_nl_bb.npy    -- post-NILC noise (C_ell of 'noise_residuals')
-    {tag}_tres_bb.npy  -- Eq. 3.7 debiased residual template
-    {tag}_fgds_bb.npy  -- ground-truth fgds residual (diagnostic)
+Outputs in data/broom_outputs/; ``tag`` encodes experiment, foregrounds, method, mask,
+noise options and nsims. The .npy files are (n_bins, 2) arrays of (ell_center, C_ell^BB)
+in uK_CMB^2; the .npz files hold ``ells`` and ``cl_persim`` (nsims, n_bins).
 
-where `tag` encodes experiment / fg_model / compsep / mask / nsims.
+    {tag}_nl_bb.npy, {tag}_nl_bb_persim.npz      post-NILC noise
+    {tag}_tres_bb.npy, {tag}_tres_bb_persim.npz  debiased residual template
+    {tag}_fgds_bb.npy                            true foreground residual (diagnostic)
+
+Simulations and BROOM products are cached in scripts/_broom_scratch/. Needs the ``broom``
+extra and PySM. scripts/validate_carones.py reads the outputs.
 
 Usage:
-    pixi run python scripts/broom_residual_template.py --nsims 50
-
-Note: first run populates scripts/_broom_scratch/inputs/ with PySM3-generated
-sims; several minutes at nside=64.
+    pixi run python scripts/broom_residual_template.py --nsims 50 --workers 4
+    pixi run python scripts/broom_residual_template.py --fg-model d10s5 --mask GAL40
+    pixi run python scripts/broom_residual_template.py --hits-prefix data/hit_maps/litebird_ptep_l2
 """
 
 from __future__ import annotations
@@ -61,7 +55,7 @@ from augr.parallel import process_pool
 _ARCMIN_PER_RAD = 10800.0 / math.pi
 
 # ---------------------------------------------------------------------------
-# Fixed configuration (constants; override via CLI where sensible)
+# Fixed configuration. main() overwrites FOREGROUND_MODELS, FG_TAG and EXPERIMENT.
 # ---------------------------------------------------------------------------
 
 NSIDE = 64
@@ -71,10 +65,8 @@ FOREGROUND_MODELS = ("d1", "s1")
 EXPERIMENT = "LiteBIRD_PTEP"
 MASK_TYPE_DEFAULT = "GAL60"
 
-# Carones 2025 (arXiv:2510.20785) ran two PySM combinations (Sec. 3.1):
-# a simpler d1s1 and a more complex d10s5 (3D MKD dust + S-PASS-rescaled
-# synchrotron). Both values appear in Carones Table 1 -- useful
-# comparison points across the foreground-complexity axis.
+# Foreground combinations of Carones 2025 Sec. 3.1: d1s1, and the more complex d10s5 (GNILC
+# single modified blackbody with spatially varying beta and T; S-PASS-rescaled synchrotron).
 _FG_MODEL_MAP: dict[str, tuple[str, str]] = {
     "d1s1": ("d1", "s1"),
     "d10s5": ("d10", "s5"),
@@ -105,7 +97,7 @@ OUTPUTS_DIR = HERE.parent / "data" / "broom_outputs"
 # ---------------------------------------------------------------------------
 
 def _needlet_merge_tag() -> str:
-    """BROOM's needlet-band tag: e.g. 'j0j13_j14j16_j17j18_j19j39'."""
+    """BROOM's needlet-band tag, e.g. 'j0j13_j14j16_j17j18_j19j39'."""
     bands = NEEDLET_BANDS
     return "_".join(
         f"j{lo}j{hi - 1}" for lo, hi in itertools.pairwise(bands)
@@ -119,11 +111,9 @@ def _nilc_path() -> str:
 
 
 def _gnilc_root_dir() -> Path:
-    """Discover the GNILC top-level directory dynamically.
+    """The single gilc_* output directory; exists only after GNILC has run.
 
-    BROOM appends hyperparameter tags (e.g. '_m+1_nls1-2-3') to the
-    directory name, so we find the unique gilc_* subdirectory after
-    GNILC has run.
+    BROOM appends hyperparameter tags (e.g. '_m+1_nls1-2-3') to the directory name.
     """
     base = SCRATCH / "outputs" / EXPERIMENT / FG_TAG
     candidates = sorted(p for p in base.iterdir() if p.is_dir()
@@ -141,17 +131,14 @@ def _gnilc_path() -> str:
 
 
 def _fgres_template_subpath() -> str:
-    """Residual template derived from GNILC total output (FG + noise)."""
+    """Residual template from the GNILC total output (foreground + noise)."""
     merge = _needlet_merge_tag()
     return (f"fgres_templates/{_gnilc_root_dir().name}_"
             f"mexican_B{NEEDLET_WIDTH}_{merge}")
 
 
 def _fgres_template_noise_subpath() -> str:
-    """Noise-only residual template (GNILC noise-residuals through NILC).
-
-    The Eq. 3.7 subtrahend.
-    """
+    """Noise-only residual template, the term subtracted in Eq. 3.7."""
     merge = _needlet_merge_tag()
     return (f"fgres_templates_noise/{_gnilc_root_dir().name}_"
             f"mexican_B{NEEDLET_WIDTH}_{merge}")
@@ -160,11 +147,9 @@ def _fgres_template_noise_subpath() -> str:
 def _output_tag(mask_type: str, nsims: int, hits_prefix: str | None = None,
                 knee_config: str | None = None,
                 cov_noise_debias_factor: float = 0.0) -> str:
-    """Filename tag encoding the instrument/FG/method/mask/noise/nsims.
+    """Filename tag encoding experiment, foregrounds, method, mask, noise options and nsims.
 
-    White-noise + debias=0 tag is unchanged from the pre-noise-realism
-    behavior.  Anisotropic noise contributes `_l2`; 1/f contributes
-    `_1f`; non-zero covariance-noise debias contributes `_debX.X`.
+    `_l2` marks hit maps, `_1f` a knee config and `_debX` a non-zero covariance-noise debias.
     """
     parts = [EXPERIMENT.lower(), FG_TAG, "nilc", mask_type.lower()]
     if hits_prefix is not None:
@@ -182,13 +167,10 @@ def _output_tag(mask_type: str, nsims: int, hits_prefix: str | None = None,
 # ---------------------------------------------------------------------------
 
 def _experiment_channel_tags(experiment: str) -> list[str]:
-    """Channel tags from BROOM's InstrumentConfig for the given experiment.
+    """Channel tags of a BROOM experiment, in channel order.
 
-    Defers to BROOM's own tag-generation (via a throwaway Configs
-    built with all generators disabled) so the tags we use for
-    hit-map filename lookup and knee-config alignment match exactly
-    what BROOM expects downstream.  Avoids reimplementing the
-    dupe-frequency `aGHz`/`bGHz` suffix logic.
+    Read from a throwaway Configs so that they match BROOM's own tags, including the
+    `aGHz`/`bGHz` suffixes for repeated frequencies.
     """
     cfg = Configs(config={
         "experiment": experiment,
@@ -205,12 +187,11 @@ def _experiment_channel_tags(experiment: str) -> list[str]:
 
 
 def _load_knee_config(path: Path, channel_tags: list[str]) -> tuple[list[float], list[float]]:
-    """Load per-channel 1/f config from JSON aligned to channel order.
+    """Per-channel (ell_knee, alpha_knee) lists from JSON, in channel order.
 
-    JSON schema: {channel_tag: {"ell_knee": float, "alpha_knee": float}}.
-    Must cover every channel -- raises ValueError on gaps.  Convention:
-    alpha_knee < 0 for 1/f that rises at low ell; BROOM applies
-    N_ell *= 1 + (ell / ell_knee)^alpha_knee.
+    JSON schema: {channel_tag: {"ell_knee": float, "alpha_knee": float}}. Raises ValueError
+    unless every channel is present. BROOM applies N_ell *= 1 + (ell / ell_knee)^alpha_knee,
+    so alpha_knee < 0 rises at low ell.
     """
     raw = json.loads(Path(path).read_text())
     missing = [t for t in channel_tags if t not in raw]
@@ -232,18 +213,14 @@ def _build_instrument_override(
     hits_prefix: str | None = None,
     knee_config_path: str | None = None,
 ) -> tuple[dict, list[str]] | tuple[None, list[str]]:
-    """Build an instrument-dict override with hit-map + 1/f knobs applied.
+    """(instrument_dict, channel_tags) for `config["instrument"]` with hit maps and/or 1/f.
 
-    Returns (None, channel_tags) when neither override is set -- the
-    caller should stay on the experiment-YAML path.  Returns
-    (instrument_dict, channel_tags) otherwise; the dict is ready to
-    drop into `config["instrument"]`.
+    The dict is None when neither option is set, and the experiment YAML is used as is.
+    BROOM ignores these keys at the top level of the config when `experiment` is set.
 
-    Hit-map normalization: `depth_I` and `depth_P` are divided by
-    `augr.hit_maps.mean_pixel_rescale_factor(hits)` so the sky-averaged
-    pixel noise variance equals the YAML-spec value.  BROOM's
-    internal max=1 normalization then leaves the ecliptic poles
-    deeper than spec and the equator shallower.
+    `depth_I` and `depth_P` are divided by `augr.hit_maps.mean_pixel_rescale_factor(hits)`
+    because BROOM normalizes hit maps to max = 1: the YAML depth then describes the mean
+    surveyed pixel, with the ecliptic poles deeper and the equator shallower.
     """
     yaml_path = BROOM_ROOT / "utils" / "experiments.yaml"
     with open(yaml_path) as f:
@@ -258,12 +235,8 @@ def _build_instrument_override(
         return None, tags
 
     if hits_prefix is not None:
-        # v1: all channels share the same analytic L2 hit map (produced
-        # by make_hit_maps.py).  We read only the first channel's file
-        # to compute `k`; the uniform rescale applied to every channel's
-        # depth is only correct under that shared-map assumption.  A
-        # future per-channel (feedhorn-offset) pass would need to read
-        # each file and compute k per channel.
+        # One rescale factor for all channels: valid because make_hit_maps.py writes the same
+        # map for every channel. Per-channel maps would need a factor per channel.
         first_fits = Path(f"{hits_prefix}_{tags[0]}.fits")
         if not first_fits.exists():
             raise FileNotFoundError(
@@ -287,15 +260,7 @@ def _build_instrument_override(
 
 
 def _experiment_name_for_aperture(aperture_m: float) -> str:
-    """Path-discriminator experiment name for a given aperture.
-
-    Used wherever the existing code reads `EXPERIMENT` for cache /
-    output directory naming.  cm-precision keeps a (1.0, 5.0)-m grid
-    distinct and lexicographically sortable.  Tagged `pico_apXXXX`
-    because the underlying channels come from `pico_like` (21 bands
-    of the published PICO mission-study table) with beams scaled to
-    the requested aperture.
-    """
+    """Cache and output name for an aperture [m], in cm: 1.4 -> 'pico_ap0140'."""
     return f"pico_ap{round(aperture_m * 100):04d}"
 
 
@@ -303,25 +268,15 @@ def _build_pico_like_instrument(
     aperture_m: float,
     hits_prefix: str | None = None,
 ) -> tuple[dict, list[str]]:
-    """Build BROOM instrument-dict + channel tags from `pico_like`.
+    """BROOM instrument dict and channel tags from `pico_like(aperture_m)`.
 
-    Translates the augr ``Instrument`` (from ``pico_like(aperture_m=
-    ...)`` -- 21 PICO bands with FWHM scaled by 1.4/aperture_m) into
-    the BROOM ``InstrumentConfig`` dict schema (frequency / depth_I /
-    depth_P / fwhm / bandwidth / beams), so BROOM consumes the custom
-    aperture-varying telescope via the ``config["instrument"] = <dict>``
-    override path documented in the BROOM-API gotchas memory.
+    21 PICO bands with the beams scaled by 1.4 / aperture_m. Depths are
 
-    depth_P [μK·arcmin] = √(w_inv [μK²·sr]) × (10800/π),
-    depth_I = depth_P / √2.  ``white_noise_power`` already includes
-    the polarization √2, so ``√w_inv`` is the polarization noise.
+        depth_P [uK arcmin] = sqrt(w_inv [uK^2 sr]) * 10800/pi,  depth_I = depth_P / sqrt(2)
 
-    With ``hits_prefix`` set, additionally reads the first channel's
-    hit-map FITS, divides depth_I/P by ``mean_pixel_rescale_factor``
-    so the sky-averaged pixel noise variance matches spec (BROOM's
-    internal max-1 normalization would otherwise push the spec to
-    the deepest pixel), and injects ``path_hits_maps``. Generate the
-    FITS first via ``scripts/make_hit_maps.py --pico-like``.
+    where `white_noise_power` already includes the polarization sqrt(2). `hits_prefix` is
+    handled as in `_build_instrument_override`; write its maps with
+    `scripts/make_hit_maps.py --pico-like`.
     """
     inst = pico_like(aperture_m=aperture_m)
     n_chan = len(inst.channels)
@@ -342,16 +297,11 @@ def _build_pico_like_instrument(
         "beams": "gaussian",
         "path_beams": "",
     }
-    # Match BROOM's own auto-generated tag convention for unique
-    # frequencies (`f"{nu}GHz"`); pico_like's 21 bands are unique.
+    # BROOM's tag for unique frequencies.
     tags = [f"{nu}GHz" for nu in instrument_dict["frequency"]]
 
     if hits_prefix is not None:
-        # All channels share the v1 envelope hit map (same FITS, just
-        # per-channel filenames for BROOM's API). Read tag[0] only;
-        # the uniform rescale applied to every channel's depth is only
-        # correct under that shared-map assumption. Future per-feedhorn
-        # offsets would need per-channel reads.
+        # One rescale factor for all channels; see _build_instrument_override.
         first_fits = Path(f"{hits_prefix}_{tags[0]}.fits")
         if not first_fits.exists():
             raise FileNotFoundError(
@@ -375,17 +325,9 @@ def _build_pico_like_instrument(
 # ---------------------------------------------------------------------------
 
 def _input_cache_tag(has_hits: bool, has_knee: bool) -> str:
-    """Suffix for cached noise/total alms paths.
+    """Suffix of the cached noise and total alms: "alms", or "l2" / "1f" / "l2_1f".
 
-    Keeps "alms" as the default so the white-noise cache directory
-    built by prior runs stays valid; hit-map and 1/f runs go to
-    separate subpaths so noise regenerates correctly.
-
-    Intentionally does NOT include `cov_noise_debias_factor`: the
-    debias setting only affects compsep weights, not the simulated
-    noise alms themselves, so the sim cache can be reused across
-    debias values (and `_output_tag` carries the `debX` suffix for
-    product-file naming).
+    The covariance-noise debias is left out because it changes the weights, not the sims.
     """
     parts = []
     if has_hits:
@@ -399,6 +341,7 @@ def _base_config(nsims: int, mask_type: str,
                  instrument_override: dict | None = None,
                  input_cache_tag: str = "alms",
                  cov_noise_debias_factor: float = 0.0) -> dict:
+    """BROOM config dict; main() and _run_one_sim attach the residual and spectra blocks."""
     sims = SCRATCH / "inputs" / EXPERIMENT
     cfg = {
         # General
@@ -466,9 +409,7 @@ def _base_config(nsims: int, mask_type: str,
         "save_spectra": True,
         "save_mask": False,
 
-        # The active compsep / residual / spectra blocks are attached in
-        # main() at the right phase (needed to resolve the GNILC path
-        # suffix after GNILC has actually run).
+        # compsep_residuals and compute_spectra need the GNILC path, known only after it has run.
         "compsep": _compsep_blocks(cov_noise_debias_factor),
         "compsep_residuals": [],
         "compute_spectra": [],
@@ -479,18 +420,11 @@ def _base_config(nsims: int, mask_type: str,
 
 
 def _compsep_blocks(debias_factor: float = 0.0) -> list[dict]:
-    """Two compsep blocks: NILC on scalar B, and GNILC on QU for FG maps.
+    """Compsep blocks: NILC on scalar B, and GNILC on Q/U for the foreground maps.
 
-    GNILC hyperparameters follow Carones 2025 Sec. 3.2 (m(n_hat) + 1 modes,
-    full CMB deprojection except at the lowest needlet band).
-
-    `debias_factor` broadcasts to all needlet bands for both ILC and
-    GILC `cov_noise_debias`.  Default 0.0 matches prior behavior.
-
-    `depro_cmb` and `m_bias` below are length-4 by construction of the
-    current `NEEDLET_BANDS` (5 boundaries -> 4 bands); the assert
-    guards against a latent mismatch if `NEEDLET_BANDS` is later
-    edited without updating those lists.
+    GNILC hyperparameters follow Carones 2025 Sec. 3.2: m(n_hat) + 1 modes and full CMB
+    deprojection, except in the lowest needlet band. `debias_factor` is applied to every
+    needlet band as `cov_noise_debias`, for both methods.
     """
     n_bands = len(NEEDLET_BANDS) - 1
     assert n_bands == 4, (
@@ -576,20 +510,11 @@ def _spectra_block(mask_type: str) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 def _run_one_sim(args: tuple) -> None:
-    """Worker entrypoint: builds a fresh BROOM ``Configs`` from the parent's
-    config dict and runs one sim's get_input_data → component_separation →
-    estimate_residuals chain.
+    """Pool worker: one sim through get_input_data, component_separation, estimate_residuals.
 
-    Each worker has its own Configs to avoid the in-place
-    `compsep_residuals` mutation footgun (BROOM's
-    `estimate_residuals` stamps `nsim_weights` on
-    `config.compsep_residuals[0]`, so sharing a single Configs across
-    sims leaks weights across sims).
-
-    Module globals EXPERIMENT / FG_TAG / FOREGROUND_MODELS govern
-    path resolution in helper functions; spawn-mode workers re-import
-    the module fresh and don't see main()'s mutations of these, so
-    the parent threads them in via args.
+    Builds its own Configs, because estimate_residuals writes `nsim_weights` into
+    `config.compsep_residuals[0]`. The module globals used for paths are passed in `args`:
+    a spawned worker re-imports the module and does not see the values main() set.
     """
     nsim_idx, config_dict, experiment, fg_tag, fg_models = args
     global EXPERIMENT, FG_TAG, FOREGROUND_MODELS
@@ -610,17 +535,10 @@ def _run_one_sim(args: tuple) -> None:
 
 
 def run_all_sims(config_dict: dict, n_workers: int = 1) -> Configs:
-    """Phase 1: per-sim get_input_data + compsep + estimate_residuals.
+    """Run every sim of `config_dict`, serially or in `n_workers` processes.
 
-    With ``n_workers > 1``, parallelizes the embarrassingly-parallel MC
-    loop via :func:`augr.parallel.process_pool`, which uses a
-    spawn-context ``multiprocessing.Pool``, pins BLAS threads to 1 in
-    the parent env (children inherit), and sets ``AUGR_DELENS_WORKERS``
-    so any nested ``iterate_delensing`` call inside a worker doesn't
-    oversubscribe.
-
-    Returns a fresh ``Configs`` built from the same dict for the
-    caller's Phase 2 (spectra) work.
+    Returns a Configs for the spectra step. :func:`augr.parallel.process_pool` pins BLAS to
+    one thread per worker.
     """
     nsims = config_dict["nsims"]
     nsim_start = config_dict.get("nsim_start", 0)
@@ -634,8 +552,8 @@ def run_all_sims(config_dict: dict, n_workers: int = 1) -> Configs:
             data = get_input_data(cfg, nsim=tag)
             print(f"[{tag}] component_separation (NILC + GNILC)")
             component_separation(cfg, data, nsim=tag)
-            # estimate_residuals mutates compsep_residuals in-place; rebuild
-            # fresh each iteration so nsim_weights does not leak across sims.
+            # Rebuilt every iteration: estimate_residuals writes nsim_weights into it, which
+            # would otherwise carry over to the next sim.
             cfg.compsep_residuals = _compsep_residuals_block()
             print(f"[{tag}] estimate_residuals")
             estimate_residuals(cfg, nsim=tag)
@@ -656,6 +574,7 @@ def run_all_sims(config_dict: dict, n_workers: int = 1) -> Configs:
 
 
 def compute_all_spectra(config: Configs) -> None:
+    """Masked spectra of every component and sim."""
     print("\n=== compute_spectra across MC ===")
     _compute_spectra(config)
 
@@ -666,6 +585,7 @@ def compute_all_spectra(config: Configs) -> None:
 
 def _spectrum_file(component_subpath: str, component_label: str,
                    nsim: int, mask_type: str) -> Path:
+    """Path of one BB spectrum written by BROOM."""
     tag = _format_nsim(nsim)
     base = (SCRATCH / "outputs" / EXPERIMENT / FG_TAG / _nilc_path()
             / "spectra" / mask_type / component_subpath)
@@ -675,7 +595,7 @@ def _spectrum_file(component_subpath: str, component_label: str,
 
 def load_mc_spectra(component_subpath: str, component_label: str,
                     nsims: int, mask_type: str) -> np.ndarray:
-    """Load per-realization BB spectra, stack shape (nsims, nbins)."""
+    """Per-realization BB spectra, shape (nsims, n_bins)."""
     arrs = []
     for nsim in range(nsims):
         path = _spectrum_file(component_subpath, component_label, nsim,
@@ -686,7 +606,7 @@ def load_mc_spectra(component_subpath: str, component_label: str,
 
 def _bandpower_ell_centres(n_bins: int, bin_width: int = 5,
                            lmin: int = 2) -> np.ndarray:
-    """Reconstruct BROOM's bandpower centres from the binning convention."""
+    """Centres of BROOM's uniform bins of `bin_width` multipoles starting at `lmin`."""
     ell_lo = np.arange(n_bins) * bin_width + lmin
     return ell_lo + (bin_width - 1) / 2.0
 
@@ -697,7 +617,7 @@ def _bandpower_ell_centres(n_bins: int, bin_width: int = 5,
 
 def _save_product(out_path: Path, ell_centres: np.ndarray,
                   cl_bb: np.ndarray) -> None:
-    """Write a 2-column (ell_center, C_ell^BB) array as .npy."""
+    """Write a (n_bins, 2) array of (ell_center, C_ell^BB) as .npy."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     stacked = np.column_stack([ell_centres, cl_bb])
     np.save(out_path, stacked)
@@ -706,12 +626,7 @@ def _save_product(out_path: Path, ell_centres: np.ndarray,
 
 def _save_persim(out_path: Path, ell_centres: np.ndarray,
                  cl_persim: np.ndarray) -> None:
-    """Write per-sim (nsims, n_bins) BB spectra as .npz with `ells`, `cl_persim`.
-
-    Used for downstream consumers that want the realization-level
-    scatter (e.g. plotting median + percentile bands of sigma(r) across
-    sims). Companion to `_save_product` which writes only the MC mean.
-    """
+    """Write per-sim BB spectra (nsims, n_bins) as .npz with `ells` and `cl_persim`."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     np.savez(out_path, ells=ell_centres, cl_persim=cl_persim)
     print(f"  wrote {out_path}  shape=ells{ell_centres.shape} "
@@ -786,11 +701,7 @@ def main() -> None:
     args = _parse_args()
     SCRATCH.mkdir(parents=True, exist_ok=True)
 
-    # Reassign the FG-model and (if --aperture-m) experiment module globals
-    # from the CLI choices. Done here (rather than threading a parameter
-    # through every helper) because the downstream path helpers
-    # (_gnilc_root_dir, _output_tag, _base_config, ...) all read
-    # FG_TAG / FOREGROUND_MODELS / EXPERIMENT at module level.
+    # The path helpers read these module globals.
     global FOREGROUND_MODELS, FG_TAG, EXPERIMENT
     FOREGROUND_MODELS = _FG_MODEL_MAP[args.fg_model]
     FG_TAG = args.fg_model
@@ -859,11 +770,8 @@ def main() -> None:
     nl_mean = nl_post.mean(0)
     fgds_mean = fgds_res.mean(0)
 
-    # Per-sim debiased template: subtract the *MC-mean* noise from each
-    # raw sim. Keeps each sim independent (per-sim FG variation), with
-    # the noise-debias correction applied uniformly across sims rather
-    # than as per-sim subtraction (which would mix sim-i noise into the
-    # sim-i template, changing the statistical interpretation).
+    # Subtract the MC-mean noise from each sim: subtracting sim i's own noise spectrum would
+    # change the statistics of the per-sim template.
     tres_persim = tres_raw - tres_noise.mean(0)[None, :]
     nl_persim = nl_post
 

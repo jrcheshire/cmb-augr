@@ -1,9 +1,12 @@
 #!/usr/bin/env python
-"""Mollweide hit-map visualizations for the LiteBIRD and Planck configs.
+"""Mollweide plots of the Falcons.jl hit maps for the LiteBIRD and Planck scans.
 
-Reads the FITS hitmaps produced by validate_hk.jl and validate_hk_planck.jl
-and writes a 2-panel comparison PNG to data/falcons_validation/hitmaps_mollview.png.
-Both maps are in the ecliptic frame (Falcons coord='E').
+Reads data/falcons_validation/hitmap_{litebird,planck}_nside128.fits, written by
+validate_hk.jl and validate_hk_planck.jl (ecliptic frame, hits per pixel at 1 Hz). Writes
+hitmap_mollview_{litebird,planck}.png and the stacked hitmaps_mollview.png there. No options.
+
+Usage:
+    pixi run python scripts/falcons_validation/plot_hitmaps.py
 """
 from __future__ import annotations
 
@@ -38,7 +41,7 @@ CONFIGS = [
 
 
 def make_one_panel(cfg: dict) -> Path:
-    """Render one config's Mollweide to its own PNG. Returns path."""
+    """Plot one configuration to its own PNG and return the path."""
     path = DATADIR / f"hitmap_{cfg['tag']}_nside128.fits"
     hits = fits.getdata(str(path)).astype(float)
     observed = hits > 0
@@ -82,7 +85,7 @@ def main() -> int:
     for p in paths:
         print(f"wrote {p}")
 
-    # Combined 2-panel figure by stitching the per-config PNGs.
+    # Stack the per-config PNGs.
     from matplotlib.image import imread
     fig, axes = plt.subplots(len(paths), 1, figsize=(10, 5.0 * len(paths)))
     if len(paths) == 1:

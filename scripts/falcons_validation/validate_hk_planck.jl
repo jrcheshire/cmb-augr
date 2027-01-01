@@ -1,8 +1,13 @@
 #!/usr/bin/env julia
-# Run Falcons.jl with Planck-style scan params (alpha=7.5 deg, beta=85 deg,
-# T_prec = 6 months, T_spin = 1 min, 1 yr) and dump h_k for k=1,2,4.
-# Uses Falcons' built-in `get_satellite("Planck")` preset for the scan params,
-# overrides nside/duration/sampling for our target.
+# Run Falcons.jl on its built-in Planck scan preset (alpha = 7.5 deg, beta = 85 deg,
+# T_prec = 6 months, T_spin = 1 min) and write h_k for k = 1, 2, 4 and the hit map to
+# data/falcons_validation/. nside, duration (3 yr), sampling rate and frame are overridden
+# below. Conventions and setup are those of validate_hk.jl.
+#
+# Outputs: h{k}_planck_nside128.fits, hitmap_planck_nside128.fits, metadata_planck.txt.
+#
+# Usage, from scripts/falcons_validation/:
+#   julia --project=. validate_hk_planck.jl
 
 using Falcons
 using FITSIO
@@ -50,7 +55,7 @@ write(fh, Float64.(field.hitmap))
 close(fh)
 println("  wrote $hitpath")
 
-# Metadata sidecar
+# Scan parameters and conventions, for the record.
 meta_path = joinpath(OUTDIR, "metadata_planck.txt")
 open(meta_path, "w") do io
     println(io, "# Falcons.jl h_k validation, Planck-like params")

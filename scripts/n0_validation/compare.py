@@ -1,51 +1,23 @@
-"""compare.py - Compare augr.delensing N_0 against the plancklens reference.
+"""compare.py - compare augr's full-sky N_0 with the plancklens reference.
 
-Loads the NPZ produced by ``run_plancklens.py``, runs
-``augr.delensing.compute_n0_*`` on the *same* nl_tt / nl_ee / nl_bb /
-LensingSpectra inputs in full-sky mode, plots the ratio, and prints
-max-relative-error per L band.
+Reads the NPZ written by run_plancklens.py, runs ``augr.delensing.compute_n0_*`` with
+``fullsky=True`` on the spectra stored in it, prints the relative error per L band and
+writes figures/n0_ratios.png.
 
-The plancklens reference covers seven QE keys:
+  TT, EE, EB, TB  same estimator in both codes; agree to <1e-3 at L = 10-2000.
+  TE              run with ``te_filter='strict_diagonal'`` to match the zero TE filter of the
+                  reference. Agrees to <6e-2 at L = 10-1800: the variance of plancklens's
+                  symmetric 'p_te' has a cross term that augr's response leaves out. The
+                  relative error is larger near the zero crossing of C_TE at l ~ 1850.
+  PP, MV          diagnostic only: plancklens combines the estimators jointly, augr with the
+                  diagonal Hu & Okamoto 2002 Eq. 22, which is never below the joint result.
 
-  - ``ptt``    -> ``n0_tt``  compared to ``augr.compute_n0_tt(fullsky=True)``           [<1e-3 in bulk-L]
-  - ``pee``    -> ``n0_ee``  compared to ``augr.compute_n0_ee(fullsky=True)``           [<1e-3 in bulk-L]
-  - ``p_eb``   -> ``n0_eb``  compared to ``augr.compute_n0_eb(fullsky=True)``           [<1e-3 in bulk-L]
-  - ``p_tb``   -> ``n0_tb``  compared to ``augr.compute_n0_tb(fullsky=True)``           [<1e-3 in bulk-L]
-  - ``p_te``   -> ``n0_te``  compared to ``augr.compute_n0_te(fullsky=True,             [<6e-2 in bulk-L]
-                                                                te_filter='strict_diagonal')``
-  - ``p_p``    -> ``n0_pp``  compared to ``MV(augr.compute_n0_ee, augr.compute_n0_eb, fullsky=True)``  [diagnostic]
-  - ``p``      -> ``n0_mv``  compared to ``augr.compute_n0_mv(fullsky=True)``                          [diagnostic]
+Flat-sky N_0 differs from the full-sky reference by (L+1)^2 / L^2 at low L and is checked by
+controlled_input_test.py. TE is discussed in derivation.md.
 
-**Apples-to-apples comparisons:** TT, EE, EB, TB, TE. TE uses the
-``te_filter='strict_diagonal'`` arm to match plancklens's
-``fal['te']=0`` convention (production default is HO02 Eq. 13
-diagonal-approximation `1/(C_TT*C_EE + C_TE^2)`). TE has a 6e-2
-gate rather than 1e-3 because plancklens's symmetric ``'p_te'`` =
-pte+pet variance carries a cross-Wick contraction that the OkaHu
-single-projection form does not (~5% structural floor; 10-20%
-relative residual at C_TE zero-crossings near l~1850). See
-``derivation.md`` "TE structural residual" for the diagnosis.
-
-**Diagnostic only:** ``p_p`` and ``p`` keys include the inter-
-estimator cross-correlations (joint GMV combination), while augr's
-``compute_n0_mv`` and the manual MV of EE/EB use the diagonal HO02
-Eq. 22 ``1 / Sum_alpha (1/N_alpha)``. The diagonal MV is *strictly*
-larger than the joint GMV at scales where multiple estimators
-contribute significantly. PP/MV ratios are eyes-on, NOT a tolerance
-test.
-
-Flat-sky augr is NOT a meaningful comparison against plancklens
-(which is full-sky natively). The flat-sky-vs-full-sky geometric
-factor of ``(L+1)^2 / L^2`` at low L plus the C(l) shape interaction
-at all L will dominate any flat-sky-vs-full-sky ratio. Flat-sky augr
-is validated against an analytic closed form by
-``controlled_input_test.py``; this script only validates full-sky.
-
-Run in the augr pixi env:
-
-    pixi run python scripts/n0_validation/compare.py [--ref REF.npz]
-
-Diagnostic figures go to ``scripts/n0_validation/figures/`` (gitignored).
+Usage:
+    pixi run python scripts/n0_validation/compare.py
+    pixi run python scripts/n0_validation/compare.py --ref data/n0_reference_litebird.npz
 """
 
 from __future__ import annotations
@@ -56,10 +28,9 @@ from pathlib import Path
 
 import numpy as np
 
-# Estimators that the plancklens reference NPZ exposes (see
-# run_plancklens.py).
-PERESTIMATOR_KEYS = ("tt", "ee", "eb", "tb", "te")  # apples-to-apples per-estimator
-DIAGNOSTIC_KEYS = ("pp", "mv")                       # joint-GMV vs diagonal-MV diagnostic
+# Estimators in the reference NPZ.
+PERESTIMATOR_KEYS = ("tt", "ee", "eb", "tb", "te")  # compared one to one
+DIAGNOSTIC_KEYS = ("pp", "mv")                       # joint vs diagonal combination
 REF_ESTIMATORS = PERESTIMATOR_KEYS + DIAGNOSTIC_KEYS
 
 L_BANDS = (
@@ -70,20 +41,16 @@ L_BANDS = (
 
 
 def load_reference(path: Path) -> dict:
-    """Load the plancklens reference NPZ, return as a plain dict."""
+    """The reference NPZ as a dict."""
     npz = np.load(path, allow_pickle=True)
     out = {k: npz[k] for k in npz.files}
     return out
 
 
 def compute_augr_n0(ref: dict) -> dict:
-    """Run augr.delensing.compute_n0_* full-sky on the reference inputs.
+    """augr full-sky N_0 on the reference spectra, keyed like ``REF_ESTIMATORS``.
 
-    Returns a dict with all 7 keys present in the reference NPZ:
-    ``tt``, ``ee``, ``eb``, ``tb``, ``te`` (per-estimator, apples-to-apples
-    against plancklens 'ptt' / 'pee' / 'p_eb' / 'p_tb' / 'p_te'), plus
-    ``pp`` (= diagonal MV of EE/EB) and ``mv`` (= full diagonal MV) as
-    joint-GMV-vs-diagonal-MV diagnostics.
+    ``pp`` is the diagonal combination of EE and EB, ``mv`` that of all five estimators.
     """
     import jax.numpy as jnp
 
@@ -118,7 +85,7 @@ def compute_augr_n0(ref: dict) -> dict:
     n0_ee = np.asarray(compute_n0_ee(Ls, spectra, nl_ee, fullsky=True))
     n0_eb = np.asarray(compute_n0_eb(Ls, spectra, nl_ee, nl_bb, fullsky=True))
     n0_tb = np.asarray(compute_n0_tb(Ls, spectra, nl_tt, nl_bb, fullsky=True))
-    # TE: select strict-diagonal filter to match plancklens 'fal[te]=0'.
+    # Matches the reference filter; the default 'ho02_exact' includes C_TE.
     n0_te = np.asarray(compute_n0_te(Ls, spectra, nl_tt, nl_ee,
                                      fullsky=True,
                                      te_filter='strict_diagonal'))
@@ -132,7 +99,7 @@ def compute_augr_n0(ref: dict) -> dict:
 
 
 def relative_error(augr: np.ndarray, ref: np.ndarray) -> np.ndarray:
-    """|augr - ref| / |ref|, with safe handling at ref=0/inf."""
+    """|augr - ref| / |ref|; NaN where undefined."""
     finite = np.isfinite(augr) & np.isfinite(ref) & (ref != 0)
     out = np.full_like(augr, np.nan, dtype=float)
     out[finite] = np.abs(augr[finite] - ref[finite]) / np.abs(ref[finite])
@@ -140,7 +107,7 @@ def relative_error(augr: np.ndarray, ref: np.ndarray) -> np.ndarray:
 
 
 def report_band(rel_err: np.ndarray, Ls: np.ndarray) -> None:
-    """Print max rel-err per L band."""
+    """Print the maximum and median relative error per L band."""
     for label, lo, hi in L_BANDS:
         mask = (Ls >= lo) & (Ls <= hi)
         if not mask.any():
@@ -156,6 +123,7 @@ def report_band(rel_err: np.ndarray, Ls: np.ndarray) -> None:
 
 
 def plot_ratios(ref: dict, augr_full: dict, out_dir: Path) -> None:
+    """Plot augr / plancklens against L for every estimator."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -173,9 +141,7 @@ def plot_ratios(ref: dict, augr_full: dict, out_dir: Path) -> None:
         ax.set_title(f"N_0^{est.upper()}")
         ax.set_xlabel("L")
         ax.set_ylabel("ratio")
-        # Per-estimator ylims: tight on the per-estimator apples-to-apples
-        # axes (TT/EE/EB/TB <1e-3, TE <6e-2), wider on the diagnostic
-        # joint-vs-diagonal MV axes.
+        # Axis limits follow the expected agreement of each estimator.
         if est in ("tt", "ee", "eb", "tb"):
             ax.set_ylim(0.99, 1.01)
         elif est == "te":

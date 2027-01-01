@@ -1,15 +1,11 @@
-"""cmilc_diagnostics.py — constrained-moment ILC (cMILC) vs blind NILC.
+"""cmilc_diagnostics.py - foreground residual of constrained-moment ILC vs blind NILC.
 
-Builds a small multi-band sim and cleans it two ways — blind **NILC**
-(:func:`augr.nilc.nilc_clean`) and **cMILC** (:func:`augr.cmilc.cmilc_clean`, default
-cMILC08) — then compares the foreground residual (true ``fg_qu`` through each cleaner's
-weights) per ℓ-band and runs the ``A_res`` Fisher with each, printing σ(r) (baseline /
-A_res flat / A_res Gaussian) and the FG-leakage bias Δr.
-
-cMILC deprojects the dust + sync moment SEDs explicitly, so on a spatially-varying-β sky
-(``--fg-model d10s5`` / ``d10s6``) it nulls the moment that blind NILC leaves as residual.
-The per-band ``cMILC ÷ NILC`` residual ratio shows *which* ℓ-scales (and, by comparing
-``--moments cmilc06`` vs ``cmilc08``, which moments) drive the surviving foreground.
+Cleans one multi-band sim with NILC (:func:`augr.nilc.nilc_clean`) and with cMILC
+(:func:`augr.cmilc.cmilc_clean`), projects the true foreground maps through each set of
+weights, and prints the residual spectrum per ell band, sigma(r) (no template, ``A_res`` flat,
+``A_res`` Gaussian) and the foreground bias Delta r. cMILC nulls the dust and synchrotron
+moment SEDs listed by ``--moments``, at the cost of more noise; the moments matter on skies
+with spatially varying spectral indices (``d10s5``, ``d10s6``). Needs the ``compsep`` extra.
 
 Usage:
     pixi run python examples/cmilc_diagnostics.py --fg-model d10s5 --nside 64
@@ -29,8 +25,8 @@ from augr.gnilc import alm2cl
 from augr.nilc_forecast import nilc_forecast, nilc_spectra
 from augr.pipeline import ForecastConfig, clean_sky
 
-# Illustrative wide-band space-mission-like config (not a study design). 8 bands so cMILC08
-# (6 constraints) keeps >=2 DoF for the variance minimization at every needlet band.
+# Illustrative wide-band space-mission configuration. 8 bands leave cMILC08 (6 constraints)
+# at least 2 degrees of freedom to minimize the variance in every needlet band.
 FREQS = (30.0, 45.0, 95.0, 150.0, 220.0, 280.0, 353.0, 402.0)
 BEAMS = (72.0, 52.0, 28.0, 20.0, 14.0, 12.0, 10.0, 9.0)  # arcmin
 W_INV = jnp.array([2.0e-4, 1.2e-4, 5.0e-5, 5.0e-5, 8.0e-5, 1.5e-4, 4.0e-4, 6.0e-4])  # μK²·sr
@@ -76,7 +72,7 @@ def main() -> None:
     cleaned = clean_sky(cfg)
     res_nilc, spec_nilc = cleaned.cleaner_result, cleaned.spectra
 
-    # cMILC on the same sim maps (one sim, two cleaners).
+    # cMILC on the same sim maps.
     res_cmilc, info = cmilc_clean(
         cleaned.total_qu,
         BEAMS,

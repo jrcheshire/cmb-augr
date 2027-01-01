@@ -1,19 +1,18 @@
-"""plot_cutsky_hl_demo.py — illustrate the map-based HL-NUTS sigma(r) machinery.
+"""plot_cutsky_hl_demo.py - Hamimeche-Lewis vs Gaussian posterior on r, on synthetic bandpowers.
 
-A *methods demonstration* (synthetic data, not a science result): builds a single
-cleaned-BB-map forecast at the reionization bump (ell 2-50) with a synthetic
-Monte-Carlo ensemble (analytic Knox covariance + a chi^2 draw), then shows the two
-things the cut-sky HL bridge (:mod:`augr.likelihood.from_cutsky`) delivers:
+Builds a single cleaned-map BB forecast at ell 2-50 with an analytic Knox covariance and a
+scaled-chi^2 bandpower ensemble, then draws two panels (:mod:`augr.likelihood.from_cutsky`):
 
-* **Left** — the marginal posterior ``P(r)``: the Gaussian/Knox-Fisher Gaussian, the
-  Gaussian-likelihood NUTS (parity), and the Hamimeche-Lewis NUTS. HL is wider and
-  right-skewed at low mode count — the non-Gaussian widening the Knox Fisher misses.
-* **Right** — the KS calibration of the lowest bump bin: the cleaned-bandpower
-  empirical CDF vs the Gaussian model and the scaled-chi^2 (HL-implied) model, with
-  the :func:`augr.likelihood.bandpower_ks` verdict that *decides* which likelihood to
-  headline.
+* Left: marginal P(r) from the Fisher Gaussian, NUTS on the Gaussian likelihood (which should
+  match it) and NUTS on the Hamimeche-Lewis likelihood (wider and right-skewed at low mode count).
+* Right: empirical CDF of the lowest bin against the Gaussian and scaled-chi^2 models, with the
+  likelihood recommended by :func:`augr.likelihood.bandpower_ks`.
 
-Run:  pixi run python examples/plot_cutsky_hl_demo.py --out cutsky_hl_demo.png
+Needs the ``sampling`` extra (blackjax, optax).
+
+Usage:
+    pixi run python examples/plot_cutsky_hl_demo.py --out cutsky_hl_demo.png
+    pixi run python examples/plot_cutsky_hl_demo.py --nsims 1000 --n-chains 4 --samples 2000
 """
 
 from __future__ import annotations
@@ -43,6 +42,7 @@ R_FID = 0.01
 
 
 class _SyntheticMC:
+    """The three attributes of an MC result that the cut-sky likelihood builders read."""
     def __init__(self, covariance, mean_bandpower, debiased_bandpowers):
         self.covariance = covariance
         self.mean_bandpower = mean_bandpower
@@ -50,7 +50,7 @@ class _SyntheticMC:
 
 
 def _synthetic_case(n_sims, seed):
-    """Cleaned-map SignalModel + synthetic chi^2 MC at the bump (analytic Knox cov)."""
+    """Cleaned-map SignalModel and a chi^2 bandpower ensemble with its Knox covariance."""
     ells = jnp.arange(2, 260, dtype=float)
     template_cl = 5e-5 * (ells / 80.0) ** (-0.4)
     sm, inst = build_cutsky_signal_model(
@@ -71,7 +71,7 @@ def _synthetic_case(n_sims, seed):
 
 
 def _r_samples(mc, sm, inst, fid, kind, fisher_cov, key, *, n_chains, warmup, samples):
-    """Constrained r posterior samples for one likelihood kind."""
+    """Posterior samples of r and their marginal sigma for one likelihood ``kind``."""
     post, transform, free_names, _lik = posterior_from_cutsky_mc(mc, sm, fid, likelihood_kind=kind)
     x_fid = post.fiducial_full[post.free_idx]
     k_mle, k_init, k_run = jax.random.split(key, 3)
@@ -111,7 +111,7 @@ def main() -> None:
 
     sm, inst, fid, _fid_vec, mc = _synthetic_case(args.nsims, args.seed)
 
-    # Fisher baseline (sigma + the Gaussian curve) and the init covariance.
+    # Fisher forecast: sigma(r), and the covariance that scales the chain starts.
     ff = FisherForecast(
         sm, inst, fid, priors={}, fixed_params=[], external_covariance=jnp.asarray(mc.covariance)
     )

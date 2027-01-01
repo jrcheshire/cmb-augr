@@ -1,24 +1,16 @@
-"""Generate per-channel L2 hit-map FITS files for BROOM.
+"""Write per-channel HEALPix hit maps of an L2 scan for BROOM.
 
-Writes one HEALPix FITS file per channel of the requested BROOM
-experiment, named `{prefix}_{channel_tag}.fits` to match BROOM's
-`path_hits_maps` convention. All channels share the same analytic
-L2 hit map (envelope model from `augr.hit_maps.l2_hit_map`);
-per-channel feedhorn offsets are not modeled.
+Writes ``{prefix}_{channel_tag}.fits`` for every channel of a BROOM experiment, the names
+BROOM's ``path_hits_maps`` expects. All channels get the same analytic map
+(:func:`augr.hit_maps.l2_hit_map`, arbitrary normalization); feedhorn offsets are not
+modeled. Pass the prefix to ``broom_residual_template.py --hits-prefix``. Needs the
+``broom`` extra.
 
 Usage:
-    pixi run python scripts/make_hit_maps.py \\
-        --prefix data/hit_maps/litebird_ptep_l2 \\
-        --experiment LiteBIRD_PTEP \\
-        --nside 64
-
-Optional:
-    --spin-angle-deg 50.0       # alpha
-    --precession-angle-deg 45.0 # beta
-    --coord G                   # or E, C
-
-Downstream: pass the prefix to `broom_residual_template.py
---hits-prefix ...` and BROOM will pick up the per-channel files.
+    pixi run python scripts/make_hit_maps.py --prefix data/hit_maps/litebird_ptep_l2 --nside 64
+    pixi run python scripts/make_hit_maps.py --prefix data/hit_maps/pico_l2 --pico-like
+    pixi run python scripts/make_hit_maps.py --prefix data/hit_maps/wide \\
+        --spin-angle-deg 65 --precession-angle-deg 30 --overwrite
 """
 
 from __future__ import annotations
@@ -40,11 +32,9 @@ BROOM_EXPERIMENTS_YAML = (
 
 
 def _channel_tags(experiment: str, nside: int) -> list[str]:
-    """Channel tags from BROOM's InstrumentConfig for the given experiment.
+    """Channel tags of a BROOM experiment, read from BROOM itself so the file names match.
 
-    Uses BROOM's own tag-generation so names match what
-    `broom_residual_template.py` and the compsep pipeline expect
-    (handles duplicate frequencies via `aGHz`/`bGHz` suffixes).
+    Repeated frequencies get `aGHz`/`bGHz` suffixes.
     """
     cfg = Configs(config={
         "experiment": experiment,
@@ -61,16 +51,10 @@ def _channel_tags(experiment: str, nside: int) -> list[str]:
 
 
 def _channel_tags_pico_like() -> list[str]:
-    """Channel tags for the `pico_like` 21-band channel set.
+    """Channel tags of `pico_like` (`f"{nu}GHz"`, BROOM's tag for unique frequencies).
 
-    Mirrors the convention applied in
-    `broom_residual_template.py:_build_pico_like_instrument`
-    (`f"{nu}GHz"`, matching BROOM's auto-generation for unique
-    frequencies). Independent of aperture: pico_like's frequencies
-    are aperture-invariant; only beams scale with aperture, and the
-    hit-map content itself is aperture-independent (it's a pure
-    scan-strategy envelope), so a single file set written here
-    serves any --aperture-m sweep value downstream.
+    Neither the frequencies nor the hit map depend on the aperture, so one set of files
+    serves every `broom_residual_template.py --aperture-m`.
     """
     inst = pico_like()
     return [f"{ch.nu_ghz}GHz" for ch in inst.channels]

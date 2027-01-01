@@ -1,18 +1,12 @@
-"""Stop 4 visualization: |h_k|^2 and arg(h_k) vs declination at lat=-90.
+"""Plot |h_2|^2 and arg(h_2) against declination for detectors off the boresight.
 
-The reveal: at lat = -90 deg, the off-axis correction in chi2alpha is
-a uniform shift in alpha across all decks (chi2alpha's az calculation
-does not depend on thetaref). Therefore for a single detector,
+At lat = -90 deg the off-axis correction shifts the polarization angle by the same amount at
+every deck angle, so for a single detector |h_k|^2 is set by the deck schedule alone, while
+arg(h_k) varies with declination and focal-plane position. The map does not depend on RA.
+Uses the BICEP 4-deck schedule at focal-plane radii 0, 1, 2 and 4 deg. Writes
+02_offaxis_map.png next to this script, for 02_offaxis_map.md. No options.
 
-    |h_k|^2  is set by the deck schedule alone   (uniform in dec, RA).
-    arg(h_k) carries the focal-plane / dec geometry (varies with dec).
-
-This script plots both as a function of declination across the BICEP
-CMB field, for the boresight and a representative off-axis detector,
-making the amplitude flatness vs phase variation visible. The 2-D map
-is RA-invariant, so a 1-D plot vs dec captures the full structure.
-
-Run:
+Usage:
     pixi run python scripts/southpole_derivation/02_offaxis_map.py
 """
 from __future__ import annotations
@@ -34,6 +28,7 @@ THETA_FP = 45.0
 
 
 def _hk(r_deg: float, k: int) -> np.ndarray:
+    """h_k along DEC_GRID for a detector at radius ``r_deg``."""
     return np.array(h_k_offaxis(
         DEC_GRID, DECKS, r_deg=r_deg, theta_fp_deg=THETA_FP, chi_deg=CHI, k=k,
     ))

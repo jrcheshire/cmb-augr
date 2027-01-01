@@ -1,24 +1,19 @@
-"""eig_design_demo.py -- cost-constrained Bayesian design optimization (Gaussian EIG).
+"""eig_design_demo.py - instrument design by expected information gain under a cost budget.
 
-A *methods demonstration* on the tiny CMB-only config: maximize the r-marginal Expected
-Information Gain (``EIG_r = -log sigma(r) + const``) over a noise + beam design under a
-$ budget, via ``augr.eig.design_objective`` + ``augr.cost``. It shows the three things
-the scaffolding delivers:
+Maximizes the r-marginal expected information gain, ``EIG_r = -log sigma(r) + const``, over
+three log-scales applied to a fiducial 3-band design: detector counts, mission years and beam
+FWHM. The sky is CMB-only, and cost enters as a penalty above ``--budget-factor`` times the
+fiducial cost (:mod:`augr.eig`, :mod:`augr.cost`). NET and efficiency carry no cost, so they
+are held fixed: free, they would run to their bounds. The same descent is repeated on
+sigma(r), which has the same optimum (up to the overshoot the soft budget allows) because
+EIG_r is a monotone function of sigma(r). Prints EIG_r, sigma(r) and cost before and after,
+and the distance between the two optima.
 
-* **The budget turns a run-to-the-boundary descent into an interior optimum.** Without a
-  cost (huge budget) the design drives detectors / mission / aperture up without limit
-  (sigma(r) keeps shrinking); with a real budget the optimum sits at the budget wall.
-* **EIG_r improves** vs the fiducial design under the same budget.
-* **The EIG_r optimum coincides with the sigma(r) optimum** (the Gaussian equivalence:
-  r-marginal EIG is a monotone reparametrization of sigma(r)).
+Needs the ``compsep`` extra (ducc0), or ``masking`` (jaxht) with ``--backend jht``.
 
-The design is parametrized by three log-scales applied to the fiducial design --
-detector count, mission years, and beam FWHM -- the cost-bearing knobs (NET / efficiency
-have no cost term, so they are held fixed: optimizing them is the runaway the budget does
-*not* fix). Tiny (nside=16, CMB-only, no PySM) so it runs on a laptop CPU in a few
-minutes; pass ``--backend jht`` to run the transforms on a GPU.
-
-Run:  pixi run python examples/eig_design_demo.py
+Usage:
+    pixi run python examples/eig_design_demo.py
+    pixi run python examples/eig_design_demo.py --maxiter 30 --n-sims 32 --budget-factor 2
 """
 
 from __future__ import annotations
@@ -45,7 +40,7 @@ from augr.signal import SignalModel
 from augr.spectra import CMBSpectra
 from augr.spectrum_stages import make_cutsky_mc_context, mc_cutsky_cov_traced
 
-# Fiducial 3-band design (cost-free NET / efficiency held fixed).
+# Fiducial 3-band design.
 FREQS = (90.0, 150.0, 220.0)
 BEAMS = (40.0, 30.0, 20.0)
 N_DET = (200.0, 400.0, 200.0)
@@ -56,7 +51,7 @@ F_SKY = 0.6
 
 
 def build_contexts(n_sims, *, nside, lmax):
-    """mc_ctx + opt_ctx + cleaner for the tiny CMB-only config."""
+    """Monte-Carlo context, optimization context and cleaner for the CMB-only configuration."""
     ell_max, delta_ell, ell_per_bin_below = lmax, 8, 2
     ls = load_lensing_spectra()
     cl_ee = jnp.clip(ls.cl_ee_len[: lmax + 1], 0.0, None)
@@ -127,7 +122,7 @@ def _design_from_theta(theta):
 
 
 def _metrics(theta, mc_ctx, opt_ctx, cleaner, cost_model):
-    """(EIG_r, sigma(r), cost) at a design — the readable diagnostics, not the objective."""
+    """(EIG_r, sigma(r), cost [$M]) of the design at ``theta``."""
     n_det, net, eta, yr, bf, bp = _design_from_theta(theta)
     w_inv = w_inv_from_noise_design(n_det, net, eta, yr, mc_ctx.f_sky)
     cov = mc_cutsky_cov_traced(w_inv, mc_ctx, cleaner, beam_fwhm=bf, beam_p=bp).covariance
@@ -137,6 +132,7 @@ def _metrics(theta, mc_ctx, opt_ctx, cleaner, cost_model):
 
 
 def _optimize(mc_ctx, opt_ctx, cleaner, cost_model, budget, *, objective, penalty_weight, maxiter):
+    """L-BFGS-B minimum of ``design_objective`` over the three log-scales, from zero."""
     def loss(theta):
         n_det, net, eta, yr, bf, bp = _design_from_theta(jnp.asarray(theta))
         return design_objective(
@@ -225,7 +221,6 @@ def main():
     print(f"  optimized: EIG_r={eig1:.4f}   sigma(r)={sig1:.4e}   cost={cost1:.1f} $M")
     print(f"  scales: n_det x{s_ndet:.2f}  mission x{s_mission:.2f}  beam x{s_beam:.2f}")
 
-    # The sigma(r) objective under the same budget should land at the same design.
     print("\noptimizing sigma(r) under the same budget (equivalence check) ...")
     theta_sig = _optimize(
         mc_ctx,

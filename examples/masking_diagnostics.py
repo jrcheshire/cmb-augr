@@ -1,22 +1,19 @@
-"""masking_diagnostics.py — cut-sky B-mode estimator: purity null, transfer, fidelity.
+"""masking_diagnostics.py - transfer, E->B leakage and fidelity of the cut-sky BB estimator.
 
-Demonstrates the masked-Wiener B-mode estimator (:mod:`augr.masking`, built on
-jht) on single-cleaned-map validation sims:
+Runs the masked-Wiener estimator (:mod:`augr.masking`) on single-map CMB sims behind a
+Galactic mask and prints, per ell bin:
 
-* the **purity null** — inject realistic *lensed EE* with B=0 and show the
-  recovered B power (the E→B leakage) is ≪ the lensing-BB floor, reported as a
-  **Δr-equivalent** (leakage as a fraction of the tensor r=1 template) so it can
-  be compared to a typical σ(r) ~ 10⁻³;
-* the **transfer function** F_b (from B-only sims; absorbs the beam B_ℓ² and the
-  Wiener gain) and the **fidelity** of the debiased recovery of an injected
-  r=r_fid BB.
+* ``F_b``: transfer function from B-only sims; absorbs the beam B_ell^2 and the Wiener gain.
+* ``leak/lensBB``: B power recovered from lensed E with B = 0, over the lensing BB.
+* ``Δr-equiv``: the same leakage over F_b and the tensor r = 1 template.
+* ``fidelity``: mean debiased recovery of an injected r = ``--r-fid`` BB, over the input.
 
-This is the estimator-level check behind the gated tests in
-``tests/test_masking.py``; the production wiring (per-band foregrounds, MC
-covariance, instrument sweep) lands separately.
+Every sim carries white noise of variance ``--var-pix``, so ``F_b`` and the leakage include
+its noise bias. Needs the ``masking`` (jaxht) and ``compsep`` (ducc0) extras.
 
 Usage:
     pixi run python examples/masking_diagnostics.py --nside 256 --f-sky 0.6 --nsims 4
+    pixi run python examples/masking_diagnostics.py --nside 32 --lmax 48 --ell-max 40 --nsims 2
 """
 
 from __future__ import annotations
@@ -103,11 +100,10 @@ def main() -> None:
     )
     leak = mk.leakage_template(rec_e)
 
-    # purity null: leakage as Δr-equivalent (leak corrected by the transfer, mapped
-    # through the tensor template). Δr_b = (leak_b / F_b) / C_b^{tensor,r=1}.
+    # Leakage over the transfer and the tensor template: Δr_b = (leak_b / F_b) / C_b^{r=1}.
     dr_equiv = np.asarray((leak / F) / tensor_r1_b)
 
-    # fidelity: mean debiased recovery over held-out B-only sims
+    # fidelity: mean debiased recovery over independent B-only sims
     deb = jnp.stack(
         [
             mk.debias_bandpower(

@@ -1,19 +1,18 @@
-"""nilc_diagnostics.py — intrinsic validation figure for the differentiable NILC.
+"""nilc_diagnostics.py - figure of the intrinsic diagnostics of the differentiable NILC.
 
-Runs the empirical needlet ILC on a small multi-band PySM sim and produces the
-four intrinsic diagnostics (no external truth required):
+Cleans one multi-band PySM sim and plots four panels against ell:
 
-  1. Post-NILC noise N_ell^BB vs the analytic inverse-variance ILC floor.
-  2. Residual-foreground C_ell^BB vs the input foreground (suppression factor).
-  3. CMB transfer T_ell = cleaned-CMB x common-res-CMB / auto  (signal loss).
-  4. Leakage correlation rho_ell between the residual and the input foreground.
+  1. Post-NILC noise N_ell^BB and the analytic inverse-variance floor.
+  2. Residual foreground C_ell^BB and the input foreground (lowest-frequency band).
+  3. CMB transfer T_ell = <cleaned CMB x input CMB> / <input CMB auto>.
+  4. Correlation rho_ell between the residual and the input foreground.
 
-Also prints sigma(r) (baseline / A_res flat / A_res Gaussian) and the FG-leakage
-bias Delta r from the Fisher wiring. The band list / beams here are illustrative;
-the aperture sweep that turns these into D_min is the JPL-side Stage-6 driver.
+Also prints the low-ell foreground suppression, sigma(r) (no template, ``A_res`` flat,
+``A_res`` Gaussian) and the foreground bias Delta r. Needs the ``compsep`` extra.
 
 Usage:
     pixi run python examples/nilc_diagnostics.py --fg-model d1s1 --out nilc_diag.png
+    pixi run python examples/nilc_diagnostics.py --nside 128 --lmax 256 --uniform-hits
 """
 
 from __future__ import annotations
@@ -34,7 +33,7 @@ from augr.nilc_forecast import (
 )
 from augr.pipeline import ForecastConfig, clean_sky, forecast_cleaned
 
-# Illustrative wide-band space-mission-like configuration (not a study design).
+# Illustrative wide-band space-mission configuration.
 FREQS = (30.0, 44.0, 95.0, 150.0, 280.0)
 BEAMS = (72.0, 52.0, 28.0, 20.0, 12.0)  # arcmin
 W_INV = (2.0e-4, 1.2e-4, 5.0e-5, 5.0e-5, 1.5e-4)  # uK^2 sr per band

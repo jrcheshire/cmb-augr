@@ -1,8 +1,8 @@
 """Download the PySM templates the slow tests read, retrying failed transfers.
 
-CI runs this once and shares the astropy cache with every slow-test job, so the test
-jobs do not each download from the template server. Usable locally to warm the cache::
+Fills the astropy cache. CI runs it once and shares the cache with every slow-test job.
 
+Usage:
     pixi run python scripts/fetch_pysm_templates.py
 """
 
@@ -21,7 +21,7 @@ WAIT_S = 30.0
 
 
 def fetch(fg_model: str) -> None:
-    """Build the sky, which reads (and so caches) its templates; retry on network errors."""
+    """Build the sky, which reads and so caches its templates; retry on network errors."""
     from augr.compsep_sims import _seeded_component_config
 
     for attempt in range(1, ATTEMPTS + 1):

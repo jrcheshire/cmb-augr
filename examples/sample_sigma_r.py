@@ -1,25 +1,19 @@
-"""sample_sigma_r.py — Fisher vs NUTS σ(r): the non-Gaussian bandpower widening.
+"""sample_sigma_r.py - sigma(r) from the Fisher matrix vs NUTS on two bandpower likelihoods.
 
-Builds an Asimov forecast and reports σ(r) three ways:
+On a 90/150/220 GHz Asimov forecast with Gaussian foregrounds, prints sigma(r) from
 
-  * **Fisher** (``FisherForecast.sigma``) — the Gaussian/Knox curvature;
-  * **Gaussian-likelihood NUTS** — sampling that same Gaussian (a parity check:
-    it must recover the Fisher σ(r) up to Monte-Carlo error);
-  * **Hamimeche-Lewis NUTS** — the non-Gaussian bandpower likelihood, which is
-    wider at low mode count (the reionization bump).
+  * ``FisherForecast.sigma`` (Gaussian bandpower likelihood at the fiducial);
+  * NUTS on that Gaussian likelihood, which must recover the Fisher value;
+  * NUTS on the Hamimeche-Lewis likelihood, which is wider at low mode count.
 
-The HL/Fisher ratio is the ~few-% optimism of the Knox/Gaussian Fisher that
-only shows up when the likelihood is *sampled* (HL's Fisher equals Knox by
-construction). Requires the ``[sampling]`` extra (blackjax).
+The Hamimeche-Lewis Fisher matrix equals the Gaussian one by construction, so the widening
+only appears when the likelihood is sampled or profiled. ``--init-from-mle`` starts the chains
+around the L-BFGS mode; ``--profile`` adds the profile-likelihood sigma(r), which needs no
+sampling. Convergence diagnostics are printed with each result. Needs the ``sampling`` extra.
 
-Example::
-
+Usage:
     pixi run python examples/sample_sigma_r.py --ell-min 2 --ell-max 200 --f-sky 0.6
-
-Pass ``--init-from-mle`` to locate the mode by L-BFGS multistart and start the
-chains in a small dither cloud around it (a more robust init than the ~1σ Fisher
-draws), reporting the MLE point alongside the sampled σ(r). Pass ``--profile`` to
-also report profile-likelihood σ(r) — the sampling-free non-Gaussian cross-check.
+    pixi run python examples/sample_sigma_r.py --init-from-mle --profile
 """
 
 from __future__ import annotations
@@ -58,7 +52,7 @@ from augr.spectra import CMBSpectra
 
 
 def build_forecast(ell_min: int, ell_max: int, delta_ell: int, f_sky: float, r_fid: float):
-    """A small 3-channel (90/150/220) Asimov forecast for the demo."""
+    """Instrument, SignalModel and fiducial of a 3-channel (90/150/220 GHz) forecast."""
     eff = ScalarEfficiency(1.0, 1.0, 1.0, 1.0, 1.0)
     inst = Instrument(
         channels=(
@@ -97,16 +91,13 @@ def sigma_r_nuts(
     positive,
     init_from_mle: bool = False,
 ):
-    """Marginal σ(r) + convergence diagnostics from multi-chain NUTS.
+    """Marginal sigma(r) and convergence diagnostics from multi-chain NUTS.
 
-    Returns ``(sigma_r, diagnostics, mle_info)``. ``diagnostics`` is the dict from
-    :func:`augr.likelihood.diagnostics_summary` (R-hat / ESS / E-BFMI /
-    divergences) — the gate for whether the σ(r) is trustworthy enough to quote.
-    ``mle_info`` is ``None`` unless ``init_from_mle`` is set, in which case the
-    chains are started from a small dither cloud around the L-BFGS multistart MLE
-    (a more robust init than the ~1σ Fisher draws, which occasionally freeze a
-    chain in the foreground-index banana) and ``mle_info`` reports the located
-    mode's r-value and convergence flags.
+    Returns ``(sigma_r, diagnostics, mle_info)``: ``diagnostics`` is the dict of
+    :func:`augr.likelihood.diagnostics_summary` (R-hat, ESS, E-BFMI, divergences) and
+    ``mle_info`` the located mode, or ``None`` unless ``init_from_mle``. With
+    ``init_from_mle`` the chains start in a small cloud around the L-BFGS multistart
+    mode; 1-sigma Fisher draws can leave a chain stuck in the spectral-index degeneracy.
     """
     free_names = [n for n in signal_model.parameter_names if n not in fixed]
     prior = GaussianPrior.from_priors(free_names, fid, DEFAULT_PRIORS)
@@ -114,18 +105,15 @@ def sigma_r_nuts(
     post = make_log_posterior(model, likelihood, prior, transform, fiducial=fid, fixed=fixed)
 
     ff = FisherForecast(signal_model, instrument, fid, priors=DEFAULT_PRIORS, fixed_params=fixed)
-    fisher_cov = jnp.asarray(np.linalg.inv(np.asarray(ff.compute())))  # free-param order
+    fisher_cov = jnp.asarray(np.linalg.inv(np.asarray(ff.compute())))  # free parameters only
     x_fid = post.fiducial_full[post.free_idx]
 
     init_key, mle_key, run_key = jax.random.split(key, 3)
 
     mle_info = None
     if init_from_mle:
-        # Locate the mode by L-BFGS multistart from modest (0.3σ) Fisher-cov
-        # draws — small enough that amplitudes rarely flip sign into the unbounded
-        # foreground sqrt-NaN region, so the nan-safe best-of-n returns a clean
-        # mode. Then disperse the chains in a small cloud (½σ) around it; dither
-        # widths are valid in the unconstrained space under the identity transform.
+        # 0.3 sigma starts rarely flip the sign of an amplitude, where the log-posterior is NaN.
+        # Dither widths apply in the unconstrained space only under the identity transform.
         mle_inits = draw_fisher_inits(x_fid, fisher_cov, transform, init_key, num_chains, scale=0.3)
         fisher_sigma = jnp.sqrt(jnp.diag(fisher_cov))
         mle = run_mle_search(post.log_prob, mle_inits, scale=fisher_sigma)
@@ -158,13 +146,10 @@ def sigma_r_nuts(
 def profile_sigma_r(
     likelihood, model, signal_model, instrument, fid, fixed, key, *, positive, n_search: int = 4
 ):
-    """Profile-likelihood σ(r) + Hessian-at-MLE σ(r) — no sampling.
+    """Profile-likelihood and Hessian sigma(r), without sampling.
 
-    Locates the mode by L-BFGS multistart, then (a) scans r and profiles out the
-    nuisances for the non-Gaussian-robust profile σ(r), and (b) reads the curvature
-    σ(r) off the Hessian at the MLE. Returns ``(profile_sigma_r, hessian_sigma_r)``;
-    the Hessian σ reads NaN for the Hamimeche-Lewis likelihood at the Asimov optimum
-    (its gradient is undefined there — use Fisher/profile instead).
+    Returns ``(profile_sigma_r, hessian_sigma_r)``. The Hessian value is NaN for the
+    Hamimeche-Lewis likelihood at the Asimov optimum, where its gradient is undefined.
     """
     free_names = [n for n in signal_model.parameter_names if n not in fixed]
     prior = GaussianPrior.from_priors(free_names, fid, DEFAULT_PRIORS)

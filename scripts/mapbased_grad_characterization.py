@@ -1,99 +1,36 @@
-"""mapbased_grad_characterization.py -- is the straight-through MC gradient usable?
+"""mapbased_grad_characterization.py - gradients of the map-based Monte-Carlo sigma(r).
 
-The Phase 1a driver ``optimize_mapbased.sigma_r_from_noise_design`` makes sigma(r)
-differentiable through the cut-sky masked-Wiener Monte-Carlo component-separation
-forward. Because the gradient flows through a *sample* covariance, it carries
-Monte-Carlo noise. This script answers the plan's gating open question -- "is the
-straight-through gradient usable for descent?" -- with two diagnostics:
+``optimize_mapbased.sigma_r_from_noise_design`` differentiates sigma(r) through a sample
+covariance, so its gradient carries Monte-Carlo noise. This script measures whether that
+gradient can drive a design descent and what one evaluation costs. Modes (``--mode``):
 
-  --mode demo (decisive, cheaper):
-      Optimize the per-band detector allocation under a fixed total budget
-      (n_det = N_total * softmax(logits)); a fixed-budget allocation has an interior
-      optimum (an unconstrained noise descent runs to the n_det -> infinity
-      boundary). Two optimizer protocols (--optimizer):
-        adam  (default): RE-RANDOMIZED-CRN stochastic descent (optax Adam, a fresh
-              sim ensemble every --resample-every steps). The optimizer never sees
-              one realization twice, so it cannot fit a single one's empirical-ILC-
-              bias noise -- the fix for the overfit the fixed-CRN path hit.
-        lbfgs: FIXED-CRN L-BFGS-B baseline; run to convergence on one finite sample
-              it overfits that sample. Kept to exhibit the optimism gap.
-      Both track sigma(r) on a separate VALIDATION ensemble each iterate, keep the
-      best-on-val design (early stopping), and report GENERALIZATION -- held-out
-      gain vs the uniform allocation on independent DISJOINT test ensembles for both
-      the final and the best-on-val design. The straight-through gradient is usable
-      iff the best-on-val design improves every held-out ensemble.
+  demo          Descend on the detector allocation at fixed total (n_det = N_total *
+                softmax(logits)) and print the sigma(r) gain over the uniform allocation on
+                held-out sims. ``--optimizer adam`` draws new sims every
+                ``--resample-every`` steps; ``lbfgs`` uses one fixed ensemble, which it
+                overfits.
+  stability     d sigma(r)/d NET on ``--n-batches`` independent ensembles: resultant
+                length of the unit gradients (1 = aligned, 0 = random) and per-component
+                scatter.
+  beam          The same for the per-band beam FWHM and shape exponent.
+  both          demo, then stability.
+  ladder        demo at each of ``--n-sims-ladder``; writes JSON and a plot.
+  profile       Time and peak memory of value and value+grad, split into MASTER coupling
+                build, per-sim body and covariance/Fisher; writes JSON. ``--trace-dir``
+                adds the time between device kernels (GPU only).
+  nside-ladder  Per-sim time at each of ``--nside-ladder``, fitted to a power of nside.
 
-  --mode stability:
-      Compute grad sigma(r) w.r.t. the per-band NET vector on several independent
-      CRN ensembles and measure how stable the descent DIRECTION is: the resultant
-      length R of the unit gradients (1 = perfectly aligned, 0 = random) and the
-      per-component coefficient of variation. The cut-sky MC ensemble is now a
-      *traced* arg (``CutskyMCContext`` is an ``eqx.Module`` whose sim-batched
-      ``harmonic_skies`` / ``noise_keys`` the forward ``lax.map``s over, PR #28), so
-      ensembles of the SAME ``(n_sims, nside, lmax)`` reuse one compiled trace --
-      only a new n_sims / nside recompiles. That is what makes the ladder below cheap.
-
-  --mode ladder:
-      Sweep ``--n-sims-ladder`` and, at each rung, run the demo descent +
-      held-out generalization, recording held-out gain for the final AND the
-      best-on-val design (mean/min), the optimism gap, and the steady-state
-      per-eval cost. Writes a JSON + a plot of held-out-gain-vs-n_sims (final vs
-      best-on-val) and per-eval-time-vs-n_sims. This is the Phase-2 read-off that
-      gates B.3: whether the design GENERALIZES (best-on-val min-gain > 0) and
-      holds as n_sims rises, and what one value+grad eval costs. Cheap on CPU at
-      small n_sims; the real ladder runs on a GPU (``--backend jht``).
-
-  --mode beam:
-      The beam-lever sensitivity diagnostic (NOT an optimizer -- a free FWHM has no
-      cost penalty and would run to 0). Reports the per-band partials
-      d sigma(r)/d FWHM and d sigma(r)/d p (which bands' beams move sigma(r)) and the
-      MC-stability (resultant R, per-component CoV) of the beam gradient direction
-      across CRN ensembles, via optimize_mapbased.sigma_r_from_beam_design.
-
-  --mode profile:
-      Where a design gradient spends its time and its memory, as the input to
-      deciding which parts of the forward are worth restructuring. The forward is
-      one fused executable, so phases are separated by REGRESSION rather than by
-      wall clock: the jitted graph is ``coupling build + n_sims * body +
-      covariance/Fisher`` and only the middle term scales with n_sims, so two
-      rungs give the per-sim body as the slope and everything else as the
-      intercept; the MASTER coupling build is timed standalone to split that
-      intercept. Reports compile vs steady state separately, the value+grad tax,
-      and peak memory as increments of the (monotone) high-water mark. With
-      ``--trace-dir`` it also captures a JAX profiler trace and prints the
-      KERNEL-GAP HISTOGRAM -- device time is either inside a kernel or between
-      kernels, and the between-fraction is what distinguishes a launch-latency-
-      bound workload from an arithmetic-bound one. That question is only posed on
-      a GPU backend: augr's CPU transforms are ducc ``pure_callback``s and never
-      appear as device kernels.
-
-Tiny CMB-only config (nside=16, no PySM) so the diagnostic is cheap; the gradient
-mechanism is foreground-independent. The scientifically interesting FG-driven
-allocation needs fg_model="d1s1" at higher nside (heavier) -- deferred to a real
-run. Pin BLAS/OMP to 1 thread for reproducible single-core timing.
+The configuration is CMB-only at 90/150/220 GHz with the MASTER estimator. The covariance
+requires n_sims > n_bins + 2 (Hartlap): at the default lmax 24, with one bin per ell, that is
+at least 26 sims, more than the default ``--n-sims``. Needs the ``compsep`` extra (``masking``
+with ``--backend jht``) and optax for ``--optimizer adam``.
 
 Usage:
-    pixi run python scripts/mapbased_grad_characterization.py --mode demo
-    pixi run python scripts/mapbased_grad_characterization.py --mode demo --optimizer lbfgs
-    pixi run python scripts/mapbased_grad_characterization.py --mode stability --n-batches 4
-    pixi run python scripts/mapbased_grad_characterization.py --mode beam --n-batches 3
-    pixi run python scripts/mapbased_grad_characterization.py --mode ladder \
-        --n-sims-ladder 12 24 48 96 --backend jht
-    pixi run python scripts/mapbased_grad_characterization.py --mode profile
-    pixi run -e gpu python scripts/mapbased_grad_characterization.py --mode profile \
-        --backend jht --nside 128 --lmax 192 --profile-n-sims 8 16 --trace-dir prof_trace
-
-The map-based sigma(r) objective is wrapped in ``eqx.filter_jit`` over
-``(logits, mc_ctx)``, so it compiles ONCE and reuses the executable across all
-descent / validation / held-out evals -- and, crucially, across re-drawn CRN
-ensembles of the same ``(n_sims, nside, lmax)`` (the PR #28 traced ``mc_ctx``).
-That is what makes re-randomizing the CRN every step nearly free.
-
-GPU run (TACC Vista, ``gh`` partition, account JPL-PUB):
-    ``pip install jaxht`` (PyPI distribution name; the import is ``jht``) into the
-    node Python, then run --mode ladder with --backend jht on one H200. The
-    device-aware SHT backend puts the transforms on the GPU; a minimal sbatch
-    (``-p gh -A JPL-PUB``) lives in the gitignored scratch launch dir.
+    pixi run python scripts/mapbased_grad_characterization.py --mode demo --n-sims 32
+    pixi run python scripts/mapbased_grad_characterization.py --mode ladder \\
+        --n-sims-ladder 32 48 96 --backend jht
+    pixi run python scripts/mapbased_grad_characterization.py --mode profile \\
+        --nside 128 --lmax 192 --profile-n-sims 40 80 --trace-dir prof_trace
 """
 
 from __future__ import annotations
@@ -129,7 +66,7 @@ from augr.signal import SignalModel
 from augr.spectra import CMBSpectra
 from augr.spectrum_stages import _sim_shard_devices, make_cutsky_mc_context
 
-# --- fixed fiducial design (3 bands) -----------------------------------------
+# --- fiducial design (3 bands) -----------------------------------------------
 FREQS = (90.0, 150.0, 220.0)
 BEAMS = (40.0, 30.0, 20.0)
 N_DET = (200.0, 400.0, 200.0)
@@ -140,6 +77,7 @@ F_SKY = 0.6
 
 
 def _priors(lmax):
+    """Lensed EE and BB on ell = 0..lmax [uK^2]."""
     ls = load_lensing_spectra()
     cl_ee = jnp.clip(ls.cl_ee_len[: lmax + 1], 0.0, None)
     cl_bb = jnp.clip(ls.cl_bb_len[: lmax + 1], 0.0, None)
@@ -147,6 +85,7 @@ def _priors(lmax):
 
 
 def _bin_matrix(ell_min, ell_max, delta_ell, ell_per_bin_below):
+    """Binning matrix of the forecast SignalModel, shape (n_bins, n_ells)."""
     sm = SignalModel(
         instrument=cleaned_map_instrument(f_sky=F_SKY),
         foreground_model=NullForegroundModel(),
@@ -162,35 +101,13 @@ def _bin_matrix(ell_min, ell_max, delta_ell, ell_per_bin_below):
 def _static_pieces(
     nside, lmax, delta_ell: int = 35, ell_per_bin_below: int = 30, ell_max_like: int = 300
 ):
-    """Design-INDEPENDENT pieces for the tiny CMB-only config, built once.
+    """The pieces common to all ensembles: binning, priors, cleaner, mask, OptimizationContext.
 
-    Everything here is fixed across the design optimization: the binning, the
-    E/B priors, the true BB transfer denominator, the cleaner, the fiducial
-    ``w_inv`` (only used to seed ``var_pix_ref``), the analysis mask, and the
-    OptimizationContext. The per-CRN ensemble is built separately by
-    :func:`_mc_ctx` so a stochastic descent can re-draw it cheaply (same shapes
-    reuse the compiled forward trace; only the sky/noise leaves change).
-
-    The bin schedule defaults to ``SignalModel``'s own ``(ell_per_bin_below=30,
-    delta_ell=35)``: per-ℓ bins across the reionization bump, coarse above it. It
-    used to be ``(2, 8)``, which is backwards at both ends -- smearing the bump in
-    Δℓ=8 chunks while resolving high ℓ far past what any real analysis does. Fixing
-    it is not merely cheaper: measured on the analytic pico_like Fisher at
-    lmax=1000, ``(30, 35)`` gives σ(r) = 6.74e-5 against ``(2, 8)``'s 7.55e-5, 11%
-    TIGHTER on 56 bins rather than 125, and ``(30, 70)`` is indistinguishable from
-    ``(30, 35)`` -- bin width above ℓ=30 buys essentially nothing. Bin count also
-    sets the Hartlap floor on ``n_sims``.
-
-    ``ell_max_like`` is where the r likelihood's bandpowers END, independent of the
-    map ``lmax``. Resolution enters through the NILC weights (built over every
-    needlet band to ``lmax``) and through delensing; the r constraint itself lives
-    in the reionization bump and the recombination bump, which is gone by
-    ell~300 (``SignalModel``'s own default). The MASTER coupling matrix is still
-    built over the full ``lmax``, so mode coupling from above the cut is handled;
-    only the bins stop. With the cut fixed, ``n_bins`` -- and so the Hartlap floor
-    on ``n_sims`` -- no longer grows with resolution at all. Capped at ``lmax`` when
-    the map does not reach it (nside=128/lmax=192), which reproduces the old
-    ``ell_max = lmax`` behaviour there."""
+    Bins are one multipole wide below ``ell_per_bin_below`` and ``delta_ell`` wide above.
+    ``ell_max_like`` is the last multipole of the r likelihood, capped at ``lmax``; cleaning
+    and the MASTER coupling matrix still run to ``lmax``. ``n_bins``, and with it the minimum
+    ``n_sims``, then stops growing with resolution.
+    """
     ell_max = min(int(lmax), int(ell_max_like))
     cl_ee, cl_bb = _priors(lmax)
     bm = _bin_matrix(2, ell_max, delta_ell, ell_per_bin_below)
@@ -199,10 +116,7 @@ def _static_pieces(
         bm,
         2,
     )
-    # clean_e=False: every context here is MASTER, which reads only the B solution
-    # (bit-identical without the E leg, tests/test_nilc.py). Under jit the unused E
-    # leg is already dead-code-eliminated: dropping it measured 6.60 -> 6.47 s per
-    # sim at nside=512 (jobs 994495 / 995493), so this is tidiness, not speed.
+    # clean_e=False: the MASTER estimator reads only the cleaned B.
     cleaner = nilc_cleaner(clean_e=False)
     w_inv_fid = np.asarray(
         w_inv_from_noise_design(
@@ -236,12 +150,11 @@ def _static_pieces(
 
 
 def _mc_ctx(pieces, base_seed, n_sims, var_pix_ref=None):
-    """Build the per-CRN cut-sky MC ensemble at ``base_seed`` from static ``pieces``.
+    """Cut-sky MC ensemble of ``n_sims`` sims at ``base_seed``.
 
-    Pass a frozen ``var_pix_ref`` so the Wiener filter is identical across
-    re-draws -- then the only thing that changes between ensembles of the same
-    ``(n_sims, nside, lmax)`` is the CRN (sky + noise leaves), which the traced
-    forward reuses one compiled executable for."""
+    Ensembles of equal ``(n_sims, nside, lmax)`` reuse one compiled forward. Pass the same
+    ``var_pix_ref`` to all of them so that the Wiener filter, if used, does not vary.
+    """
     return make_cutsky_mc_context(
         cleaner=pieces["cleaner"],
         freqs_ghz=FREQS,
@@ -267,45 +180,40 @@ def build_contexts(
     base_seed, n_sims, *, nside, lmax, var_pix_ref=None, delta_ell=35, ell_per_bin_below=30,
     ell_max_like=300,
 ):
-    """Build (mc_ctx, opt_ctx, cleaner) for a CMB-only tiny config at one CRN seed."""
+    """(mc_ctx, opt_ctx, cleaner) for one ensemble."""
     pieces = _static_pieces(nside, lmax, delta_ell, ell_per_bin_below, ell_max_like)
     mc_ctx = _mc_ctx(pieces, base_seed, n_sims, var_pix_ref=var_pix_ref)
     return mc_ctx, pieces["opt_ctx"], pieces["cleaner"]
 
 
-# --- disjoint CRN seed allocator + jitted objectives -------------------------
+# --- disjoint seeds + jitted objectives --------------------------------------
 #
-# The demo's train / validation / test ensembles must use DISJOINT sim seeds.
-# Each ensemble at ``base`` occupies seeds ``[base, base + n_sims]`` (the
-# n_sims sims + the var_pix_ref setup clean at ``base + n_sims``). Spacing the
-# ensemble bases by ``SEED_STRIDE`` (>> any n_sims) keeps them disjoint. An
-# earlier version spaced the held-out seeds by 1 (9001, 9002, 9003), so at
-# n_sims=48 the "independent" ensembles shared 47/48 sims -- not independent.
+# An ensemble at ``base`` uses seeds ``[base, base + n_sims]``, the last one for the
+# var_pix_ref setup clean. Bases SEED_STRIDE apart (>> n_sims) keep the train, validation
+# and test ensembles independent.
 SEED_STRIDE = 100_000
-VAL_BASE = SEED_STRIDE  # the single fixed validation ensemble
+VAL_BASE = SEED_STRIDE  # the validation ensemble
 
 
 def _train_base(resample_index, n_sims):
-    """Train CRN base for the ``resample_index``-th re-draw: a fresh disjoint block.
+    """Seed base of the ``resample_index``-th train ensemble: consecutive disjoint blocks.
 
-    Block k uses seeds ``[k*(n_sims+1), k*(n_sims+1) + n_sims]``; all stay below
-    ``VAL_BASE`` (asserted by the caller) so train never collides with val/test."""
+    The caller checks that the last block stays below ``VAL_BASE``.
+    """
     return resample_index * (n_sims + 1)
 
 
 def _test_base(i):
-    """Disjoint base for the i-th held-out TEST ensemble (spaced from train + val)."""
+    """Seed base of the i-th held-out test ensemble."""
     return (i + 2) * SEED_STRIDE
 
 
 def _make_objectives(pieces, n_total, sim_batch=1):
-    """Return (value_fn, value_and_grad_fn) for the softmax-allocation objective.
+    """(value_fn, value_and_grad_fn) of sigma(r)(logits, mc_ctx) for the softmax allocation.
 
-    The objective ``sigma(r)(logits, mc_ctx)`` is jitted over ``(logits, mc_ctx)``
-    by :func:`augr.design_opt.build_design_objectives`, so swapping in a fresh CRN
-    ensemble of the same ``(n_sims, nside, lmax)`` reuses the one compiled
-    executable. ``opt_ctx`` / ``cleaner`` are closed over (fixed across the
-    optimization); the gradient is w.r.t. ``logits`` only (the allocation)."""
+    Jitted over both arguments, so a new ensemble of the same shape does not recompile. The
+    gradient is with respect to ``logits``.
+    """
     opt_ctx = pieces["opt_ctx"]
     cleaner = pieces["cleaner"]
     net0 = jnp.asarray(NET)
@@ -331,7 +239,7 @@ def _make_objectives(pieces, n_total, sim_batch=1):
 
 
 def run_stability(args, var_pix_ref):
-    """grad sigma(r) wrt NET on n_batches independent CRN ensembles -> direction stability."""
+    """Direction stability of d sigma(r)/d NET over ``--n-batches`` ensembles."""
     net0 = jnp.asarray(NET)
     grads = []
     sigmas = []
@@ -391,14 +299,11 @@ def run_stability(args, var_pix_ref):
 
 
 def run_beam(args, var_pix_ref):
-    """grad sigma(r) wrt the per-band beams (FWHM + shape p) on n_batches CRN ensembles.
+    """Per-band d sigma(r)/d FWHM and d sigma(r)/d p, and their stability over ensembles.
 
-    A *sensitivity* diagnostic, NOT an optimizer: a free FWHM has no cost penalty and an
-    unconstrained descent would run to 0 (the f_sky->0 footgun analog), so we report the
-    per-band partials d sigma(r)/d FWHM and d sigma(r)/d p and the MC-stability of the
-    descent direction (over the concatenated [fwhm, p] vector) across independent CRN
-    ensembles -- which bands' beams actually move sigma(r), and whether the gradient is
-    MC-stable at this n_sims."""
+    A sensitivity readout, not an optimizer: with no cost on the beam, a descent would drive
+    the FWHM to 0.
+    """
     w_inv = w_inv_from_noise_design(
         jnp.asarray(N_DET), jnp.asarray(NET), jnp.asarray(ETA), MISSION_YEARS, F_SKY
     )
@@ -457,20 +362,13 @@ def run_beam(args, var_pix_ref):
 
 
 def _descent_adam(args, pieces, n_sims, var_pix_ref, value_fn, vg_fn, val_ctx):
-    """optax Adam over the softmax logits with RE-RANDOMIZED CRN (lever A).
+    """Adam on the logits with new sims every ``--resample-every`` steps.
 
-    Thin wrapper over :func:`augr.design_opt.stochastic_design_descent`: a fresh
-    sim ensemble (rolling disjoint base seed) every ``--resample-every`` steps, so
-    the optimizer never fits a single realization's empirical-ILC-bias noise. The
-    frozen ``var_pix_ref`` keeps the Wiener filter fixed, so re-draws reuse the one
-    compiled forward trace. Returns (history, logits_final, logits_best_on_val,
-    build_s, per_eval_s); ``history`` is (step, sigma_train, sigma_val).
-
-    ``optax`` is imported here rather than at module scope for the reason
-    ``design_opt.stochastic_design_descent`` gives: only the Adam descent needs
-    it, and the slim aarch64 ``gpu`` env does not ship it. A module-level import
-    made every mode of this script -- including the GPU-only ones -- unimportable
-    there."""
+    Wraps :func:`augr.design_opt.stochastic_design_descent`. Returns (history, logits_final,
+    logits_best_on_val, build_s, per_eval_s), with ``history`` a list of
+    (step, sigma_train, sigma_val). optax is imported here because the ``gpu`` environment
+    does not ship it and the other modes must still run there.
+    """
     import optax
 
     n_band = len(N_DET)
@@ -497,7 +395,7 @@ def _descent_adam(args, pieces, n_sims, var_pix_ref, value_fn, vg_fn, val_ctx):
             strict=True,
         )
     )
-    # build time folds into the (cheap, untracked) per-step ensemble re-draws.
+    # build_s = 0: the ensemble draws happen inside the descent and are not timed.
     return (
         history,
         np.asarray(result.params_final),
@@ -508,13 +406,10 @@ def _descent_adam(args, pieces, n_sims, var_pix_ref, value_fn, vg_fn, val_ctx):
 
 
 def _descent_lbfgs(args, pieces, n_sims, var_pix_ref, value_fn, vg_fn, val_ctx):
-    """scipy L-BFGS-B at FIXED CRN (the overfit-prone baseline).
+    """L-BFGS-B on one fixed ensemble, which it overfits when run to convergence.
 
-    Deterministic full-batch descent on one finite sample. Kept to exhibit the
-    optimism gap the Adam path closes: validation is tracked per iterate (via the
-    callback) so best-on-val early stopping still applies, but the converged
-    ``res.x`` is the design that fits the training realization. Returns the same
-    tuple as :func:`_descent_adam`."""
+    Returns the same tuple as :func:`_descent_adam`.
+    """
     n_band = len(N_DET)
     t_b = time.time()
     train_ctx = _mc_ctx(pieces, 0, n_sims, var_pix_ref)
@@ -552,7 +447,7 @@ def _descent_lbfgs(args, pieces, n_sims, var_pix_ref, value_fn, vg_fn, val_ctx):
 
 
 def _plot_ucurve(args, n_sims, history, n_to_best):
-    """Save the train-vs-val sigma(r) U-curve (the overfit made visible)."""
+    """Plot train and validation sigma(r) against the iterate."""
     try:
         import matplotlib
 
@@ -577,28 +472,13 @@ def _plot_ucurve(args, n_sims, history, n_to_best):
 
 
 def run_demo(args, var_pix_ref, *, n_sims=None, return_metrics=False):
-    """Fixed-budget allocation descent with validation-gated early stopping.
+    """Descend on the allocation at fixed total detector count and test it on held-out sims.
 
-    Optimizes the per-band detector allocation (``n_det = N_total *
-    softmax(logits)``) under a fixed total budget. The optimizer is selected by
-    ``--optimizer``:
-
-      adam  (default, lever A): optax Adam with RE-RANDOMIZED CRN -- a fresh sim
-            ensemble every ``--resample-every`` steps. The optimizer never sees
-            the same realization twice, so it cannot fit a single one's
-            empirical-ILC-bias noise; the descent only persists in directions
-            that help on average (the stochastic-approximation protocol a real
-            BOED loop should use).
-
-      lbfgs (baseline): scipy L-BFGS-B at FIXED CRN -- deterministic, fast, and
-            run to convergence on a finite sample it overfits that sample. Kept
-            to exhibit the optimism gap the adam path closes.
-
-    BOTH paths (lever B) track sigma(r) on a separate fixed VALIDATION ensemble
-    each iterate, keep the best-on-val design (early stopping), and report
-    held-out gain on independent disjoint TEST ensembles for BOTH the final and
-    the best-on-val design. ``n_sims`` overrides ``args.n_sims`` (the ladder
-    passes one rung); ``return_metrics`` returns the per-rung dict."""
+    Keeps the iterate with the lowest sigma(r) on a fixed validation ensemble, and prints the
+    gain over the uniform allocation on disjoint test ensembles for both the final and the
+    best-on-validation design. ``n_sims`` overrides ``args.n_sims``; ``return_metrics``
+    returns the results as a dict.
+    """
     n_sims = args.n_sims if n_sims is None else n_sims
     n_total = float(sum(N_DET))
     n_band = len(N_DET)
@@ -609,7 +489,7 @@ def run_demo(args, var_pix_ref, *, n_sims=None, return_metrics=False):
     )
     value_fn, vg_fn = _make_objectives(pieces, n_total, args.sim_batch)
 
-    # Disjoint validation + test ensembles, all sharing the frozen var_pix_ref filter.
+    # Validation and test ensembles share the filter.
     val_ctx = _mc_ctx(pieces, VAL_BASE, n_sims, var_pix_ref)
     test_ctxs = [
         _mc_ctx(pieces, _test_base(i), n_sims, var_pix_ref) for i in range(args.n_test_ensembles)
@@ -633,10 +513,8 @@ def run_demo(args, var_pix_ref, *, n_sims=None, return_metrics=False):
 
     gains_final = held_out_gain(value_fn, test_ctxs, logits0, logits_final)
     gains_best = held_out_gain(value_fn, test_ctxs, logits0, logits_best)
-    # Generalization gap: how much the validation-claimed improvement of the
-    # CONVERGED design overstates its worst-case held-out improvement. Positive =>
-    # the design looked better in-protocol than it actually generalizes (overfit).
-    # Robust for both paths (min over disjoint test ensembles, not a noisy mean).
+    # Generalization gap: validation gain of the final design minus its worst held-out gain.
+    # Positive means the descent overfits.
     gen_gap_final = val_impr_final - float(gains_final.min())
 
     print(f"  steps={len(history)}  [build {build_s:.0f}s, steady eval {per_eval_s:.1f}s]")
@@ -687,14 +565,11 @@ def run_demo(args, var_pix_ref, *, n_sims=None, return_metrics=False):
 
 
 def run_ladder(args):
-    """Sweep n_sims; per rung run the demo descent + held-out check, then write a
-    JSON table + a gap/time-vs-n_sims plot. The Phase-2 read-off gating B.3: the
-    n_sims where the held-out gap closes, and the per-eval cost."""
+    """Run the demo at each of ``--n-sims-ladder``; write a JSON table and a plot."""
     rows = []
     for n_sims in args.n_sims_ladder:
         print(f"\n########## ladder rung: n_sims = {n_sims} ##########")
-        # Per-rung var_pix_ref (a filter knob -- self-consistent at each n_sims;
-        # absorbed by the transfer/leakage debias, so it does not bias sigma(r)).
+        # var_pix_ref only tunes the filter; the debiasing absorbs it, so it may differ per rung.
         cal_ctx, _, _ = build_contexts(
             0, n_sims, nside=args.nside, lmax=args.lmax,
             delta_ell=args.delta_ell, ell_per_bin_below=args.ell_per_bin_below,
@@ -717,7 +592,6 @@ def run_ladder(args):
             f"{m['heldout_best_min_pct']:>11.1f} {m['heldout_best_mean_pct']:>12.1f} "
             f"{m['gen_gap_final_pct']:>9.1f} {m['per_eval_s']:>8.1f}"
         )
-    # Success = best-on-val held-out gain positive on EVERY test ensemble at a rung.
     closed = [m["n_sims"] for m in rows if m["heldout_best_min_pct"] > 0]
     if closed:
         print(f"  best-on-val generalizes (min-gain > 0) at n_sims in {sorted(closed)}.")
@@ -779,27 +653,15 @@ def run_ladder(args):
 
 # --- mode: profile -----------------------------------------------------------
 #
-# Where does a design gradient spend its time and its memory? The forward is one
-# fused executable, so the phases cannot be read off a wall clock directly. Two
-# independent decompositions are reported so they can be checked against each
-# other:
+# The forward is one fused executable, so its phases are separated by regression: the time is
+# ``coupling build + n_sims * body + covariance/Fisher``, and two n_sims give the body as the
+# slope and the rest as the intercept, which the separately timed coupling build splits.
 #
-#   * n_sims regression. The jitted forward is `coupling build + n_sims * body +
-#     covariance/Fisher`, and only the middle term scales with n_sims. Timing two
-#     rung sizes gives the per-sim body as the slope and everything else as the
-#     intercept; the MASTER coupling build is then timed standalone to split that
-#     intercept, leaving covariance/Fisher as the remainder.
-#   * kernel-gap histogram, from a JAX profiler trace. Device-stream time is
-#     either inside a kernel or between kernels, and a large between-fraction is
-#     the signature of a launch-latency-bound workload -- which is what the July
-#     H200 verdict asserted from a single unprofiled wall-clock comparison.
-#
-# Peak memory is a monotone high-water mark on both backends, so what is reported
-# per phase is the INCREMENT of that mark, never an independent per-phase peak.
+# Peak memory is a running maximum, so each phase reports the increment of that maximum.
 
 
 def _peak_device_gb():
-    """Peak device bytes if the backend reports them, else None (the CPU backend)."""
+    """Peak device memory [GB], or None if the backend does not report it (CPU)."""
     try:
         stats = jax.local_devices()[0].memory_stats()
     except Exception:
@@ -813,7 +675,7 @@ def _peak_device_gb():
 
 
 def _peak_rss_gb():
-    """Peak RSS of this process. ``ru_maxrss`` is bytes on macOS, kilobytes on Linux."""
+    """Peak RSS of this process [GB]. ``ru_maxrss`` is bytes on macOS, kB on Linux."""
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return rss / 1e9 if sys.platform == "darwin" else rss / 1e6
 
@@ -821,9 +683,8 @@ def _peak_rss_gb():
 def _timed(fn, *args, repeat: int):
     """``(first-call seconds including compile, median steady-state seconds)``.
 
-    Handing in a FRESH function object is the caller's job: ``jax.jit`` caches on
-    the function object, so reusing one across variants silently re-runs the
-    first executable and every row comes back 1.0x (reference_jax_benchmark_traps).
+    Pass a new function object per variant: ``jax.jit`` caches by function object, so a reused
+    one runs the first executable again.
     """
     t0 = time.perf_counter()
     out = jax.block_until_ready(fn(*args))
@@ -838,12 +699,9 @@ def _timed(fn, *args, repeat: int):
 
 
 def _coupling_build_fn(mc_ctx):
-    """A fresh jitted MASTER coupling build for ``mc_ctx``'s mask, traced in the mask.
+    """A new jitted MASTER coupling build, the one made once per evaluation.
 
-    This is the same call ``_mc_cutsky_cov_master`` makes once per evaluation, so
-    timing it alone splits the n_sims-regression intercept. The mask is the traced
-    argument (it is the sky-coverage design coordinate), which also stops XLA from
-    constant-folding the whole build away.
+    The mask is a traced argument so that XLA cannot constant-fold the build.
     """
     from augr.instrument import beam_bl
     from augr.pseudo_cl_jax import MasterBBJax
@@ -866,11 +724,10 @@ def _coupling_build_fn(mc_ctx):
 
 
 def _kernel_gap_histogram(trace_dir):
-    """Kernel durations and inter-kernel gaps from the newest trace under ``trace_dir``.
+    """Kernel durations and gaps between kernels from the newest trace under ``trace_dir``.
 
-    Returns None when the trace carries no device stream. On CPU that absence is
-    itself the answer: augr's CPU transforms are ducc ``pure_callback``s, so they
-    never appear as device kernels and a gap histogram cannot be formed.
+    Returns None if the trace has no device stream, as on CPU: the ducc transforms are
+    ``pure_callback``s and never appear as device kernels.
     """
     paths = sorted(glob.glob(os.path.join(trace_dir, "**", "*.trace.json.gz"), recursive=True))
     if not paths:
@@ -885,11 +742,9 @@ def _kernel_gap_histogram(trace_dir):
             pid_name[e.get("pid")] = e.get("args", {}).get("name", "")
         elif e.get("name") == "thread_name":
             tid_name[(e.get("pid"), e.get("tid"))] = e.get("args", {}).get("name", "")
-    # Kernels live on a device process, on the thread the profiler calls "XLA Ops".
-    # That thread name is not contractual, so fall back to every thread on a device
-    # process except the known non-kernel ones -- and REPORT which stream was used,
-    # because an empty histogram from a naming change and a genuinely gap-free run
-    # would otherwise look identical.
+    # Kernels are on a device process, in the thread named "XLA Ops". The name is not
+    # guaranteed, so fall back to every device thread except the known non-kernel ones, and
+    # report the stream used: a renamed thread would otherwise look like a trace without gaps.
     on_device = [
         e for e in events if e.get("ph") == "X" and "/device:" in pid_name.get(e.get("pid"), "")
     ]
@@ -960,11 +815,10 @@ def _print_gap_histogram(h):
 
 
 def _phase_split(rows, split, n_lo, n_hi, c_steady):
-    """Per-sim slope and once-per-eval intercept, from two steady-state rungs.
+    """Per-sim slope and once-per-evaluation intercept from two n_sims.
 
-    The jitted forward is ``coupling build + n_sims * body + covariance/Fisher``
-    and only the middle term scales, so the slope is the per-sim body and the
-    intercept is everything else; ``c_steady`` splits that intercept.
+    ``c_steady``, the coupling build time, splits the intercept; the remainder is
+    covariance/Fisher.
     """
     print("\n=== phase split (n_sims regression on the steady-state forward) ===")
     print(f"  {'':<11s} {'per-sim body':>14s} {'once-per-eval':>15s} {'of which coupling':>19s}")
@@ -985,7 +839,7 @@ def _phase_split(rows, split, n_lo, n_hi, c_steady):
 
 
 def _peak_fp64_flops(n: int = 4096, repeat: int = 3) -> float:
-    """Realized fp64 matmul rate on this device [FLOP/s] -- measured, not a vendor figure."""
+    """Measured fp64 matrix-multiply rate of this device [FLOP/s]."""
     a = jax.random.normal(jax.random.PRNGKey(0), (n, n), dtype=jnp.float64)
     mm = jax.jit(lambda x: x @ x)
     jax.block_until_ready(mm(a))
@@ -996,17 +850,10 @@ def _peak_fp64_flops(n: int = 4096, repeat: int = 3) -> float:
 
 
 def _arithmetic_bound(fn, logits, ctx, n_sims, steady_s, rate):
-    """Bracket the share of runtime that is fp64 arithmetic, without a profiler.
+    """Bounds on the share of runtime spent in fp64 arithmetic, without a profiler.
 
-    ``cost_analysis`` counts a loop body ONCE regardless of trip count, so the
-    per-sim scan contributes a single pass to the static figure. That turns into a
-    bracket rather than a defect: true dynamic flops lie between the static count
-    (body runs once) and ``n_sims`` times it (body runs every sim). When both ends
-    of the bracket are negligible against the measured time, the workload is not
-    arithmetic-bound and no profiler is needed to say so.
-
-    Costs one extra compile: the cost analysis needs a ``Compiled``, and re-lowering
-    does not hit the in-process cache (measured).
+    ``cost_analysis`` counts a loop body once whatever its trip count, so the true flops lie
+    between that count and ``n_sims`` times it. Costs one extra compile.
     """
     compiled = jax.jit(fn).lower(logits, ctx).compile()
     ca = compiled.cost_analysis()
@@ -1024,12 +871,7 @@ def _arithmetic_bound(fn, logits, ctx, n_sims, steady_s, rate):
 
 
 def run_profile(args):
-    """Phase-resolved wall time and peak memory for the map-based design gradient.
-
-    Reports, for value and for value+grad: context build, MASTER coupling build,
-    per-sim body (n_sims slope), and covariance/Fisher (the residual intercept);
-    plus a kernel-gap histogram when ``--trace-dir`` is given and the backend has
-    a device stream."""
+    """Time and peak memory of each phase, for value and for value+grad; writes JSON."""
     n_lo, n_hi = args.profile_n_sims
     if n_hi <= n_lo:
         raise SystemExit(f"--profile-n-sims needs an increasing pair, got {n_lo} {n_hi}")
@@ -1060,8 +902,7 @@ def run_profile(args):
         args.nside, args.lmax, args.delta_ell, args.ell_per_bin_below, args.ell_max_like
     )
     t_static = time.perf_counter() - t0
-    # Both rungs must clear the Hartlap floor, or the low one dies inside the
-    # forward AFTER paying its compile -- which on a GPU queue is the whole job.
+    # Check the Hartlap floor before building the ensembles; the forward raises below it.
     n_bins = int(np.asarray(pieces["bm"]).shape[0])
     if n_lo <= n_bins + 2:
         raise SystemExit(
@@ -1095,11 +936,8 @@ def run_profile(args):
     print("\n=== phase: full forward, value and value+grad ===", flush=True)
     n_total = float(sum(N_DET))
     logits = jnp.zeros(len(FREQS))
-    # A fresh function object per variant, because jax.jit caches on the object and
-    # would otherwise re-run the first executable for every row. The exception is
-    # the last variant: the trace leg below needs exactly that function at exactly
-    # that n_sims, so it is kept alive rather than recompiled -- which at nside=128
-    # is ~7 min of a job spent measuring nothing.
+    # A new function object per variant (see _timed). The last one is kept for the trace and
+    # arithmetic legs below, which would otherwise recompile it.
     traced_vg = None
     if args.trace_only:
         if not args.trace_dir:
@@ -1148,10 +986,8 @@ def run_profile(args):
 
     arith = None
 
-    # The timings and the memory table are complete at this point; the legs below
-    # (arithmetic bound: one extra compile; trace) are the parts that can fail or
-    # run out the wall clock, so the payload is written HERE and rewritten as each
-    # later leg completes.
+    # Written here and again after each later leg, because those legs (an extra compile, the
+    # trace) may fail or be killed.
     def _payload(hist):
         return {
             "config": {
@@ -1228,9 +1064,7 @@ def run_profile(args):
             flush=True,
         )
         vg_fn = traced_vg
-        # Timed, because "reused the executable" and "silently recompiled" differ
-        # only in this number: it must land near the steady state above, not near
-        # the compile.
+        # Near the steady state if the executable was reused, near the compile time if not.
         t0 = time.perf_counter()
         jax.block_until_ready(vg_fn(logits, ctxs[n_hi]))
         t_warm = time.perf_counter() - t0
@@ -1241,21 +1075,8 @@ def run_profile(args):
             + ("  (reused)" if t_warm < 3 * steady_ref else "  (RECOMPILED?)"),
             flush=True,
         )
-        # Reproduced twice on TACC Vista `gb` (GB200): the call below fails with
-        # CUDA_ERROR_LAUNCH_FAILED while the IDENTICAL call on the line above, same
-        # executable and same inputs, succeeds -- 986936 and 987876, naming a
-        # different fused kernel each time (loop_dynamic_slice_fusion_275,
-        # input_reduce_fusion_234). The only difference is that the profiler is
-        # active. In 987876 the executable was reused, not recompiled, and had
-        # already run four times at 105 s, so it is not a compile or a warm-up
-        # effect. JAX warns at startup on these nodes that cuBLAS < 13.2 frees TMEM
-        # buffers multiple times when a kernel runs concurrently with another --
-        # A jax-only reproducer -- matmul, lax.scan, and grad through that scan, five
-        # calls each inside the profiler -- runs CLEAN on gb (job 988366,
-        # scripts/profiler_smoke.py), so the profiler is not broken on these nodes
-        # and this is not a site bug to file. What differs here is volume: the trace
-        # leg was capturing three calls of ~105 s each. Hence --trace-repeat,
-        # default 1; the histogram wants one call's kernel sequence, not an average.
+        # Capturing several long calls can abort with CUDA_ERROR_LAUNCH_FAILED, and the histogram
+        # needs the kernel sequence of one call only; hence --trace-repeat 1 by default.
         try:
             with jax.profiler.trace(args.trace_dir):
                 for _ in range(args.trace_repeat):
@@ -1283,23 +1104,17 @@ def run_profile(args):
 
 
 def run_nside_ladder(args):
-    """Measure how the per-sim body scales with resolution, instead of assuming it.
+    """Fit the per-sim value+grad time to a power of nside; writes JSON.
 
-    Transform cost is often quoted as ``nside^3`` (an SHT at ``lmax proportional to
-    nside``), and the sim count Hartlap forces adds another power, so the projected
-    cost of a resolution is extremely sensitive to an exponent nobody has measured.
-    This fits it: at each nside, time value+grad at two sim counts placed just above
-    that resolution's own Hartlap floor, take the per-sim slope, and regress
-    ``log(per_sim)`` on ``log(nside)``.
-
-    Reports the fit and its residuals. Two points would give an exponent with no way
-    to know it is wrong, so this wants three or more."""
+    At each nside the per-sim time is the slope between two n_sims just above that
+    resolution's Hartlap floor. Use three or more resolutions: two leave no residual to check
+    the fit.
+    """
     rows = []
     out = f"{args.out_prefix}_nside_ladder.json"
 
     def _write(fit):
-        # Rewritten after every rung, so a rung that OOMs or hits the wall clock
-        # leaves the finished rungs on disk.
+        # Rewritten after every rung, so a later failure keeps the finished ones.
         payload = {"config": {"sht_backend": sht.get_sht_backend(),
                               "jax_backend": jax.default_backend(),
                               "fft_mode": args.fft_mode,
@@ -1320,7 +1135,7 @@ def run_nside_ladder(args):
             nside, lmax, args.delta_ell, args.ell_per_bin_below, args.ell_max_like
         )
         n_bins = int(np.asarray(pieces["bm"]).shape[0])
-        n_lo = n_bins + 3  # just clears the Hartlap floor at THIS resolution
+        n_lo = n_bins + 3  # just above the Hartlap floor
         counts = tuple(args.ladder_n_sims) if args.ladder_n_sims else (n_lo, 2 * n_lo)
         if min(counts) <= n_bins + 2:
             raise ValueError(
@@ -1353,7 +1168,7 @@ def run_nside_ladder(args):
             print(f"  per-sim body: {per_sim:.4f} s", flush=True)
         else:
             print("  one n_sims in this process: no per-sim slope.", flush=True)
-        # Peaks are process high-water marks, so a rung's value includes earlier rungs.
+        # Running maxima: a rung's peak includes the earlier rungs.
         rows.append({"nside": nside, "lmax": lmax, "n_bins": n_bins,
                      "n_sims": list(counts), "steady_s": [steady[n] for n in counts],
                      "compile_first_s": [first[n] for n in counts],
@@ -1387,6 +1202,7 @@ def run_nside_ladder(args):
 
 
 def main():
+    """Parse the options and run the selected mode."""
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument(
         "--mode",
@@ -1558,11 +1374,8 @@ def main():
         run_profile(args)
         return
 
-    # Freeze var_pix_ref once so the only thing varying across ensembles is the CRN
-    # (var_pix_ref is a filter knob; a common value isolates the MC noise we measure).
-    # On the MASTER estimator -- the default these contexts are built with -- there
-    # is no Wiener filter, so make_cutsky_mc_context returns None and there is
-    # nothing to freeze; the ensembles already differ only by their CRN.
+    # One var_pix_ref for all ensembles, so that only the sims differ. It is None for the MASTER
+    # estimator, which has no Wiener filter.
     print("Calibrating shared var_pix_ref ...")
     cal_ctx, _, _ = build_contexts(
         0, args.n_sims, nside=args.nside, lmax=args.lmax,

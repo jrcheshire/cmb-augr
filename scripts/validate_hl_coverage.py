@@ -1,51 +1,28 @@
-"""validate_hl_coverage.py -- frequentist coverage / SBC test of the HL sigma(r) interval.
+"""validate_hl_coverage.py - coverage of Gaussian and Hamimeche-Lewis intervals on r.
 
-The companion to the CDF/KS bandpower check. The KS plot validates the *ingredient*
-(the bandpower ensemble is chi^2-skewed, not Gaussian); this validates the *product*
-(the interval on r is calibrated). It answers "how do we know to trust the HL error bar"
-with an operational, frequentist statement -- a calibrated 68% interval contains the truth
-68% of the time -- against an **analytic oracle**, with no external pipeline.
-
-Oracle. In the idealized single-field limit (known f_sky, one cleaned BB field, no
-off-diagonal mode coupling) the bandpower estimator is *exactly* a scaled chi^2:
+Simulation-based calibration against an exact likelihood. For one cleaned BB field with no
+mode coupling, each bandpower is a scaled chi^2,
 
     Chat_b = C_b * chi2(nu_b) / nu_b,   nu_b = sum_{l in bin} (2l+1) * f_sky,
 
-mean C_b, Knox variance 2 C_b^2 / nu_b. That is the exact single-field bandpower
-likelihood (Wishart) -- textbook, not augr code. HL was *constructed* to reproduce it;
-the Gaussian/Knox likelihood approximates the chi^2 by a matched-variance Gaussian.
+with mean C_b and Knox variance 2 C_b^2 / nu_b. The script draws ``--n-trials``
+realizations at fixed truth, evaluates the r posterior of both augr likelihoods on a grid,
+and records PIT = F_post(r_true), which is uniform if the posterior is calibrated.
 
-Two regimes (`--float`):
-  * conditional (default, no nuisances floated): scan r with A_lens / A_res held at truth.
-    Finding: r is linear, so rhat = sum_b w_b Chat_b is a weighted sum over bandpowers ->
-    Knox gets its variance exactly right and the sum central-limits back to ~Gaussian, so
-    BOTH likelihoods cover at nominal -- the bump chi^2 skew does NOT show up as
-    r-interval under-coverage here.
-  * marginalized (`--float A_lens,A_res` with `--res-to-tensor > 0`): a non-zero red
-    residual template makes A_res degenerate with r at low l (the realistic
-    FG-residual-vs-tensor degeneracy that drives augr's documented HL widening). The
-    nuisances are marginalized on a grid (Gaussian priors). This is where HL is expected
-    to matter -- the apples-to-apples match to the cut-sky HL-NUTS-vs-Fisher comparison.
+Prints the two-sided coverage, the fraction with |PIT - 0.5| <= L/2, and the one-sided
+upper-limit coverage, the fraction with PIT <= u (use ``--r-true 0``). ``--plot`` writes a
+figure. Both likelihoods see the same draws; their fiducial and covariance are fixed at the
+truth unless ``--r-fid`` is given.
 
-Procedure (simulation-based calibration):
-  1. Build the real augr HL and Gaussian likelihoods (`*.from_external`).
-  2. Draw many bandpower realizations from the exact scaled-chi^2 oracle at fixed truth.
-  3. For each, evaluate the r-posterior on a grid (marginalizing floated nuisances), and
-     record the probability-integral transform PIT = F_post(r_true).
-  4. Calibrated <=> PIT ~ Uniform(0,1). Two-sided central-L coverage = fraction with
-     |PIT - 0.5| <= L/2; one-sided upper-limit coverage at level u (the relevant quantity
-     for an r upper limit; run with `--r-true 0`) = fraction with PIT <= u.
+By default A_lens and A_res are held at their true values. ``--float`` marginalizes them on a
+grid with Gaussian priors; ``--res-to-tensor`` sets the amplitude of a red residual template
+that is partly degenerate with r at low ell. scripts/validate_hl_coverage_mc.py runs the same
+test on simulated cut-sky maps.
 
-The same trials drive both likelihoods, paired (common random numbers). Caveats: the HL
-prep (C_fl, M_f) and the covariance are built at the fiducial = truth (correctly-specified,
-fixed-cov); nuisance priors default to augr's (A_res sigma=0.3); the realistic leg on the
-actual masked-Wiener MC ensemble (with a disjoint train/test split) is a separate follow-on.
-
-Usage::
-
-    pixi run python scripts/validate_hl_coverage.py --n-trials 2000                      # conditional
-    pixi run python scripts/validate_hl_coverage.py --float A_lens,A_res --res-to-tensor 3
-    pixi run python scripts/validate_hl_coverage.py --float A_lens,A_res --res-to-tensor 3 --r-true 0
+Usage:
+    pixi run python scripts/validate_hl_coverage.py --n-trials 2000
+    pixi run python scripts/validate_hl_coverage.py --float A_lens,A_res --res-to-tensor 3 \\
+        --r-true 0 --plot coverage.png
 """
 
 from __future__ import annotations
@@ -62,7 +39,7 @@ from augr.likelihood.hl import HLLikelihood
 from augr.likelihood.ordering import SpectrumLayout
 from augr.signal import flatten_params
 
-_R_REF = 0.01  # reference r for normalizing the residual template (so it survives r_true=0)
+_R_REF = 0.01  # r that normalizes the residual template (r_true may be 0)
 
 
 def main() -> None:
@@ -100,7 +77,7 @@ def main() -> None:
     if "A_res" in floated and args.res_to_tensor <= 0:
         raise ValueError("floating A_res is meaningless with a zero residual template; pass --res-to-tensor > 0")
 
-    # --- residual template: raw red shape, then normalized so A_res=1 ~ res_to_tensor x tensor(R_ref) ---
+    # --- residual template: red power law, scaled so A_res=1 is res_to_tensor x tensor(_R_REF) ---
     ells_tmpl = np.arange(args.ell_min, args.ell_max + 1, dtype=float)
     cl_res_raw = (ells_tmpl / args.res_pivot) ** args.res_slope if args.res_to_tensor > 0 else np.zeros_like(ells_tmpl)
 
@@ -129,10 +106,10 @@ def main() -> None:
     layout = SpectrumLayout.from_freq_pairs(signal_model.freq_pairs, signal_model.n_bins)
     n_bins = signal_model.n_bins
 
-    # --- linear basis templates (model is linear in r, A_lens, A_res) ---
+    # --- linear basis (the model is linear in r, A_lens, A_res) ---
     base, t_r, t_L, t_res = sbc.linear_basis(signal_model, names)
 
-    # --- exact-chi^2 oracle: total mean per bin at the truth (A_lens=A_res=1) ---
+    # --- exact chi^2 model: total mean per bin at the truth (A_lens = A_res = 1) ---
     n_b = np.full(n_bins, args.noise_cl)
     c_total = dv_of(signal_model, args.r_true, 1.0, 1.0) + n_b
     if np.any(c_total <= 0):
@@ -141,13 +118,13 @@ def main() -> None:
     cov_diag = 2.0 * c_total**2 / nu_b
     knox_cov = jnp.asarray(np.diag(cov_diag))
 
-    # --- real augr likelihoods, built once at the fiducial ---
+    # --- augr likelihoods at the fiducial ---
     fid_vec = flatten_params({"r": r_fid, "A_lens": 1.0, "A_res": 1.0}, names)
     total_fid = jnp.asarray(dv_of(signal_model, r_fid, 1.0, 1.0) + n_b)
     hl0 = HLLikelihood.from_external(signal_model, fid_vec, total_fid, knox_cov)
     gauss0 = GaussianLikelihood.from_external(signal_model, fid_vec, knox_cov)
 
-    # --- nuisance grid + r-grid sized from the marginal Gaussian sigma ---
+    # --- nuisance grid, and an r grid sized by the marginal Gaussian sigma ---
     prior_sig = {"A_lens": args.a_lens_prior, "A_res": args.a_res_prior}
     nuis = sbc.NuisanceGrid.build(
         floated=floated, prior_sig=prior_sig, n_nuis_grid=args.n_nuis_grid, n_sigma_nuis=args.n_sigma_nuis
@@ -165,7 +142,7 @@ def main() -> None:
         logprior_grid=nuis.logprior_grid, n_grid=args.n_grid, n_al=nuis.n_al, n_ar=nuis.n_ar,
     )
 
-    # --- draw the exact scaled-chi^2 oracle (CRN: same draws for both likelihoods) ---
+    # --- scaled-chi^2 draws, common to both likelihoods ---
     rng = np.random.default_rng(args.seed)
     draws = c_total[None, :] * rng.gamma(shape=nu_b[None, :] / 2.0, scale=2.0,
                                          size=(args.n_trials, n_bins)) / nu_b[None, :]
