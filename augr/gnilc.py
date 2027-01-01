@@ -100,6 +100,7 @@ from .nilc import (
     _localized_weights,
     _needlet_channel_mask,
     _ridge,
+    band_localization,
     combine_needlets,
     common_resolution_b_alm,
     cosine_needlet_bands,
@@ -411,6 +412,7 @@ def build_gnilc(
     nside: int,
     needlet_peaks=None,
     localization_fwhm_arcmin: float | None = None,
+    localization_min_modes: float | None = None,
     m_bias: int = 1,
     ridge: float = 1e-10,
     selection: str = "aic",
@@ -435,6 +437,9 @@ def build_gnilc(
     then holds a per-pixel ``(npix,)`` map per band instead of a scalar, and
     ``residual_weights`` is ``(J, n_band, npix)``. Per-pixel ``eigh`` is heavy at high
     nside (cf. the localized-covariance memory note); validate at modest nside.
+    ``localization_min_modes`` enlarges the patch in needlet bands where it would hold fewer
+    modes (:func:`augr.nilc.band_localization`); with a fixed small patch the large-scale
+    template is wrong in size and sign.
 
     ``selection`` / ``smooth_cutoff`` / ``smooth_width``: how foreground modes are kept
     (:func:`gnilc_fg_estimator`). Use ``selection="smooth"`` for gradients of the localized
@@ -464,11 +469,14 @@ def build_gnilc(
     # The beams are plain floats here, so the mask is concrete even under jax.jit.
     with jax.ensure_compile_time_eval():
         active = np.asarray(_needlet_channel_mask(bands, beams, common, lmax, beam_band_limit))
-    localized = localization_fwhm_arcmin is not None
+    patches = band_localization(
+        bands, localization_fwhm_arcmin, localization_min_modes, len(beams)
+    )
+    localized = patches is not None
     if localized:
         w_nilc = _localized_weights(
             beta_tot,
-            localization_fwhm_arcmin,
+            patches,
             lmax=lmax,
             nside=nside,
             n_iter=n_iter,
@@ -489,12 +497,12 @@ def build_gnilc(
         idx_j = jnp.asarray(idx)
         bt = beta_tot[j][idx]  # (n_active, npix)
         bn = beta_nuis[j][idx]
-        if localized:
+        if localized and patches[j] is not None:
             cov_t = _localized_cov(
-                bt, localization_fwhm_arcmin, lmax=lmax, nside=nside, n_iter=n_iter
+                bt, patches[j], lmax=lmax, nside=nside, n_iter=n_iter
             )
             cov_n = _localized_cov(
-                bn, localization_fwhm_arcmin, lmax=lmax, nside=nside, n_iter=n_iter
+                bn, patches[j], lmax=lmax, nside=nside, n_iter=n_iter
             )
             w_mat, m = _gnilc_fg_estimator(
                 cov_t, cov_n, **estimator_kw
@@ -507,8 +515,11 @@ def build_gnilc(
             cov_n = (bn @ bn.T) / npix
             w_mat, m = _gnilc_fg_estimator(cov_t, cov_n, **estimator_kw)
             # v_active = w_NILC (active) propagated through the GNILC FG estimator W.
-            v_active = w_nilc[j][idx_j] @ w_mat  # (n_active,)
+            w_j = w_nilc[j][idx_j, 0] if localized else w_nilc[j][idx_j]  # constant in pixels
+            v_active = w_j @ w_mat  # (n_active,)
             v_rows.append(jnp.zeros(n_band).at[idx_j].set(v_active))
+            if localized:
+                v_rows[-1] = jnp.broadcast_to(v_rows[-1][:, None], (n_band, npix))
         # Keep the AIC m as a JAX array (no int() — build_gnilc is traced under jax.grad
         # of the residual template); per-band scalar (global) or (npix,) map (localized).
         m_per_band.append(m)
@@ -537,6 +548,7 @@ def gnilc_residual_template(
     nside: int,
     needlet_peaks=None,
     localization_fwhm_arcmin: float | None = None,
+    localization_min_modes: float | None = None,
     m_bias: int = 1,
     ridge: float = 1e-10,
     selection: str = "aic",
@@ -563,7 +575,8 @@ def gnilc_residual_template(
     total_qu, cmb_qu, noise_qu
         Total / CMB-only / noise-only per-band Q/U map sets, shape ``(n_band, 2, npix)``.
         The nuisance covariance uses ``cmb_qu + noise_qu``.
-    beam_fwhm_arcmin, lmax, nside, needlet_peaks, localization_fwhm_arcmin, m_bias, ridge,
+    beam_fwhm_arcmin, lmax, nside, needlet_peaks, localization_fwhm_arcmin,
+    localization_min_modes, m_bias, ridge,
     selection, smooth_cutoff, smooth_width, n_iter, beam_band_limit, common_fwhm_arcmin
         As in :func:`build_gnilc` (``localization_fwhm_arcmin`` finite → per-pixel GNILC).
     f_sky
@@ -584,6 +597,7 @@ def gnilc_residual_template(
         nside=nside,
         needlet_peaks=needlet_peaks,
         localization_fwhm_arcmin=localization_fwhm_arcmin,
+        localization_min_modes=localization_min_modes,
         m_bias=m_bias,
         ridge=ridge,
         selection=selection,
