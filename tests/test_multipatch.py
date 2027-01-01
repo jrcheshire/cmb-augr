@@ -381,6 +381,29 @@ class TestMultiPatchFisher(unittest.TestCase):
         self.assertTrue(np.isfinite(sr), f"sigma(r) = {sr}")
         self.assertGreater(sr, 0)
 
+    def test_prior_on_a_shared_parameter_counts_once(self):
+        """A prior adds 1/sigma^2 once for a shared parameter, in the joint fit and in every
+        subset of patches, and once per patch for an amplitude."""
+        def fit(priors):
+            mpf = MultiPatchFisher(
+                self.inst, self.fg_gauss, self.cmb, default_3patch_model(), self.fid_gauss,
+                priors=priors, fixed_params=self.fixed_gauss, signal_kwargs=self.signal_kwargs)
+            mpf.compute()
+            return mpf
+
+        # Powers of two far below the data's information, so the difference is exact enough.
+        with_prior, without = fit({"beta_dust": 2.0**-10, "A_dust": 2.0**-4}), fit({})
+        names = with_prior.combined_parameter_names
+        for patches in ([0], [0, 2], [0, 1, 2]):
+            added = np.diag(np.asarray(with_prior._combine(patches) - without._combine(patches)))
+            want = np.zeros(added.size)
+            want[names.index("beta_dust")] = 2.0**20
+            n_global = with_prior._n_global
+            i_dust = with_prior._per_patch_free.index("A_dust")
+            want[[n_global + b * with_prior._n_per_patch + i_dust
+                  for b in range(len(patches))]] = 2.0**8
+            np.testing.assert_allclose(added, want, rtol=1e-6, atol=1e-3)
+
     def test_dusty_patch_hurts(self):
         """sigma(r) stays finite when a patch with 50x the dust is added."""
         clean_only = SkyModel(patches=(

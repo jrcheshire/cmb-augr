@@ -12,6 +12,7 @@ from augr.config import (
     litebird_like,
     pico_like,
     simple_probe,
+    so_like,
 )
 from augr.foregrounds import GaussianForegroundModel
 from augr.instrument import white_noise_power
@@ -129,14 +130,27 @@ def test_litebird_like_returns_instrument():
 
 
 def test_all_channels_positive_net():
-    """Every preset channel has positive detector count and beam."""
+    """Every preset channel has positive NET, detector count and beam."""
     for factory in [simple_probe, pico_like, litebird_like]:
         inst = factory()
         for ch in inst.channels:
-            if ch.net_per_detector > 0:
-                assert ch.net_per_detector > 0
+            assert ch.net_per_detector > 0
             assert ch.n_detectors > 0
             assert ch.beam_fwhm_arcmin > 0
+
+
+def test_so_like_reproduces_the_published_temperature_depths():
+    """Temperature depths of SO's baseline LAT survey (arXiv:1808.07445, Table 1), to 3%.
+
+    The table's caption gives temperature noise; polarization is sqrt(2) higher. Measured
+    within 2.1%, the largest at 27 GHz.
+    """
+    table = {27: 71.0, 39: 36.0, 93: 8.0, 145: 10.0, 225: 22.0, 280: 54.0}
+    inst = so_like()
+    for ch in inst.channels:
+        w_pol = float(white_noise_power(ch, inst.mission_duration_years, inst.f_sky))
+        depth_t = np.sqrt(w_pol / 2.0) * 180.0 * 60.0 / np.pi
+        np.testing.assert_allclose(depth_t, table[round(ch.nu_ghz)], rtol=0.03)
 
 
 # ---------------------------------------------------------------------------
