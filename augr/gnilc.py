@@ -17,9 +17,9 @@ Algorithm (per needlet band ``j``, over the active channels; matches BROOM ``gil
    nuisance/CMB modes sit at ``λ ≈ 1``, the foreground modes at ``λ > 1``).
 3. Choose the foreground subspace dimension ``m`` by the eigenvalue AIC
    ``A(m) = 2m + Σ_{k≥m}(λ_k − ln λ_k − 1)`` (Carones Eq. 3.5), in pure JAX (no host
-   callback). The discrete ``m`` is frozen for the backward pass via ``stop_gradient`` on
-   the selector mask — the data-dependent analog of the static beam-band-limit mask in
-   :mod:`augr.nilc`.
+   callback). Since ``λ − ln λ − 1`` grows with ``λ > 1``, this keeps exactly the modes with
+   ``λ > 4.505`` (:data:`AIC_CUTOFF`). The discrete ``m`` is held fixed in derivatives.
+   ``selection="smooth"`` replaces the step by a sigmoid in ``ln λ``; see below.
 4. The GNILC foreground-estimator matrix (BROOM ``W = F(FᵀR⁻¹F)⁻¹FᵀR⁻¹`` with
    ``F = R_n^{1/2}U_s``) collapses for the no-CMB-deprojection case to the fixed-shape
    spectral form ``W = R_n^{1/2} P_s R_n^{-1/2}``, where ``P_s = Σ_{k<m} u_k u_kᵀ`` is the
@@ -36,8 +36,8 @@ recomposition. The template is
     T_res(ℓ) = [ Cℓ(v·β_tot) − Cℓ(v·β_noise) ] / f_sky / B_c²        (Carones Eq. 3.7)
 
 (total minus the noise-only path, beam-deconvolved to the common resolution). Because
-``W`` suppresses the nuisance subspace (CMB lives there), ``v·CMB ≈ 0`` and the template
-carries foregrounds, like the oracle.
+``W`` suppresses the nuisance subspace (CMB lives there), the template carries mostly
+foregrounds, like the oracle; see below for the CMB it lets through.
 
 ``m_bias`` (verified finding)
 -----------------------------
@@ -50,6 +50,22 @@ penalty drops them and the resulting template decouples in shape from the true r
 oracle (true FG through the NILC weights) to O(1) across ℓ. This matches Carones 2025's
 documented ``m_bias=[0,1,1,1]`` (+1 mode at the FG-relevant needlet scales), so the
 user-facing defaults here are **``m_bias=1``**.
+
+``selection`` and gradients
+---------------------------
+With ``selection="aic"`` the template jumps whenever a mode crosses the cutoff, and a
+gradient at fixed ``m`` does not see the jumps. Global weights have a few well-separated
+eigenvalues, so this is rare; per-pixel weights have some pixel about to jump at any design,
+and the gradient disagrees with finite differences at every useful step size. With no
+foregrounds, ``m_bias=1`` keeps one arbitrary mode. ``selection="smooth"`` (cutoff 1.2, width
+0.1 in ``ln λ``) is differentiable in all these cases.
+
+Both selections pass CMB into the template. Measured on a |b| > 24-34 deg mask (d1s1, d10s5,
+d12s7; 4 and 9 bands; global and localized), as the mean over cases: 56% of the CMB B power
+for ``aic`` with ``m_bias=1``, 43% for ``smooth``, 5% for ``m_bias=0``. The template is then
+within a typical factor 1.4 of the true residual for the first two and 5 for the last. The
+leak is invisible where foregrounds dominate, and inflates the template (up to ~4x for
+``aic``, ~2.6x for ``smooth``) where the true residual is below the lensing B power.
 
 Geometry-agnostic core
 ----------------------
@@ -64,14 +80,14 @@ faithful without per-pixel domains); opt-in **per-pixel localization** via
 ``localization_fwhm_arcmin`` lets the AIC dimension and weights adapt to the local sky —
 the foreground subspace rises where the spectral index varies (e.g. near the Galactic
 plane), at the cost of per-pixel ``eigh``. ``depro_cmb`` (explicit CMB deprojection)
-deferred — the foreground-subspace projector already suppresses CMB to the ~few-percent
-level. B-only, full-sky, same conventions as :mod:`augr.nilc`. Requires the ``[compsep]``
+deferred. B-only, full-sky, same conventions as :mod:`augr.nilc`. Requires the ``[compsep]``
 extra (ducc0) for the SHTs.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
 
 import jax
 import jax.numpy as jnp
@@ -107,18 +123,117 @@ __all__ = [
 # ---------------------------------------------------------------------------
 
 
+def _sym(a: jax.Array) -> jax.Array:
+    return 0.5 * (a + a.swapaxes(-1, -2))
+
+
+def _spectral_jvp(vecs, divided, d_mat):
+    """Derivative ``U (D ∘ Uᵀ dM U) Uᵀ`` of a function of a symmetric matrix.
+
+    ``divided[..., i, j]`` is the divided difference ``(f(λ_i) − f(λ_j)) / (λ_i − λ_j)``
+    (``f'`` on the diagonal). Differentiating ``eigh`` itself instead divides by every
+    eigenvalue gap, including gaps the result does not depend on, and returns NaN when
+    two eigenvalues coincide.
+    """
+    ut = vecs.swapaxes(-1, -2)
+    return vecs @ (divided * (ut @ _sym(d_mat) @ vecs)) @ ut
+
+
+@jax.custom_jvp
 def _matsqrt_pair(cov: jax.Array) -> tuple[jax.Array, jax.Array]:
     """Symmetric ``(cov^{1/2}, cov^{-1/2})`` of a symmetric PD matrix via ``eigh``.
 
     Batches over a leading per-pixel dimension (``cov (npix, n, n)``)."""
-    s, V = jnp.linalg.eigh(0.5 * (cov + cov.swapaxes(-1, -2)))
+    return _matsqrt_parts(cov)[:2]
+
+
+def _matsqrt_parts(cov):
+    s, V = jnp.linalg.eigh(_sym(cov))
     s = jnp.maximum(s, jnp.finfo(cov.dtype).tiny)
     # ``[..., None, :]`` scales the eigenvector columns (identity for the 2-D case),
     # so the column-scaling broadcasts under a leading per-pixel batch.
     sqrt_s = jnp.sqrt(s)[..., None, :]
     half = (V * sqrt_s) @ V.swapaxes(-1, -2)
     ihalf = (V / sqrt_s) @ V.swapaxes(-1, -2)
-    return half, ihalf
+    return half, ihalf, jnp.sqrt(s), V
+
+
+@_matsqrt_pair.defjvp
+def _matsqrt_pair_jvp(primals, tangents):
+    half, ihalf, r, V = _matsqrt_parts(primals[0])
+    a, b = r[..., :, None], r[..., None, :]
+    d_half = 1.0 / (a + b)
+    return (half, ihalf), (
+        _spectral_jvp(V, d_half, tangents[0]),
+        _spectral_jvp(V, -d_half / (a * b), tangents[0]),
+    )
+
+
+#: Eigenvalue above which the AIC keeps a mode: the root of ``λ − ln λ − 1 = 2``.
+AIC_CUTOFF = 4.505241495792883
+#: Defaults of ``selection="smooth"``: typical template error equal to ``aic`` with
+#: ``m_bias=1`` and a smaller worst case over 12 masked skies (see the module docstring).
+SMOOTH_CUTOFF = 1.2
+SMOOTH_WIDTH = 0.1
+
+
+@partial(jax.custom_jvp, nondiff_argnums=(1, 2))
+def _smooth_projector(mat: jax.Array, cutoff: float, width: float) -> jax.Array:
+    """``f(M)`` with ``f(λ) = sigmoid(ln(λ / cutoff) / width)``: a smooth mode selector.
+
+    Tends to the projector onto the eigenvectors with ``λ > cutoff`` as ``width → 0``.
+    """
+    lam, u = jnp.linalg.eigh(mat)
+    return (u * _smooth_keep(lam, cutoff, width)[..., None, :]) @ u.swapaxes(-1, -2)
+
+
+_LAM_FLOOR = 1e-3  # whitened eigenvalues sit at ~1; only guards the log
+
+
+def _smooth_keep(lam, cutoff, width):
+    return jax.nn.sigmoid(jnp.log(jnp.maximum(lam, _LAM_FLOOR) / cutoff) / width)
+
+
+@_smooth_projector.defjvp
+def _smooth_projector_jvp(cutoff, width, primals, tangents):
+    lam, u = jnp.linalg.eigh(primals[0])
+    f = _smooth_keep(lam, cutoff, width)
+    a, b = lam[..., :, None], lam[..., None, :]
+    gap = a - b
+    close = jnp.abs(gap) < 1e-5 * (jnp.abs(a) + jnp.abs(b))
+    mid = 0.5 * (a + b)
+    f_mid = _smooth_keep(mid, cutoff, width)
+    slope = jnp.where(mid > _LAM_FLOOR, f_mid * (1.0 - f_mid) / (width * mid), 0.0)
+    divided = jnp.where(
+        close, slope, (f[..., :, None] - f[..., None, :]) / jnp.where(close, 1.0, gap)
+    )
+    out = (u * f[..., None, :]) @ u.swapaxes(-1, -2)
+    return out, _spectral_jvp(u, divided, tangents[0])
+
+
+@jax.custom_jvp
+def _top_projector(mat: jax.Array, m: jax.Array) -> jax.Array:
+    """Projector onto the ``m`` leading eigenvectors; ``m`` is held fixed in derivatives."""
+    return _top_projector_parts(mat, m)[0]
+
+
+def _top_projector_parts(mat, m):
+    lam, u = jnp.linalg.eigh(mat)  # ascending
+    n = mat.shape[-1]
+    lam, u = jnp.flip(lam, axis=-1), jnp.flip(u, axis=-1)
+    # m[..., None] and p[..., None, :] stay correct under a leading per-pixel batch.
+    p = (jnp.arange(n) < m[..., None]).astype(mat.dtype)
+    return (u * p[..., None, :]) @ u.swapaxes(-1, -2), lam, u, p
+
+
+@_top_projector.defjvp
+def _top_projector_jvp(primals, tangents):
+    proj, lam, u, p = _top_projector_parts(*primals)
+    gap = lam[..., :, None] - lam[..., None, :]
+    step = p[..., :, None] - p[..., None, :]
+    # Only kept-vs-dropped pairs count; a zero gap there has no derivative to give.
+    safe = jnp.where(gap == 0.0, 1.0, gap)
+    return proj, _spectral_jvp(u, jnp.where(gap == 0.0, 0.0, step / safe), tangents[0])
 
 
 def _aic_m(lam_desc: jax.Array) -> jax.Array:
@@ -150,37 +265,43 @@ def _aic_m(lam_desc: jax.Array) -> jax.Array:
 
 
 def _gnilc_fg_estimator(
-    cov_total: jax.Array, cov_nuis: jax.Array, *, m_bias: int = 0, ridge: float = 1e-10
+    cov_total: jax.Array,
+    cov_nuis: jax.Array,
+    *,
+    m_bias: int = 0,
+    ridge: float = 1e-10,
+    selection: str = "aic",
+    cutoff: float = SMOOTH_CUTOFF,
+    width: float = SMOOTH_WIDTH,
 ) -> tuple[jax.Array, jax.Array]:
-    """GNILC foreground-estimator matrix ``W`` (n×n) and AIC ``m`` for one needlet band.
+    """GNILC foreground-estimator matrix ``W`` (n×n) and subspace dimension ``m``.
 
-    ``W = R_n^{1/2} P_s R_n^{-1/2}`` with ``P_s`` the projector onto the top-``m``
-    whitened eigenvectors (``m`` from the AIC, frozen for the backward pass). Applied to a
-    channel-stacked map it returns the per-channel foreground estimate. Differentiable in
-    ``cov_total`` / ``cov_nuis``. Batches over a leading per-pixel dimension
-    (``cov_* (npix, n, n)`` → ``W (npix, n, n)``, ``m (npix,)``) for localized GNILC.
+    ``W = R_n^{1/2} P R_n^{-1/2}``, with ``P`` selecting the foreground eigenvectors of the
+    whitened total covariance. Applied to a channel-stacked map it returns the per-channel
+    foreground estimate. Batches over a leading per-pixel dimension (``cov_* (npix, n, n)``
+    → ``W (npix, n, n)``, ``m (npix,)``) for localized GNILC.
+
+    ``selection="aic"``: ``P`` projects onto the top ``m`` eigenvectors, ``m`` from the AIC
+    plus ``m_bias``. Derivatives hold ``m`` fixed, so they miss the jumps in ``W`` where
+    ``m`` changes; with one ``m`` per pixel some pixel is always about to jump, and the
+    gradient is then wrong. ``selection="smooth"``: ``P`` is :func:`_smooth_projector` at
+    ``cutoff`` / ``width``, differentiable everywhere; ``m`` is the (non-integer) effective
+    dimension ``tr P``, and ``m_bias`` is not used.
     """
     r = _ridge(cov_total, ridge)
     r_n = _ridge(cov_nuis, ridge)
     cn_half, cn_ihalf = _matsqrt_pair(r_n)
-
-    m_mat = cn_ihalf @ r @ cn_ihalf
-    m_mat = 0.5 * (m_mat + m_mat.swapaxes(-1, -2))
-    lam, u = jnp.linalg.eigh(m_mat)  # ascending
-    # Descending reorder, batch-safe over a leading per-pixel dim: flip the eigenvalue
-    # axis and the eigenvector-column axis (eigh returns columns ``u[..., :, i]``).
-    lam_desc = jnp.flip(lam, axis=-1)
-    u_desc = jnp.flip(u, axis=-1)
-
-    n = m_mat.shape[-1]
-    m = _aic_m(lam_desc) + int(m_bias)
-    # 0/1 selector for the top-m foreground eigenvectors; frozen (discrete selection).
-    # m[..., None] keeps this correct under a leading per-pixel batch.
-    p = jax.lax.stop_gradient((jnp.arange(n) < m[..., None]).astype(m_mat.dtype))
-    # p[..., None, :] scales the eigenvector columns (identity for the 2-D global case).
-    proj = (u_desc * p[..., None, :]) @ u_desc.swapaxes(-1, -2)  # Σ_{k<m} u_k u_kᵀ
-    w = cn_half @ proj @ cn_ihalf
-    return w, m
+    m_mat = _sym(cn_ihalf @ r @ cn_ihalf)
+    if selection == "aic":
+        lam = jax.lax.stop_gradient(jnp.linalg.eigvalsh(jax.lax.stop_gradient(m_mat)))
+        m = _aic_m(jnp.flip(lam, axis=-1)) + int(m_bias)
+        proj = _top_projector(m_mat, m)
+    elif selection == "smooth":
+        proj = _smooth_projector(m_mat, float(cutoff), float(width))
+        m = jnp.trace(proj, axis1=-2, axis2=-1)
+    else:
+        raise ValueError(f"selection must be 'aic' or 'smooth', got {selection!r}")
+    return cn_half @ proj @ cn_ihalf, m
 
 
 # Public names for the geometry-agnostic core (see module docstring): consumes only
@@ -240,7 +361,8 @@ class GNILCResult:
         Transform configuration (so passives project identically).
     m_per_band
         AIC foreground-subspace dimension per needlet band (diagnostic), as JAX int
-        scalars (global) or ``(npix,)`` maps (localized); concrete in eager use.
+        scalars (global) or ``(npix,)`` maps (localized); concrete in eager use. With
+        ``selection="smooth"``, the effective dimension (a float).
     """
 
     nilc_weights: jax.Array
@@ -291,6 +413,9 @@ def build_gnilc(
     localization_fwhm_arcmin: float | None = None,
     m_bias: int = 1,
     ridge: float = 1e-10,
+    selection: str = "aic",
+    smooth_cutoff: float = SMOOTH_CUTOFF,
+    smooth_width: float = SMOOTH_WIDTH,
     n_iter: int = 3,
     beam_band_limit: float = 0.1,
     common_fwhm_arcmin: float | None = None,
@@ -309,25 +434,26 @@ def build_gnilc(
     rises where the spectral index varies (e.g. near the Galactic plane). ``m_per_band``
     then holds a per-pixel ``(npix,)`` map per band instead of a scalar, and
     ``residual_weights`` is ``(J, n_band, npix)``. Per-pixel ``eigh`` is heavy at high
-    nside (cf. the localized-covariance memory note); validate at modest nside. The
-    localized path is **forward-only**: the per-pixel top-``m`` eigenvector projector is
-    non-smooth at eigenvalue crossings (faint-FG pixels sit near them), so its gradient is
-    unreliable (NaN on a foreground-free sky, ~tens-of-% off finite differences with
-    foregrounds) — use the global path for gradient-based optimization.
+    nside (cf. the localized-covariance memory note); validate at modest nside.
+
+    ``selection`` / ``smooth_cutoff`` / ``smooth_width``: how foreground modes are kept
+    (:func:`gnilc_fg_estimator`). Use ``selection="smooth"`` for gradients of the localized
+    path: with the default ``"aic"`` they miss the per-pixel jumps in ``m``.
     """
     check_band_limit(lmax, nside)
     beams = tuple(float(b) for b in beam_fwhm_arcmin)
     if needlet_peaks is None:
         needlet_peaks = default_needlet_peaks(lmax)
     bands = cosine_needlet_bands(lmax, needlet_peaks)
+    common = min(beams) if common_fwhm_arcmin is None else float(common_fwhm_arcmin)
 
-    b_tot, common = common_resolution_b_alm(
+    b_tot, _ = common_resolution_b_alm(
         total_qu,
         beams,
         lmax=lmax,
         nside=nside,
         n_iter=n_iter,
-        common_fwhm_arcmin=common_fwhm_arcmin,
+        common_fwhm_arcmin=common,
     )
     b_nuis, _ = common_resolution_b_alm(
         nuisance_qu, beams, lmax=lmax, nside=nside, n_iter=n_iter, common_fwhm_arcmin=common
@@ -335,7 +461,9 @@ def build_gnilc(
     beta_tot = needlet_beta(b_tot, bands, lmax=lmax, nside=nside)
     beta_nuis = needlet_beta(b_nuis, bands, lmax=lmax, nside=nside)
 
-    active = _needlet_channel_mask(bands, beams, common, lmax, beam_band_limit)
+    # The beams are plain floats here, so the mask is concrete even under jax.jit.
+    with jax.ensure_compile_time_eval():
+        active = np.asarray(_needlet_channel_mask(bands, beams, common, lmax, beam_band_limit))
     localized = localization_fwhm_arcmin is not None
     if localized:
         w_nilc = _localized_weights(
@@ -350,6 +478,9 @@ def build_gnilc(
     else:
         w_nilc = _global_weights(beta_tot, ridge, active)  # (J, n_band) NILC CMB weights
 
+    estimator_kw = dict(
+        m_bias=m_bias, ridge=ridge, selection=selection, cutoff=smooth_cutoff, width=smooth_width
+    )
     n_j, n_band, npix = beta_tot.shape
     v_rows = []
     m_per_band = []
@@ -366,7 +497,7 @@ def build_gnilc(
                 bn, localization_fwhm_arcmin, lmax=lmax, nside=nside, n_iter=n_iter
             )
             w_mat, m = _gnilc_fg_estimator(
-                cov_t, cov_n, m_bias=m_bias, ridge=ridge
+                cov_t, cov_n, **estimator_kw
             )  # (npix,n,n),(npix,)
             # Compose per pixel: v(p) = w_NILC(p) · W(p) over the active channels.
             v_active = jnp.einsum("np,pnm->pm", w_nilc[j][idx_j], w_mat)  # (npix, n_active)
@@ -374,7 +505,7 @@ def build_gnilc(
         else:
             cov_t = (bt @ bt.T) / npix
             cov_n = (bn @ bn.T) / npix
-            w_mat, m = _gnilc_fg_estimator(cov_t, cov_n, m_bias=m_bias, ridge=ridge)
+            w_mat, m = _gnilc_fg_estimator(cov_t, cov_n, **estimator_kw)
             # v_active = w_NILC (active) propagated through the GNILC FG estimator W.
             v_active = w_nilc[j][idx_j] @ w_mat  # (n_active,)
             v_rows.append(jnp.zeros(n_band).at[idx_j].set(v_active))
@@ -408,6 +539,9 @@ def gnilc_residual_template(
     localization_fwhm_arcmin: float | None = None,
     m_bias: int = 1,
     ridge: float = 1e-10,
+    selection: str = "aic",
+    smooth_cutoff: float = SMOOTH_CUTOFF,
+    smooth_width: float = SMOOTH_WIDTH,
     n_iter: int = 3,
     f_sky: float = 1.0,
     beam_band_limit: float = 0.1,
@@ -430,7 +564,7 @@ def gnilc_residual_template(
         Total / CMB-only / noise-only per-band Q/U map sets, shape ``(n_band, 2, npix)``.
         The nuisance covariance uses ``cmb_qu + noise_qu``.
     beam_fwhm_arcmin, lmax, nside, needlet_peaks, localization_fwhm_arcmin, m_bias, ridge,
-    n_iter, beam_band_limit, common_fwhm_arcmin
+    selection, smooth_cutoff, smooth_width, n_iter, beam_band_limit, common_fwhm_arcmin
         As in :func:`build_gnilc` (``localization_fwhm_arcmin`` finite → per-pixel GNILC).
     f_sky
         Sky fraction (1/f_sky correction on the spectra).
@@ -452,6 +586,9 @@ def gnilc_residual_template(
         localization_fwhm_arcmin=localization_fwhm_arcmin,
         m_bias=m_bias,
         ridge=ridge,
+        selection=selection,
+        smooth_cutoff=smooth_cutoff,
+        smooth_width=smooth_width,
         n_iter=n_iter,
         beam_band_limit=beam_band_limit,
         common_fwhm_arcmin=common_fwhm_arcmin,

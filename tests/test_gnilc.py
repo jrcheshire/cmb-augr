@@ -302,12 +302,60 @@ def test_gnilc_localized_reduces_near_plane_residual() -> None:
     assert (near_loc / near_glob) < (far_loc / far_glob)  # ... more so than at high |b|
 
 
-# No localized-GNILC grad gate, by design: the per-pixel top-m eigenvector projector is
-# non-smooth at eigenvalue crossings (faint-FG pixels sit near them), so the localized
-# gradient is unreliable — NaN with no FG, tens-of-% off FD with FG. The localized path is
-# forward-only (a diagnostic / realism cross-check); the *global* GNILC
-# (test_gnilc_template_differentiable_in_noise) is the differentiable path for optimization.
-# cMILC's localized path is solve-based (no eigenvector projector) and is unaffected.
+# --- gradients of the template, on a synthetic sky (no PySM download) --------
+# Slow for the compile time. The derivatives of the mode selectors themselves are gated in
+# the fast tier (test_gnilc_core.py).
+
+
+def _synthetic_template(fg_amp, **kw):
+    """``x -> sum_l T_res(l)`` with the noise scaled by ``x``: nside 16, two foregrounds
+    plus a fainter SED variation of the first, 4 bands."""
+    nside, lmax = 16, 24
+    ell = np.maximum(np.arange(lmax + 1.0), 2.0)
+
+    def qu(c2, slope, seed):
+        cl = np.where(np.arange(lmax + 1) > 1, c2 * (ell / 2.0) ** slope, 0.0)
+        np.random.seed(seed)  # noqa: NPY002 - healpy.synalm uses the global RNG
+        eb = [hp.synalm(cl, lmax=lmax, new=True) for _ in range(2)]
+        return np.stack(hp.alm2map_spin(eb, nside, 2, lmax))
+
+    nu = np.asarray(FREQS)[:, None, None] / 150.0
+    fg = (nu**1.5 * qu(3e-2, -2.4, 2) + nu**-3.0 * qu(1e-2, -2.6, 3)
+          + np.log(nu) * nu**1.5 * qu(3e-4, -2.0, 5))
+    cmb = jnp.asarray(np.broadcast_to(qu(1e-4, -2.0, 1), fg.shape))
+    sigma = np.array([0.1, 0.03, 0.03, 0.1])[:, None, None]
+    noise = jnp.asarray(np.random.default_rng(0).normal(size=fg.shape) * sigma)
+
+    def power(x):
+        cl = gnilc_residual_template(
+            cmb + fg_amp * fg + x * noise, cmb, x * noise, BEAMS, lmax=lmax, nside=nside, **kw
+        )[1]
+        return jnp.sum(cl[4:])
+
+    return jax.jit(power)
+
+
+def _fd_over_ad(f, h):
+    g = float(jax.grad(f)(1.0))
+    return float((f(1.0 + h) - f(1.0 - h)) / (2 * h)) / g
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("fg_amp", [1.0, 0.0])
+def test_gnilc_localized_smooth_gradient_matches_fd(fg_amp) -> None:
+    """Per-pixel GNILC with ``selection="smooth"``: gradient == central FD at two steps,
+    with foregrounds and without (measured 3e-5 at h = 1e-2, falling as h^2)."""
+    f = _synthetic_template(fg_amp, localization_fwhm_arcmin=1800.0, selection="smooth")
+    assert abs(_fd_over_ad(f, 1e-2) - 1.0) < 3e-4
+    assert abs(_fd_over_ad(f, 1e-3) - 1.0) < 3e-6
+
+
+@pytest.mark.slow
+def test_gnilc_localized_aic_gradient_misses_the_jumps() -> None:
+    """The control: with the discrete per-pixel dimension the same gradient is off by 8%
+    against a 1% change in the noise, because pixels change dimension within the step."""
+    f = _synthetic_template(1.0, localization_fwhm_arcmin=1800.0, selection="aic")
+    assert abs(_fd_over_ad(f, 1e-2) - 1.0) > 1e-2
 
 
 def test_gnilc_estimator_is_covariant_under_channel_rescaling() -> None:

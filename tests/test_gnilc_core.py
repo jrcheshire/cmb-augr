@@ -8,10 +8,19 @@ drive the core without the SHT stack installed.
 
 from __future__ import annotations
 
+import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
-from augr.gnilc import aic_dimension, gnilc_fg_estimator, matsqrt_pair
+from augr.gnilc import (
+    AIC_CUTOFF,
+    _smooth_projector,
+    _top_projector,
+    aic_dimension,
+    gnilc_fg_estimator,
+    matsqrt_pair,
+)
 
 
 def _fg_covariances(seed: int, n: int = 5, k: int = 2):
@@ -81,3 +90,74 @@ def test_matsqrt_pair_roundtrip() -> None:
     half, ihalf = matsqrt_pair(cov)
     np.testing.assert_allclose(np.asarray(half @ half), np.asarray(cov), atol=1e-10)
     np.testing.assert_allclose(np.asarray(half @ ihalf), np.eye(4), atol=1e-10)
+
+
+# --- mode selection and exact derivatives ------------------------------------
+
+
+def _with_eigenvalues(lam, seed=0):
+    """Symmetric matrix with the given eigenvalues and a random eigenbasis."""
+    q, _ = np.linalg.qr(np.random.default_rng(seed).normal(size=(len(lam), len(lam))))
+    return (q * np.asarray(lam)) @ q.T
+
+
+def _jvp_vs_fd(f, mat, h=1e-5, seed=1):
+    """(exact, central FD) derivative of ``f`` at ``mat`` along a random symmetric direction."""
+    d = np.random.default_rng(seed).normal(size=mat.shape)
+    d = jnp.asarray(d + d.T)
+    mat = jnp.asarray(mat)
+    exact = jax.jvp(f, (mat,), (d,))[1]
+    return np.asarray(exact), np.asarray((f(mat + h * d) - f(mat - h * d)) / (2 * h))
+
+
+def test_aic_is_a_fixed_eigenvalue_cutoff():
+    lam = np.sort(np.exp(np.random.default_rng(0).normal(1.0, 1.5, size=(5000, 8))))[:, ::-1]
+    m = np.asarray(aic_dimension(jnp.asarray(lam)))
+    assert np.array_equal(m, (lam > AIC_CUTOFF).sum(axis=1))
+    assert AIC_CUTOFF - np.log(AIC_CUTOFF) - 1.0 == pytest.approx(2.0, abs=1e-12)
+
+
+@pytest.mark.parametrize("lam", [(0.5, 1.0, 2.0, 7.0), (1.0, 1.0, 1.0, 1.0), (1.0, 1.0, 3.0, 3.0)])
+def test_matsqrt_pair_derivative(lam):
+    """Exact, including at repeated eigenvalues, where differentiating eigh gives NaN."""
+    for k in (0, 1):
+        exact, fd = _jvp_vs_fd(lambda c, k=k: matsqrt_pair(c)[k], _with_eigenvalues(lam))
+        np.testing.assert_allclose(exact, fd, atol=1e-8)
+
+
+@pytest.mark.parametrize(
+    "lam", [(0.9, 1.1, 1.3, 9.0), (1.0, 1.0, 1.0, 1.0), (1.2, 1.2, 1.2 + 1e-7, 40.0)]
+)
+def test_smooth_projector_derivative(lam):
+    """Exact for separated, repeated and nearly repeated eigenvalues at the cutoff."""
+    exact, fd = _jvp_vs_fd(lambda m: _smooth_projector(m, 1.2, 0.1), _with_eigenvalues(lam))
+    np.testing.assert_allclose(exact, fd, atol=1e-6)
+
+
+def test_smooth_projector_tends_to_the_hard_one():
+    mat = jnp.asarray(_with_eigenvalues((0.9, 1.0, 1.6, 9.0)))
+    hard = _top_projector(mat, jnp.asarray(2))
+    np.testing.assert_allclose(_smooth_projector(mat, 1.2, 0.005), hard, atol=1e-12)
+
+
+def test_top_projector_derivative_ignores_gaps_within_a_subspace():
+    """Repeated eigenvalues on either side of the cut do not enter the derivative."""
+    exact, fd = _jvp_vs_fd(
+        lambda m: _top_projector(m, jnp.asarray(2)), _with_eigenvalues((1.0, 1.0, 5.0, 5.0))
+    )
+    np.testing.assert_allclose(exact, fd, atol=1e-8)
+
+
+def test_smooth_estimator_batches_and_rejects_bad_selection():
+    cov_n = np.stack([_with_eigenvalues((0.5, 1.0, 1.5, 2.0), s) for s in range(3)])
+    v = np.random.default_rng(3).normal(size=(3, 4, 1))
+    cov_t = cov_n + 20.0 * v @ v.swapaxes(-1, -2)
+    w, m = gnilc_fg_estimator(jnp.asarray(cov_t), jnp.asarray(cov_n), selection="smooth")
+    for i in range(3):
+        wi, mi = gnilc_fg_estimator(
+            jnp.asarray(cov_t[i]), jnp.asarray(cov_n[i]), selection="smooth"
+        )
+        np.testing.assert_allclose(w[i], wi, rtol=1e-10, atol=1e-12)
+        np.testing.assert_allclose(m[i], mi, rtol=1e-10)
+    with pytest.raises(ValueError, match="selection must be"):
+        gnilc_fg_estimator(jnp.asarray(cov_t), jnp.asarray(cov_n), selection="soft")
