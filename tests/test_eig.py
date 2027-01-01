@@ -195,8 +195,28 @@ def test_budget_penalty_binds_through_design_cost():
 # --- slow: end-to-end design objective + the design-level EIG/sigma(r) equivalence ---
 
 
+def _synthetic_fg(lmax=24):
+    """Static two-component foreground ``(n_band, 2, n_alm)``, needing no PySM download.
+
+    Independent dust-like (rising) and synchrotron-like (falling) skies with an l^-2.4
+    spectrum and power-law SEDs. Amplitudes (C_2 at 150 GHz, uK^2) and slopes follow the
+    full-sky d1s1 BB power in the three bands: 0.23 / 1.4 / 11 uK^2 at l = 2.
+    """
+    import healpy as hp
+
+    ell = np.arange(lmax + 1, dtype=float)
+    shape = np.where(ell >= 2, (np.maximum(ell, 2.0) / 2.0) ** -2.4, 0.0)
+    fg = 0.0
+    for i, (amp, slope) in enumerate(((1.5, 2.5), (7e-3, -3.0))):
+        np.random.seed(7_000 + i)  # noqa: NPY002 - healpy.synalm uses the global RNG
+        eb = np.stack([hp.synalm(amp * shape, lmax=lmax, new=True) for _ in range(2)])
+        sed = np.asarray([(f / 150.0) ** slope for f in FREQS])
+        fg = fg + sed[:, None, None] * eb[None]
+    return fg
+
+
 def _setup(n_sims, *, nside=16, lmax=24, ell_max=24, delta_ell=8, ell_per_bin_below=2,
-           split_lensing=False, fg_model=None):
+           split_lensing=False, fg_model=None, fg_eb_alm=None):
     """mc_ctx + opt_ctx + cleaner for the tiny CMB-only config (mirrors test_optimize_mapbased)."""
     ls = load_lensing_spectra()
     cl_ee = jnp.clip(ls.cl_ee_len[: lmax + 1], 0.0, None)
@@ -236,6 +256,7 @@ def _setup(n_sims, *, nside=16, lmax=24, ell_max=24, delta_ell=8, ell_per_bin_be
         n_sims=n_sims,
         base_seed=0,
         fg_model=fg_model,
+        fg_eb_alm=fg_eb_alm,
         r_in=0.0,
         split_lensing=split_lensing,
     )
@@ -841,7 +862,7 @@ def test_design_objective_depth_f_sky_is_the_depth_coupling() -> None:
     context's own f_sky must reproduce the default bitwise, and full-sky depth must
     actually change the value (else the equivalence is vacuous).
     """
-    mc_ctx, opt_ctx, cleaner = _setup(6, split_lensing=True, fg_model="d1s1")
+    mc_ctx, opt_ctx, cleaner = _setup(6, split_lensing=True, fg_eb_alm=_synthetic_fg())
     f_mask = float(mc_ctx.f_sky)
     assert 0.0 < f_mask < 0.99
     n_det, net, eta = jnp.asarray(N_DET), jnp.asarray(NET), jnp.asarray(ETA)
@@ -875,11 +896,11 @@ def test_design_objective_bias_residual_unmodelled() -> None:
     gradient matches a central finite difference.
 
     The FD runs along a global detector-count rescale ``n_det * exp(t)``. Measured
-    plateau (2026-11-10, this config): relative error 9.9e-6 / 8.0e-7 / 3.0e-7 / 1.7e-6
-    at h = 1e-2 / 3e-3 / 1e-3 / 1e-4 -- truncation falls as h^2 until roundoff takes
-    over -- so h = 1e-3 at rtol 1e-5 holds ~30x margin.
+    plateau (this config): relative error 2.0e-6 / 1.8e-7 / 1.9e-8 / 1.5e-8 at
+    h = 1e-2 / 3e-3 / 1e-3 / 1e-4 -- truncation falls as h^2 until roundoff takes
+    over -- so h = 1e-3 at rtol 1e-5 holds ~500x margin.
     """
-    mc_ctx, opt_ctx, cleaner = _setup(6, fg_model="d1s1")
+    mc_ctx, opt_ctx, cleaner = _setup(6, fg_eb_alm=_synthetic_fg())
     kw = dict(mc_ctx=mc_ctx, opt_ctx=opt_ctx, cleaner=cleaner, cost_model=CostModel(),
               budget=1.0e12, freqs_ghz=FREQS, bias_w=1.0)
 
@@ -908,9 +929,9 @@ def test_design_objective_bias_residual_separate() -> None:
     |Delta r_unmodelled| must be their sum or difference. Measured to 6e-15 (2026-11-10,
     opposite signs: the chance term cancels part of the FG bias, which is why
     "separate" exists). The gradient's FD plateau matches the "unmodelled" one
-    (2.4e-7 at h = 1e-3), so the same rtol holds.
+    (1.8e-8 at h = 1e-3), so the same rtol holds.
     """
-    mc_ctx, opt_ctx, cleaner = _setup(6, fg_model="d1s1")
+    mc_ctx, opt_ctx, cleaner = _setup(6, fg_eb_alm=_synthetic_fg())
     kw = dict(mc_ctx=mc_ctx, opt_ctx=opt_ctx, cleaner=cleaner, cost_model=CostModel(),
               budget=1.0e12, freqs_ghz=FREQS, sigma_prior_r=1.0)
 

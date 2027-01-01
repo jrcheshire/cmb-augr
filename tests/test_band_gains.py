@@ -6,6 +6,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from test_spectrum_stages import W_INV, _ctx_kwargs
 
 from augr.cleaning import nilc_cleaner
 from augr.spectrum_stages import (
@@ -14,7 +15,6 @@ from augr.spectrum_stages import (
     make_cutsky_mc_context,
     mc_cutsky_cov_traced,
 )
-from tests.test_spectrum_stages import W_INV, _ctx_kwargs
 
 
 def _fg(n_band: int, lmax: int, amp: float = 3.0, seed: int = 7) -> jnp.ndarray:
