@@ -4,7 +4,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from augr.spectra import CMBSpectra
+from augr.spectra import DEFAULT_LENS_FILE, CMBSpectra
 
 
 @pytest.fixture(scope="module")
@@ -81,7 +81,7 @@ def test_interpolation_at_integer_ells(spectra):
     ells = jnp.array([50.0, 100.0, 150.0])
     cl_lens_interp = spectra.cl_lensing(ells)
     # Load raw data to cross-check
-    raw = np.loadtxt("data/camb_lens_nobb.dat", comments="#")
+    raw = np.loadtxt(DEFAULT_LENS_FILE, comments="#")
     for i, ell in enumerate([50, 100, 150]):
         raw_val = raw[raw[:, 0] == ell, 1][0]
         assert abs(float(cl_lens_interp[i]) - raw_val) / (raw_val + 1e-30) < 1e-4

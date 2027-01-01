@@ -24,8 +24,8 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Physics",
 ]
 dependencies = [
-    "jax>=0.4",
-    "jaxlib>=0.4",
+    "jax>=0.12.1",
+    "jaxlib>=0.12.1",
     "numpy>=1.24",
     "scipy>=1.10",
     "matplotlib>=3.7",
@@ -44,11 +44,15 @@ camb = ["camb"]
 broom = ["cmbroom", "pyyaml"]
 compsep = ["ducc0", "pysm3"]
 sampling = ["blackjax", "optax"]
-masking = ["jaxht>=0.4.0"]
+masking = ["jaxht>=0.8.2"]
 notebooks = ["jupyterlab", "ipykernel", "matplotlib"]
 
 [tool.setuptools.packages.find]
 include = ["augr*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+augr = ["data/*.dat"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

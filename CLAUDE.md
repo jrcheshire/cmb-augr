@@ -65,7 +65,7 @@ Knowing how the modules chain together matters more than any one file:
    `DEFAULT_FIXED_*`).
 
 3. **`spectra.py` + `signal.py`.** `CMBSpectra` loads CAMB templates
-   from `data/` (tensor r=1, lensing BB, unlensed TT/EE/TE/BB, φφ).
+   from `augr/data/` (tensor r=1, lensing BB, unlensed TT/EE/TE/BB, φφ).
    `SignalModel(inst, fg_model, spectra, ell_min, ell_max, delta_ell,
    delensed_bb=None)` assembles the binned cross-frequency data vector
    D(params) and its Jacobian. Pass `delensed_bb=result.cl_bb_res` to

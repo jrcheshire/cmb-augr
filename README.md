@@ -173,7 +173,7 @@ scripts/
                                residual-template MC for an external
                                component-separation forecast
   make_hit_maps.py             Per-channel L2 hit map FITS writer for BROOM
-  generate_camb_templates.py   Regenerate the CAMB spectra under data/
+  generate_camb_templates.py   Regenerate the CAMB spectra under augr/data/
   n0_validation/               Full-sky N_0 lensing-noise validation against
                                plancklens (LiteBIRD-PTEP); reference NPZ +
                                compare/diagnose drivers + derivation.md
@@ -186,7 +186,8 @@ notebooks/
   quickstart.ipynb     Guided tour of the API
 
 tests/              Full pytest suite covering every module
-data/               CAMB template spectra (tensor r=1, lensing, unlensed TT/EE/TE/BB, phi-phi)
+augr/data/          CAMB template spectra (tensor r=1, lensing, unlensed TT/EE/TE/BB, phi-phi)
+data/               Validation references and generated outputs
 plots/              Output directory (gitignored)
 ```
 

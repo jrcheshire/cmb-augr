@@ -114,7 +114,7 @@ def _per_L_map(per_L_fn, L_samples):
     return list(pool.map(per_L_fn, L_samples))
 
 # Data file locations
-_DATA_DIR = os.path.join(os.path.dirname(__file__), "..", "data")
+_DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
 DEFAULT_UNLENSED_FILE = os.path.join(_DATA_DIR, "camb_unlensed_cls.dat")
 DEFAULT_LENSED_FILE = os.path.join(_DATA_DIR, "camb_lensed_cls.dat")
 DEFAULT_CLPP_FILE = os.path.join(_DATA_DIR, "camb_clpp.dat")

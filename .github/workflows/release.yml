@@ -36,6 +36,22 @@ jobs:
           echo "$meta" | grep -E '^(Name|Version|Author-email):'
           echo "$meta" | grep -Eq '^Author-email:.*James Cheshire.*<cheshire@caltech\.edu>' \
             || { echo "::error::METADATA author is not 'James Cheshire <cheshire@caltech.edu>'"; exit 1; }
+      - name: Release-blocker -- the installed wheel runs a forecast outside the checkout
+        run: |
+          python -m venv /tmp/wheel-check
+          /tmp/wheel-check/bin/pip install dist/*.whl
+          cd /tmp && /tmp/wheel-check/bin/python -I -c "
+          from augr.config import DEFAULT_FIXED, DEFAULT_PRIORS, FIDUCIAL_BK15, simple_probe
+          from augr.delensing import load_lensing_spectra
+          from augr.fisher import FisherForecast
+          from augr.foregrounds import GaussianForegroundModel
+          from augr.signal import SignalModel
+          from augr.spectra import CMBSpectra
+          inst = simple_probe()
+          signal = SignalModel(inst, GaussianForegroundModel(), CMBSpectra())
+          ff = FisherForecast(signal, inst, dict(FIDUCIAL_BK15), priors=DEFAULT_PRIORS, fixed_params=DEFAULT_FIXED)
+          load_lensing_spectra()
+          s = ff.sigma('r'); print('sigma(r) =', s); assert 1e-5 < s < 1e-2"
       - uses: actions/upload-artifact@v4
         with:
           name: dist

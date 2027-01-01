@@ -18,7 +18,7 @@ import jax.numpy as jnp
 import numpy as np
 
 # Default data file locations (relative to this file)
-_DATA_DIR = os.path.join(os.path.dirname(__file__), "..", "data")
+_DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
 DEFAULT_LENS_FILE = os.path.join(_DATA_DIR, "camb_lens_nobb.dat")
 DEFAULT_TENSOR_FILE = os.path.join(_DATA_DIR, "camb_r1_nobb.dat")
 
@@ -110,7 +110,7 @@ class CMBSpectra:
         """Generate templates using CAMB and write to output_dir.
 
         Requires camb to be installed. For standard use, the precomputed
-        files in data/ are sufficient and CAMB is not needed at runtime.
+        files shipped in augr/data/ are sufficient and CAMB is not needed at runtime.
         """
         import camb
 
