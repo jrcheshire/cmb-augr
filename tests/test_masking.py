@@ -18,12 +18,14 @@ import pytest
 pytest.importorskip("jht")
 
 import healpy as hp
+import jax
 import jax.numpy as jnp
 
 from augr import masking as mk
 from augr.compsep_sims import cmb_b_alm, cmb_e_alm, cmb_eb_qu
 from augr.delensing import load_lensing_spectra
 from augr.instrument import beam_bl
+from augr.sht import alm_size
 from augr.signal import _build_bin_matrix, _make_bin_edges
 from augr.spectra import CMBSpectra
 
@@ -614,82 +616,59 @@ def test_purity_null_multimask():
 
 @pytest.mark.slow
 def test_fidelity_recovers_input_bb():
-    """B-only input: the transfer + leakage debias recovers the input BB in the mean.
+    """The transfer + leakage debias recovers the input BB of an E + B sky in the mean.
 
-    The transfer F_b absorbs the beam B_ℓ² and the Wiener gain (0 < F_b < 1.2). Recovery is
-    asserted on the mean over sims independent of those that calibrated F_b, because in the
-    lowest, few-mode bin one realization scatters ±40% by cosmic variance. Gates: 15%, and
-    25% in the lowest bins (center <= 21).
+    F_b comes from 1000 noiseless B-only sims, the leakage from 1000 noiseless E-only ones, as
+    in ``mc_cutsky_bandpowers``, and the recovery from 1000 others with noise, whose own power is
+    subtracted. F_b absorbs the beam B_ℓ² and the Wiener gain. The sampling error is 1.8% in the
+    lowest bin (one sim scatters by 40%) and 0.3% in the highest. Gates: 8%, and 2% above it.
     """
-    _ls, ell, _bl, cl_ee, _cl_bb_len, cl_ee_p, cl_bb_p, spec, bm, centers = _validation_setup()
-    npix = hp.nside2npix(_NS)
-    var_pix = 1e-5
-    mask = mk.galactic_mask(_NS, 0.6)
-    invn = mk.inv_noise_map(jnp.ones(npix), var_pix, mask=mask)
-    cl_bb_true = jnp.clip(spec.cl_bb(jnp.asarray(ell, dtype=float), 0.01), 0.0, None)
-    true_b = mk.bin_spectrum(cl_bb_true, bm, _ELL_MIN)
+    nside, lmax, fwhm, r, n_sims = 32, 48, 180.0, 0.01, 1000
+    npix, var_pix = hp.nside2npix(nside), 1e-5 / 16
+    ell = np.arange(lmax + 1)
+    bl2 = np.asarray(beam_bl(jnp.asarray(ell, dtype=float), fwhm)) ** 2
+    ls, spec = load_lensing_spectra(), CMBSpectra()
+    cl_ee = jnp.clip(ls.cl_ee_len[: lmax + 1], 0.0, None)
+    cl_bb_len = jnp.clip(ls.cl_bb_len[: lmax + 1], 0.0, None)
+    bm, _ = _build_bin_matrix(np.arange(2, 41), _make_bin_edges(2, 40, 2, 13), "tophat")
+    true_b = mk.bin_spectrum(spec.cl_bb(jnp.asarray(ell, dtype=float), r), bm, 2)
 
-    # transfer (B-only) and leakage (E-only) templates from independent sim sets
-    rec_b = jnp.stack(
-        [
-            _estimate(
-                _b_only_qu(spec, 0.01, 100 + s),
-                invn,
-                cl_ee_p,
-                cl_bb_p,
-                bm,
-                npix=npix,
-                var_pix=var_pix,
-                seed=s,
-            )
-            for s in range(3)
-        ]
-    )
-    F = mk.transfer_function(rec_b, true_b)
-    assert np.all(np.asarray(F) > 0) and np.all(np.asarray(F) < 1.2)
+    mask = mk.galactic_mask(nside, 0.6)
+    unit = mk.inv_noise_map(jnp.ones(npix), 1.0, mask=mask)
+    factor = mk.wiener_factor(
+        mk.wiener_normal_matrix(unit, nside=nside, lmax=lmax),
+        cl_ee * bl2, cl_bb_len * bl2, lmax=lmax, var_pix_ref=var_pix, overwrite=True)
 
-    leak = mk.leakage_template(
-        jnp.stack(
-            [
-                _estimate(
-                    _e_only_qu(cl_ee, 300 + s),
-                    invn,
-                    cl_ee_p,
-                    cl_bb_p,
-                    bm,
-                    npix=npix,
-                    var_pix=var_pix,
-                    seed=s + 50,
-                )
-                for s in range(3)
-            ]
-        )
-    )
+    @jax.jit
+    def estimate(alm_e, alm_b, noise, factor):
+        qu = jax.vmap(lambda e, b: cmb_eb_qu(e, b, fwhm, lmax, nside))(alm_e, alm_b) + noise
+        cl = mk.masked_wiener_bb_dense(qu, unit / var_pix, factor, nside=nside, lmax=lmax)
+        return jax.vmap(lambda c: mk.bin_spectrum(c, bm, 2))(cl)
 
-    deb = jnp.stack(
-        [
-            mk.debias_bandpower(
-                _estimate(
-                    _b_only_qu(spec, 0.01, 500 + s),
-                    invn,
-                    cl_ee_p,
-                    cl_bb_p,
-                    bm,
-                    npix=npix,
-                    var_pix=var_pix,
-                    seed=700 + s,
-                ),
-                F,
-                leak,
-            )
-            for s in range(3)
-        ]
-    )
-    ratio = np.asarray(jnp.mean(deb, axis=0)) / np.asarray(true_b)
-    # The lowest bin keeps the most cosmic variance after averaging 3 sims.
-    lowest = np.asarray(centers) <= 21
-    assert np.all(np.abs(ratio[~lowest] - 1.0) < 0.15), ratio
-    assert np.all(np.abs(ratio[lowest] - 1.0) < 0.25), ratio
+    def run(draw, seed0, noise_rms=0.0):
+        """Binned estimates of ``n_sims`` skies, ``draw(seed) -> (alm_e, alm_b)``."""
+        out = []
+        for start in range(seed0, seed0 + n_sims, 50):
+            e, b = zip(*[draw(s) for s in range(start, start + 50)], strict=True)
+            noise = np.random.default_rng(start).normal(0.0, noise_rms, (50, 2, npix))
+            out.append(estimate(jnp.stack(e), jnp.stack(b), jnp.asarray(noise), factor))
+        return jnp.concatenate(out)
+
+    zero = jnp.zeros(alm_size(lmax), dtype=complex)
+    b_only = lambda s: (zero, cmb_b_alm(spec, r, lmax, seed=s))  # noqa: E731
+    e_only = lambda s: (cmb_e_alm(cl_ee, lmax, seed=s), zero)  # noqa: E731
+
+    transfer = mk.transfer_function(run(b_only, 0), true_b)
+    assert np.all(np.asarray(transfer) > 0) and np.all(np.asarray(transfer) < 1.2)
+    leak = mk.leakage_template(run(e_only, 10_000))
+    rms = np.sqrt(var_pix)
+    both = run(lambda s: (e_only(s)[0], b_only(s)[1]), 20_000, rms)
+    noise = jnp.mean(run(lambda s: (zero, zero), 30_000, rms), axis=0)
+    recovered = jnp.mean(mk.debias_bandpower(both - noise, transfer, leak), axis=0)
+    ratio = np.asarray(recovered / true_b)
+    print("recovered / input:", np.round(ratio, 4))
+    assert abs(ratio[0] - 1.0) < 0.08, ratio
+    assert np.all(np.abs(ratio[1:] - 1.0) < 0.02), ratio
 
 
 @pytest.mark.slow

@@ -29,7 +29,7 @@ Functions of `augr.optimize` are faster still inside `jax.jit`: wrap the loss on
 - `JAX_NUM_CPU_DEVICES=N` must be set before Python starts. It splits one CPU into `N` devices that share the
   same threads.
 - Nested levels multiply. `process_pool` pins linear algebra to one thread per worker and sets
-  `AUGR_DELENS_WORKERS` so that the product stays at the number of cores. `JAX_NUM_CPU_DEVICES` is left to
+  `AUGR_DELENS_WORKERS` and `JHT_NATIVE_THREADS` so that the product stays at the number of cores. `JAX_NUM_CPU_DEVICES` is left to
   you.
 - Workers are started with `spawn`, so the function must be defined at module level, and a script needs an
   `if __name__ == "__main__":` guard.
@@ -70,22 +70,27 @@ not change values. `l_batch > 1` was slower in every case measured.
 
 ## Harmonic transforms
 
-`augr.sht` uses ducc0 on a CPU and jht on a GPU; `AUGR_SHT_BACKEND=ducc|jht` or `sht.sht_backend(...)` overrides
-it. ducc0 is the faster on a CPU and does not run on a GPU. `AUGR_SHT_NTHREADS` sets ducc0's threads (default: all
-cores).
+All transforms run on [jht](https://github.com/jrcheshire/jht), through its compiled kernels on a GPU, on Linux and on Apple
+silicon Macs. `JHT_NATIVE_THREADS` limits the threads of the CPU kernels (default: all cores).
+
+On an Apple M4 Max with 4 threads (nside 128, `lmax` 192, 8 bands) a NILC cleaning takes 0.08 s and its gradient 0.18 s.
+
+For comparison, `AUGR_SHT_BACKEND=ducc` or `sht.sht_backend("ducc")` selects ducc0, on the CPU only, if you have installed it.
+The two agree to about 1e-13. On that Mac jht takes 20% less time than ducc0 for a spin-2 transform at nside 256 and 30% more
+at nside 512. A function that is already compiled keeps the library it was compiled with.
 
 HEALPix transforms lose accuracy as `lmax` approaches `3 nside − 1`; `sht.band_limit(nside)` returns a
 conservative `2 nside`. jht warns above `1.5 nside`.
 
-To estimate the memory of a GPU run, measure it with the jht backend. ducc0's memory does not appear in JAX's
-memory analysis, and for a gradient read `temp_size_in_bytes`; `peak_memory_in_bytes` misses most of it.
+To estimate the memory of a gradient, read `temp_size_in_bytes` of JAX's memory analysis; `peak_memory_in_bytes` misses most of it.
 
 ## Environment variables
 
 | variable | default | effect |
 |---|---|---|
-| `AUGR_SHT_BACKEND` | `ducc` on CPU, `jht` on GPU | harmonic transform library; read at import |
+| `AUGR_SHT_BACKEND` | `jht` | harmonic transform library; read at import |
 | `AUGR_SHT_NTHREADS` | 0 (all cores) | threads of ducc0 |
+| `JHT_NATIVE_THREADS` | all cores | threads of jht's compiled CPU kernels |
 | `AUGR_DELENS_WORKERS` | all cores | processes of the numpy full-sky delensing; read at import |
 | `AUGR_DELENS_NO_SHARD` | unset | `1`: do not split the delensing over JAX devices |
 | `AUGR_SIM_NO_SHARD` | unset | `1`: do not split simulations over JAX devices |

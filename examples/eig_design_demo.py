@@ -9,7 +9,7 @@ sigma(r), which has the same optimum (up to the overshoot the soft budget allows
 EIG_r is a monotone function of sigma(r). Prints EIG_r, sigma(r) and cost before and after,
 and the distance between the two optima.
 
-Needs the ``compsep`` extra (ducc0), or ``masking`` (jaxht) with ``--backend jht``.
+Needs the ``compsep`` extra.
 
 Usage:
     pixi run python examples/eig_design_demo.py
@@ -188,7 +188,7 @@ def main():
         help="budget = budget_factor * cost(fiducial design)",
     )
     p.add_argument("--penalty-weight", type=float, default=1.0)
-    p.add_argument("--backend", choices=["ducc", "jht"], default="ducc")
+    p.add_argument("--backend", choices=["ducc", "jht"], default="jht")
     args = p.parse_args()
 
     sht.set_sht_backend(args.backend)

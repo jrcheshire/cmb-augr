@@ -5,6 +5,9 @@ jht gradients. The module needs ducc0 and jht.
 
 from __future__ import annotations
 
+import os
+from unittest import mock
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -14,8 +17,8 @@ pytest.importorskip("ducc0")
 
 import healpy as hp
 
+import augr.sht as sht_mod
 from augr.sht import (
-    _default_backend,
     _ell_index,
     _ell_of_alm,
     _m_of_alm,
@@ -247,7 +250,7 @@ def test_synthesis_result_invariant_to_thread_count(monkeypatch) -> None:
 
 # --- backend switch: jht vs ducc parity ------------------------------------
 
-pytest.importorskip("jht")
+jht = pytest.importorskip("jht")
 
 # jht is validated for lmax <= 1.5*nside, so the parity config sits at that limit.
 _NS_P = 64
@@ -266,11 +269,25 @@ def _random_alm_p(seed: int, ncomp: int = 1) -> np.ndarray:
 
 
 class TestBackendSelector:
-    def test_default_matches_device(self) -> None:
-        # jht on GPU/TPU, ducc on CPU, unless the environment variable overrides.
-        assert get_sht_backend() == _default_backend()
-        if jax.default_backend() == "cpu":
-            assert _default_backend() == "ducc"
+    @pytest.mark.skipif("AUGR_SHT_BACKEND" in os.environ, reason="backend set by the environment")
+    def test_default_is_jht_and_needs_no_ducc(self) -> None:
+        """Transforms run on jht by default, with ducc0 not installed."""
+        assert get_sht_backend() == "jht"
+        alm = jnp.zeros((1, alm_size(16)), dtype=complex).at[0, 0].set(1.0)
+        with mock.patch.dict("sys.modules", {"ducc0": None}):
+            m = synthesis(alm, 0, 16, 16)
+            with pytest.raises(ImportError, match="ducc0"), sht_backend("ducc"):
+                pass
+        assert get_sht_backend() == "jht"
+        np.testing.assert_allclose(np.asarray(m), 1.0 / np.sqrt(4.0 * np.pi), rtol=1e-13)
+
+    def test_plain_jax_jht_is_not_compiled(self) -> None:
+        before = jht.get_backend()
+        try:
+            jht.set_backend("jax")
+            assert not sht_mod.jht_runs_compiled_on_cpu()
+        finally:
+            jht.set_backend(before)
 
     def test_context_manager_restores(self) -> None:
         start = get_sht_backend()

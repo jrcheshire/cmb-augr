@@ -26,6 +26,10 @@ def _square(x: int) -> int:
     return x * x
 
 
+def _read_jht_threads(_x: int) -> str | None:
+    return os.environ.get("JHT_NATIVE_THREADS")
+
+
 def _getpid(_x: int) -> int:
     return os.getpid()
 
@@ -177,6 +181,17 @@ class TestProcessPool:
         with process_pool(2, pin_blas=True) as pool:
             child_vals = pool.map(_read_blas_env, [0])
         assert child_vals[0] == ("1", "1", "1")
+
+    @pytest.mark.slow
+    def test_shares_jht_threads_between_workers(self, monkeypatch):
+        monkeypatch.delenv("JHT_NATIVE_THREADS", raising=False)
+        with process_pool(2) as pool:
+            assert pool.map(_read_jht_threads, [0, 0]) == [str(workers_for_outer(2))] * 2
+        assert "JHT_NATIVE_THREADS" not in os.environ
+        monkeypatch.setenv("JHT_NATIVE_THREADS", "3")
+        with process_pool(2) as pool:
+            assert pool.map(_read_jht_threads, [0, 0]) == ["3", "3"]
+        assert os.environ["JHT_NATIVE_THREADS"] == "3"
 
     @pytest.mark.slow
     def test_terminate_on_exception(self):

@@ -34,6 +34,7 @@ from .sht import (
     almxfl,
     check_band_limit,
     get_sht_backend,
+    jht_runs_compiled_on_cpu,
     map2alm,
     synthesis,
     synthesis_pol,
@@ -44,14 +45,21 @@ from .sht import (
 # ---------------------------------------------------------------------------
 
 
-def _map_transforms(fn, *xs):
-    """Apply ``fn`` along the leading axis of ``xs``: vmapped on jht, looped on ducc.
+def _vmap_transforms() -> bool:
+    """Whether to batch the per-band transforms with ``vmap``: jht on a GPU, or as plain JAX.
 
-    A ducc transform is a ``pure_callback`` with ``vmap_method="sequential"``, so ``vmap``
-    would serialize the calls; a Python loop leaves them independent and XLA can run them
-    concurrently. Values and gradients are bit-identical either way.
+    Otherwise they are looped. ``vmap`` would serialize ducc's callbacks, and jht's compiled CPU
+    kernels are faster for one map at a time.
     """
-    if get_sht_backend() == "jht":
+    return get_sht_backend() == "jht" and not jht_runs_compiled_on_cpu()
+
+
+def _map_transforms(fn, *xs):
+    """Apply ``fn`` along the leading axis of ``xs``, vmapped or looped (:func:`_vmap_transforms`).
+
+    The two forms agree bitwise on ducc and to rounding on jht.
+    """
+    if _vmap_transforms():
         return jax.vmap(fn)(*xs)
     outs = [fn(*(x[i] for x in xs)) for i in range(xs[0].shape[0])]
     return jax.tree.map(lambda *o: jnp.stack(o), *outs)

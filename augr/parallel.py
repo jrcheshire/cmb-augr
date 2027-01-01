@@ -80,6 +80,8 @@ def process_pool(
     delens_workers
         ``AUGR_DELENS_WORKERS`` for the workers. ``None`` keeps the parent's value if set, else
         uses ``resolve_delens_workers(n_workers)``. The parent's value is restored on exit.
+        ``JHT_NATIVE_THREADS`` is treated the same way, so that the workers' jht transforms
+        together use ``cpu_count()`` threads.
     maxtasksperchild
         Tasks a worker completes before it is replaced by a fresh process; bounds memory that
         accumulates across tasks, at the cost of repeated imports. ``None`` never replaces
@@ -108,6 +110,10 @@ def process_pool(
     else:
         os.environ["AUGR_DELENS_WORKERS"] = str(int(delens_workers))
 
+    prior_jht = os.environ.get("JHT_NATIVE_THREADS")
+    if prior_jht is None:
+        os.environ["JHT_NATIVE_THREADS"] = str(workers_for_outer(n_workers))
+
     ctx = multiprocessing.get_context("spawn")
     pool = ctx.Pool(n_workers, maxtasksperchild=maxtasksperchild)
     try:
@@ -120,6 +126,8 @@ def process_pool(
         pool.close()
         pool.join()
     finally:
+        if prior_jht is None:
+            os.environ.pop("JHT_NATIVE_THREADS", None)
         if prior_delens is None:
             os.environ.pop("AUGR_DELENS_WORKERS", None)
         else:

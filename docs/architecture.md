@@ -26,7 +26,7 @@ differentiable function of the instrument.
 | `delensing`, `delensing_fullsky_jax` | reconstruction noise and residual lensing; the JAX full-sky version |
 | `wigner`, `wigner_closed`, `wigner_jax` | Wigner 3j symbols: recursion, closed form, JAX |
 | `_qe` | quadratic-estimator algebra, tested against plancklens; not used elsewhere |
-| `sht` | differentiable HEALPix transforms over ducc0 or jht |
+| `sht` | differentiable HEALPix transforms on jht; ducc0 as an optional check |
 | `compsep_sims`, `noise_sims` | simulated skies and noise |
 | `cleaning`, `nilc`, `cmilc`, `gnilc`, `nilc_forecast` | the cleaner interface and its implementations; spectra after cleaning |
 | `masking`, `pseudo_cl`, `pseudo_cl_jax` | Wiener filter and MASTER estimators |
