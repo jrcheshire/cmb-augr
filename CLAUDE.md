@@ -526,8 +526,12 @@ convention; naming is `omega_<species>_<quantity>` where species is
   `K_WEE` and returns
   `K @ [C_φφ(1 - W_φφ)] + (K - K_WEE) @ [C_φφ W_φφ]`. Fullsky
   iterations are ~2× the pre-W_EE runtime (15-25 min for n_iter=5).
-  At ℓ > ls[-1], `cl_bb_current` falls back to the full lensed BB —
-  no flat-constant extrapolation.
+  The BB in the EB/TB filters is delensed at every multipole the filters
+  use, on an internal grid (`_filter_ls`; to `l_max_qe` in flat sky,
+  `l_max_qe + L_max` in full sky, where the B leg is not cut), so the
+  residual does not depend on the requested `ls`. Before 2026-12-31 it
+  was delensed only inside `ls`: with `ls=[2, 300]` the iteration
+  stalled and the residual was ~1.3-1.8x too high for PICO-like noise.
 - **`FisherForecast.summary()` diagnostics.** Always reports Knox
   modes per bin and `cond(F)`. Emits WARNING lines when
   `min(ν_b) < 10` (Gaussian-likelihood breakdown at the reionization
