@@ -40,6 +40,11 @@ Results that change relative to 0.2.0 are marked **results**.
 - Maximum-likelihood and profile fits stopped before converging on foreground posteriors.
 - Hamimeche-Lewis chains could start where the likelihood is undefined and never move.
 - The Hamimeche-Lewis information gain raises when its grid or prior does not suit the covariance.
+- **Results:** simulations with consecutive seeds shared random numbers: the E modes of one and the B modes of the next, and
+  parts of random foregrounds. Every draw now has its own stream, so an ensemble at a given seed differs from earlier versions.
+- **Results:** `so_like` used the Simons Observatory's temperature depths as polarization depths, and was √2 too deep. Its
+  beams now follow the same table.
+- **Results:** `MultiPatchFisher` counted priors on shared parameters once per patch.
 - `CMBSpectra.generate_with_camb` gave a lensing spectrum 8 to 10% too low.
 - A masked Wiener solve that ends in NaN is reported as unconverged, and a cut-sky forecast with too few simulations for its
   bins stops before running them.

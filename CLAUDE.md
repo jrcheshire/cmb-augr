@@ -35,7 +35,8 @@ The module table is in `docs/architecture.md`. When renaming a page or section, 
 - **Modelling the masked Wiener spectrum needs its exact window** (`debiased_window`), not the top-hat bins.
 - **Localized cleaning needs `localization_min_modes`**, or the large-scale CMB is removed by chance correlation.
 - **Gradients through GNILC need `selection="smooth"`.**
-- **Random PySM skies need `fg_seed_offset`**, or they reuse the CMB's random numbers.
+- **Every random draw of a simulation has its own stream** (`compsep_sims._stream_seed`). Never seed one from `seed + 1`:
+  consecutive simulations would share it.
 - **A residual template must not be built from the simulations that define the bias** it is fitted to.
 - **`MasterBB` holds a C handle**: not picklable, one per process.
 

@@ -42,7 +42,7 @@ From `augr.config`, with the channel values of the cited publications:
 |---|---|---|---|---|---|
 | `pico_like(aperture_m=1.4)` | 21, 21–799 GHz | 12,996 | 5 | 0.7 | Hanany+ 2019, Table 3.2 |
 | `litebird_like()` | 15, 40–402 GHz | 4,508 | 3 | 0.7 | LiteBIRD 2023 |
-| `so_like()` | 6, 27–280 GHz | 20,972 | 5 | 0.4 | Simons Observatory 2019, baseline |
+| `so_like()` | 6, 27–280 GHz | 20,972 | 5 | 0.4 | Simons Observatory 2019, Table 1, LAT baseline |
 | `cmbs4_like()` | 7, 30–270 GHz | 343,480 | 7 | 0.4 | Abazajian+ 2022, wide survey |
 | `simple_probe()` | 6, 30–500 GHz | 312 | 5 | 0.7 | none: a small instrument for tests |
 
@@ -51,6 +51,7 @@ From `augr.config`, with the channel values of the cited publications:
   only.
 - `litebird_like` has 22 channels, because detector groups with different beams at one frequency are
   separate channels.
+- `so_like` is the large telescope's wide survey. The small telescopes, which target r, are not included.
 - The two ground-based presets have no 1/f noise; use `ell_min=30` or set `knee_ell`.
 
 `cleaned_map_instrument(f_sky)` is a placeholder for a single component-separated map, whose noise

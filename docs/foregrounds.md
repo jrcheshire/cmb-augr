@@ -97,7 +97,8 @@ print(mp.sigma("r"))
 print(mp.optimal_subset()["best_patches"])   # the combination of patches with the lowest sigma(r)
 ```
 
-`A_dust` and `A_sync` are free in every patch. All other parameters are shared. The integration time is
+`A_dust` and `A_sync` are free in every patch. All other parameters are shared, and so are
+their priors. The integration time is
 divided among the patches, by area and by the depth of an L2 scan unless the sky model is built with
 `include_scan=False`. The cost grows linearly with the number of patches.
 

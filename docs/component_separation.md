@@ -103,11 +103,9 @@ It does not remove the foreground bias that exists at r = 0.
 | `d1s1a2co3`, `d12s7a2co3` | | | with anomalous microwave emission and CO lines |
 
 - Skies with CO need a finite bandpass in every band, and raise for a monochromatic one.
-- **Random foregrounds need `fg_seed_offset`** in `make_cutsky_mc_context`. Without it their small scales
-  reuse the random numbers of the CMB.
+- Every simulation number gives independent CMB E, CMB B, foreground and noise draws. `fg_seed_offset` of
+  `make_cutsky_mc_context` pairs the same CMB with other random foregrounds.
 - The lensing B modes are a Gaussian field with the right spectrum.
-- Simulation `s` draws B from seed `s`, E from `s + 1` and the tensor part from `s + 2`. With consecutive seeds, the E modes of
-  one simulation and the B modes of the next therefore share random numbers.
 - Noise can follow a hit map (`hit_map=`, see [scan_strategy.md](scan_strategy.md)) and have a 1/f
   spectrum (`knee_ell`, `alpha_knee` of `assemble_band_maps`).
 - PySM downloads its templates on first use.
