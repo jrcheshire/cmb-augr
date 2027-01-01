@@ -178,13 +178,16 @@ def _sky_covariances(n=7, n_fg=3, seed=0):
 def test_deprojection_removes_the_cmb_and_keeps_the_foregrounds(selection):
     cov_t, cov_n, mix = _sky_covariances()
     kw = dict(selection=selection, ridge=0.0)
-    plain, m = gnilc_fg_estimator(jnp.asarray(cov_t), jnp.asarray(cov_n), **kw)
+    plain, m = gnilc_fg_estimator(
+        jnp.asarray(cov_t), jnp.asarray(cov_n), deproject_cmb=False, **kw)
     w, m_dep = gnilc_fg_estimator(jnp.asarray(cov_t), jnp.asarray(cov_n), deproject_cmb=True, **kw)
     cmb = np.ones(len(cov_t))
     assert np.max(np.abs(plain @ cmb)) > 0.05  # the leak being removed
     np.testing.assert_allclose(w @ cmb, 0.0, atol=1e-12)
     np.testing.assert_allclose(w @ mix, mix, atol=1e-8)
     np.testing.assert_allclose(m, m_dep)
+    default, _ = gnilc_fg_estimator(jnp.asarray(cov_t), jnp.asarray(cov_n), **kw)
+    assert np.array_equal(default, w if selection == "smooth" else plain)
 
 
 def test_deprojection_matches_the_constrained_gls_form():

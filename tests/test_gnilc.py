@@ -315,7 +315,7 @@ def test_gnilc_localized_template_needs_enough_modes_per_patch() -> None:
     def ratio(**kw):
         _, cl, res = gnilc_residual_template(
             total, sky.cmb_qu, noise, BEAMS, lmax=lmax, nside=nside, selection="smooth",
-            localization_fwhm_arcmin=600.0, return_result=True, **kw
+            deproject_cmb=False, localization_fwhm_arcmin=600.0, return_result=True, **kw
         )
         bl2 = np.asarray(beam_bl(jnp.arange(lmax + 1.0), res.common_fwhm_arcmin)) ** 2
         truth = np.asarray(alm2cl(res.nilc_clean_alm(sky.fg_qu), lmax)) / bl2
@@ -370,7 +370,7 @@ def test_gnilc_deprojection_needs_a_spare_channel() -> None:
     def weights(n_band):
         total, cmb, noise = _white_sky(n_band, 3)
         return build_gnilc(total, cmb + noise, beams[:n_band], lmax=24, nside=16,
-                           selection="smooth", deproject_cmb=True).residual_weights
+                           selection="smooth").residual_weights  # deprojects by default
 
     for run in (weights, lambda n: jax.jit(lambda: weights(n))()):
         with pytest.raises(RuntimeError, match="do not fit in the active channels"):
@@ -421,7 +421,8 @@ def _fd_over_ad(f, h):
 def test_gnilc_localized_smooth_gradient_matches_fd(fg_amp) -> None:
     """Per-pixel GNILC with ``selection="smooth"``: gradient == central FD at two steps,
     with foregrounds and without (measured 3e-5 at h = 1e-2, falling as h^2)."""
-    f = _synthetic_template(fg_amp, localization_fwhm_arcmin=1800.0, selection="smooth")
+    f = _synthetic_template(fg_amp, localization_fwhm_arcmin=1800.0, selection="smooth",
+                            deproject_cmb=False)  # 3 foregrounds in 4 bands
     assert abs(_fd_over_ad(f, 1e-2) - 1.0) < 3e-4
     assert abs(_fd_over_ad(f, 1e-3) - 1.0) < 3e-6
 

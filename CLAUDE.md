@@ -550,10 +550,10 @@ convention; naming is `omega_<species>_<quantity>` where species is
   simulation in `tests/test_band_localization.py`.
 - **GNILC gradients: `selection="smooth"` with localized weights.** The default AIC
   selection is a step at a whitened eigenvalue of 4.505, and its gradient misses the
-  per-pixel jumps. Both selections pass about half the CMB B power into the template,
-  which inflates it where foregrounds are below the lensing B power.
-- **GNILC `deproject_cmb=True`** removes the CMB from the template exactly (BROOM
-  `depro_cmb=0`). For many bands and faint residuals; it raises when the foreground modes
+  per-pixel jumps. Without `deproject_cmb`, both pass about half the CMB B power into the
+  template, which inflates it where foregrounds are below the lensing B power.
+- **GNILC `deproject_cmb`** (on by default for `selection="smooth"`, off for `"aic"`)
+  removes the CMB from the template exactly (BROOM `depro_cmb=0`). For many bands and faint residuals; it raises when the foreground modes
   and the CMB do not fit in the channels. Use it when fitting r with many bands: a
   template that passes CMB absorbs part of r (true r = 0.01 came out 10-90% low for a
   PICO-like instrument; about unbiased with it). It does not remove the foreground bias

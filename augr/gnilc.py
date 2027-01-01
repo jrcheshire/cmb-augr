@@ -60,7 +60,7 @@ and the gradient disagrees with finite differences at every useful step size. Wi
 foregrounds, ``m_bias=1`` keeps one arbitrary mode. ``selection="smooth"`` (cutoff 1.2, width
 0.1 in ``ln λ``) is differentiable in all these cases.
 
-Both selections pass CMB into the template. Measured on a |b| > 24-34 deg mask (d1s1, d10s5,
+Without ``deproject_cmb``, both selections pass CMB into the template. Measured on a |b| > 24-34 deg mask (d1s1, d10s5,
 d12s7; 4 and 9 bands; global and localized), as the mean over cases: 56% of the CMB B power
 for ``aic`` with ``m_bias=1``, 43% for ``smooth``, 5% for ``m_bias=0``. The template is then
 within a typical factor 1.4 of the true residual for the first two and 5 for the last. The
@@ -69,7 +69,8 @@ leak is invisible where foregrounds dominate, and inflates the template (up to ~
 
 ``deproject_cmb``
 -----------------
-Makes the foreground estimate blind to the CMB, at the price of whatever part of the
+On by default for ``selection="smooth"``, off for ``"aic"``. Makes the foreground estimate
+blind to the CMB, at the price of whatever part of the
 foreground residual looks like the CMB (BROOM's ``depro_cmb=0``, and the same matrix when the
 dropped modes carry no foreground). The template over the true residual, on the mask above
 (three skies, 3 sims each):
@@ -296,6 +297,11 @@ def _aic_m(lam_desc: jax.Array) -> jax.Array:
     return jnp.argmin(a_m, axis=-1)
 
 
+def _resolve_deproject(deproject_cmb: bool | None, selection: str) -> bool:
+    """``None`` means: on for ``selection="smooth"``, off for ``"aic"``."""
+    return selection == "smooth" if deproject_cmb is None else bool(deproject_cmb)
+
+
 def _deproject(proj: jax.Array, sed: jax.Array) -> jax.Array:
     """Mode selector ``P`` changed so that it annihilates ``sed`` ``(..., n)``.
 
@@ -319,7 +325,7 @@ def _gnilc_fg_estimator(
     selection: str = "aic",
     cutoff: float = SMOOTH_CUTOFF,
     width: float = SMOOTH_WIDTH,
-    deproject_cmb: bool = False,
+    deproject_cmb: bool | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """GNILC foreground-estimator matrix ``W`` (n×n) and subspace dimension ``m``.
 
@@ -335,11 +341,13 @@ def _gnilc_fg_estimator(
     ``cutoff`` / ``width``, differentiable everywhere; ``m`` is the (non-integer) effective
     dimension ``tr P``, and ``m_bias`` is not used.
 
-    ``deproject_cmb=True`` makes ``W`` annihilate the CMB (a vector of ones, in CMB
+    ``deproject_cmb`` (``None``: on for ``"smooth"``, off for ``"aic"``) makes ``W``
+    annihilate the CMB (a vector of ones, in CMB
     temperature units) while returning the fully kept modes unchanged (:func:`_deproject`).
     The CMB then needs a dimension of its own: ``"aic"`` keeps at most ``n − 1`` modes, and
     the result means little when the returned ``m`` (before that cap) exceeds ``n − 1``.
     """
+    deproject_cmb = _resolve_deproject(deproject_cmb, selection)
     r = _ridge(cov_total, ridge)
     r_n = _ridge(cov_nuis, ridge)
     cn_half, cn_ihalf = _matsqrt_pair(r_n)
@@ -394,7 +402,7 @@ _TOO_FEW_CHANNELS = (
     "deproject_cmb=True: in some needlet band the foreground modes and the CMB do not fit in "
     "the active channels (foreground dimension > channels - 1 in most of the sky), so the CMB "
     "cannot be separated. Use more frequency bands, a higher smooth_cutoff or a lower m_bias, "
-    "or deproject_cmb=False."
+    "or deproject_cmb=False (the template then contains CMB, and absorbs r in a fit)."
 )
 
 
@@ -480,7 +488,7 @@ def build_gnilc(
     selection: str = "aic",
     smooth_cutoff: float = SMOOTH_CUTOFF,
     smooth_width: float = SMOOTH_WIDTH,
-    deproject_cmb: bool = False,
+    deproject_cmb: bool | None = None,
     n_iter: int = 3,
     beam_band_limit: float = 0.1,
     common_fwhm_arcmin: float | None = None,
@@ -508,7 +516,8 @@ def build_gnilc(
     (:func:`gnilc_fg_estimator`). Use ``selection="smooth"`` for gradients of the localized
     path: with the default ``"aic"`` they miss the per-pixel jumps in ``m``.
 
-    ``deproject_cmb=True`` removes the CMB from the foreground estimate exactly. Use it with
+    ``deproject_cmb`` (``None``: on for ``"smooth"``, off for ``"aic"``) removes the CMB from
+    the foreground estimate exactly. Use it with
     many bands, for the level of a faint residual and for any fit of r: otherwise the
     template absorbs part of r (module docstring). Raises when the channels are too few to
     separate the two.
@@ -554,6 +563,7 @@ def build_gnilc(
     else:
         w_nilc = _global_weights(beta_tot, ridge, active)  # (J, n_band) NILC CMB weights
 
+    deproject_cmb = _resolve_deproject(deproject_cmb, selection)
     estimator_kw = dict(
         m_bias=m_bias, ridge=ridge, selection=selection, cutoff=smooth_cutoff,
         width=smooth_width, deproject_cmb=deproject_cmb,
@@ -627,7 +637,7 @@ def gnilc_residual_template(
     selection: str = "aic",
     smooth_cutoff: float = SMOOTH_CUTOFF,
     smooth_width: float = SMOOTH_WIDTH,
-    deproject_cmb: bool = False,
+    deproject_cmb: bool | None = None,
     n_iter: int = 3,
     f_sky: float = 1.0,
     beam_band_limit: float = 0.1,
