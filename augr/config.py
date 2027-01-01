@@ -325,23 +325,24 @@ def so_like() -> Instrument:
     JCAP 02, 056; arXiv:1808.07445, baseline).
 
     6 bands from 27-280 GHz, ~21k TES bolometers, 5-year survey, f_sky = 0.4.
-    NETs are tuned so the polarization depths from ``white_noise_power``
-    equal the SO baseline map depths, 71/36/8/10/22/54 μK-arcmin at
-    27/39/93/145/225/280 GHz, to 2%.
+    NETs are tuned to the baseline LAT depths of Table 1, which are for
+    temperature: 71/36/8/10/22/54 μK-arcmin at 27/39/93/145/225/280 GHz, to 2%.
+    Polarization depths are √2 higher. This is the large telescope's wide
+    survey, not the small telescopes' deep one that targets r.
 
     Atmospheric 1/f noise is not included (``knee_ell`` = 0), so forecasts
     are optimistic at ℓ ≲ 30; use ``ell_min`` ≈ 30.
     """
     eff = GROUND_EFFICIENCY
     # (nu_ghz, n_det, NET [μK√s], FWHM [arcmin])
-    # FWHM scaled as 1.4' × (145/ν) for a ~6 m aperture (SO LAT).
+    # FWHM from Table 1.
     _bands = [
-        ( 27.0,   36,  190.0, 7.4),
-        ( 39.0,   36,   95.0, 5.1),
-        ( 93.0, 7600,  305.0, 2.2),
-        (145.0, 9800,  433.0, 1.4),
-        (225.0, 2500,  481.0, 0.9),
-        (280.0, 1000,  747.0, 0.7),
+        ( 27.0,   36,  269.0, 7.4),
+        ( 39.0,   36,  134.0, 5.1),
+        ( 93.0, 7600,  431.0, 2.2),
+        (145.0, 9800,  612.0, 1.4),
+        (225.0, 2500,  680.0, 1.0),
+        (280.0, 1000, 1056.0, 0.9),
     ]
     channels = tuple(
         Channel(nu_ghz=nu, n_detectors=nd, net_per_detector=net,
