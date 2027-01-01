@@ -54,7 +54,7 @@ multi-frequency forecast.
 
 `hl_forecast_from_cutsky_mc(mc, template_ells=..., template_cl=..., f_sky=...)` takes the ensemble of a
 [cut-sky forecast](cut_sky.md) and returns the Fisher, Gaussian and Hamimeche-Lewis errors, the profile
-likelihood width, and convergence diagnostics. `examples/cutsky_hl_headline.py` runs it end to end.
+likelihood width, and convergence diagnostics. `examples/cutsky_posterior.py` runs it end to end.
 
 It also tests, bin by bin, whether the simulated bandpowers follow the distribution each likelihood
 assumes (`bandpower_ks`). `MCCalibratedLikelihood`, an offset-lognormal fitted to the ensemble, is the

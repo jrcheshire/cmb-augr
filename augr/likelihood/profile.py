@@ -150,7 +150,7 @@ def compute_profile_sigma(
         raise ValueError(f"target {target!r} not in free_names {names}")
     t = names.index(target)
     other_idx = [i for i in range(n_free) if i != t]
-    other_idx_arr = jnp.asarray(other_idx)
+    other_idx_arr = jnp.asarray(other_idx, dtype=int)
 
     x_mle_phys = transform.forward(x_mle)
     v0 = float(x_mle_phys[t])
@@ -176,6 +176,10 @@ def compute_profile_sigma(
     converged = np.zeros(n_grid, dtype=bool)
     for i, v in enumerate(grid):
         u_t = transform.inverse(x_mle_phys.at[t].set(v))[t]
+        if n_free == 1:  # nothing to profile out
+            logp_profile[i] = float(log_prob(x_mle.at[t].set(u_t)))
+            converged[i] = True
+            continue
 
         inits = make_dithered_starts(u_red0, dither_red, n_search, jax.random.fold_in(key, i))
         fits = [fit(u_t, x0) for x0 in inits]

@@ -49,11 +49,9 @@ def _require_pymaster():
     except ImportError as exc:  # pragma: no cover - exercised only without pymaster
         raise ImportError(
             "augr.pseudo_cl requires NaMaster (conda package 'namaster', import "
-            "name 'pymaster'). It is deliberately NOT a pip extra: the PyPI "
-            "'pymaster' builds from source against gsl/fftw/cfitsio. It ships in "
-            "the pixi 'host' feature only -- the linux-aarch64 'gpu' and 'cpu' "
-            "environments exclude it on purpose. Install with:\n"
-            "    pixi add namaster"
+            "name 'pymaster'), which has no build for linux-aarch64. Install with:\n"
+            "    conda install -c conda-forge namaster\n"
+            "The PyPI 'pymaster' builds from source against gsl, fftw and cfitsio."
         ) from exc
 
 

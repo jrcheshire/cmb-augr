@@ -96,3 +96,13 @@ def test_lensing_template_matches_delensing_lensed_bb(spectra):
     ells = jnp.arange(2, 501, dtype=float)
     ref = _interp_at(load_lensing_spectra().cl_bb_len, ells)
     np.testing.assert_allclose(np.asarray(spectra.cl_lensing(ells)), np.asarray(ref), rtol=5e-6)
+
+
+@pytest.mark.slow
+def test_generate_with_camb_reproduces_the_shipped_templates(spectra, tmp_path):
+    """CAMB at the shipped cosmology gives the packaged lensing and tensor BB."""
+    pytest.importorskip("camb")
+    made = CMBSpectra.generate_with_camb(str(tmp_path))
+    ells = jnp.arange(2, 501, dtype=float)
+    np.testing.assert_allclose(made.cl_lensing(ells), spectra.cl_lensing(ells), rtol=1e-3)
+    np.testing.assert_allclose(made.cl_tensor_r1(ells), spectra.cl_tensor_r1(ells), rtol=1e-3)

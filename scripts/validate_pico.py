@@ -412,7 +412,7 @@ def run_consistency_checks(results: list[Result]) -> list[tuple[str, bool, str]]
     raw_73 = get("raw_73pct")
     if raw_73 and g_73:
         ok = raw_73.sigma_r <= g_73.sigma_r
-        checks.append(("Raw ≤ FG-marg [73%] (diff. fiducial!)", ok,
+        checks.append(("Raw ≤ FG-marg [73%]", ok,
                         f"{raw_73.sigma_r:.2e} vs {g_73.sigma_r:.2e}"))
 
     # Moment ≥ Gaussian (more FG params = worse)
@@ -565,7 +565,7 @@ def plot_noise_spectrum(savefig):
 
     freqs = [b[0] for b in PICO_BASELINE_DEPTHS]
     norm = mcolors.Normalize(min(freqs), max(freqs))
-    cmap = mcm.get_cmap("viridis")
+    cmap = plt.get_cmap("viridis")
 
     # N_ℓ without the ℓ(ℓ+1)/2π factor, so white noise is flat.
     for ch in inst.channels:

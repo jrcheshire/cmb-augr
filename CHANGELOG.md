@@ -40,6 +40,11 @@ Results that change relative to 0.2.0 are marked **results**.
 - Maximum-likelihood and profile fits stopped before converging on foreground posteriors.
 - Hamimeche-Lewis chains could start where the likelihood is undefined and never move.
 - The Hamimeche-Lewis information gain raises when its grid or prior does not suit the covariance.
+- `CMBSpectra.generate_with_camb` gave a lensing spectrum 8 to 10% too low.
+- A masked Wiener solve that ends in NaN is reported as unconverged, and a cut-sky forecast with too few simulations for its
+  bins stops before running them.
+- `compute_profile_sigma` works with a single free parameter.
+- `FisherForecast.summary()` reports the right number of modes for measured bandpower windows.
 
 ### Removed
 - The quickstart notebook; see `examples/quickstart.py`.

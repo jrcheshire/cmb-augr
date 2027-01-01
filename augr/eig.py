@@ -601,9 +601,8 @@ def design_objective(
         cl_bb_res_ells = delens.ls
     if bias_w is not None and mc_ctx.harmonic_skies.fg_eb_alm is None:
         raise ValueError(
-            "bias_w= needs a foreground ensemble: build mc_ctx with a fg_model "
-            "(d10s5 is the nominal truth model). With no foregrounds there is no "
-            "residual, so the wall would be identically zero and silently vacuous."
+            "bias_w= needs a foreground ensemble: build mc_ctx with a fg_model. "
+            "Without foregrounds the bias is zero for every design."
         )
     traced = mc_cutsky_cov_traced(
         w_inv,

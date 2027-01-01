@@ -1174,3 +1174,23 @@ class TestParameterBiasIterative:
             assert via_wrapper[name] == direct[name], \
                 f"mismatch on {name}: " \
                 f"wrapper={via_wrapper[name]}, direct={direct[name]}"
+
+
+def test_summary_mode_count_of_a_top_hat_window():
+    """A normalized top-hat window of a bin holds f_sky sum(2l+1) modes, if 2l+1 varies little.
+
+    Window 100-109 at f_sky = 0.5: 1050 modes. Measured 1049.2; gate 1%.
+    """
+    from augr.config import FIDUCIAL_BK15, cleaned_map_instrument
+    from augr.foregrounds import NullForegroundModel
+
+    ells = np.arange(2, 111)
+    window = ((ells >= 100) & (ells < 110))[None, :] / 10.0
+    inst = cleaned_map_instrument(f_sky=0.5)
+    sig = SignalModel(inst, NullForegroundModel(), CMBSpectra(), ell_min=2, ell_max=110,
+                      bandpower_window=window, bandpower_window_ells=ells)
+    ff = FisherForecast(sig, inst, dict(FIDUCIAL_BK15), fixed_params=["A_lens"],
+                        external_noise_bb=jnp.full((1, ells.size), 1e-6))
+    line = next(x for x in ff.summary().splitlines() if "Knox modes/bin" in x)
+    n_modes = float(line.split("min=")[1].split(",")[0])
+    np.testing.assert_allclose(n_modes, 1050.0, rtol=1e-2)

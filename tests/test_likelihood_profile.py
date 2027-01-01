@@ -251,3 +251,13 @@ def test_hl_profile_wider_than_fisher_at_bump():
     assert prof_r > s["sigma_fisher_r"]
     # Sanity bound: the widening is O(10%), not a blow-up.
     assert prof_r < 1.5 * s["sigma_fisher_r"]
+
+
+def test_profile_sigma_with_one_free_parameter():
+    """With nothing to profile out, the width is that of the log-probability itself."""
+    transform = PositivityTransform.from_names(["a"], positive_params=frozenset())
+    sigma = compute_profile_sigma(
+        lambda x: -0.5 * ((x[0] - 1.0) / 0.3) ** 2, ["a"], "a",
+        jnp.ones(1), jnp.full(1, 0.3), transform,
+    )
+    np.testing.assert_allclose(sigma, 0.3, rtol=1e-10)

@@ -667,15 +667,15 @@ def _parse_args() -> argparse.Namespace:
                         "debias; broadcast to all needlet bands. 0.0 "
                         "(default) = no debias. Non-zero is useful for "
                         "checking whether debias helps under anisotropic / "
-                        "1/f noise where the noise covariance is no longer "
+                        "1/f noise where the noise covariance is not "
                         "a simple diagonal.")
     p.add_argument("--fg-model", type=str, default="d1s1",
                    choices=sorted(_FG_MODEL_MAP),
                    help="PySM foreground model combination. d1s1 is the "
                         "Carones-baseline simple case; d10s5 is the more "
-                        "complex case (3D MKD dust + S-PASS-rescaled sync) "
+                        "complex case (GNILC dust with varying spectra + rescaled sync) "
                         "for foreground-complexity sanity checks. Default: "
-                        "d1s1 (matches existing tags).")
+                        "d1s1.")
     p.add_argument("--aperture-m", type=float, default=None,
                    help="If set, swap the LiteBIRD_PTEP experiment for a "
                         "pico_like()-derived instrument with this primary "
@@ -685,9 +685,9 @@ def _parse_args() -> argparse.Namespace:
                         "path. Output / sim-cache paths and the output "
                         "filename tag use 'pico_apXXXX' (cm-precision) for "
                         "path discrimination. Compatible with --hits-prefix; "
-                        "incompatible with --knee-config for now.")
+                        "incompatible with --knee-config.")
     p.add_argument("--workers", type=int, default=1,
-                   help="Number of parallel workers for the per-sim Phase 1 "
+                   help="Number of parallel workers for the per-sim "
                         "loop (get_input_data + compsep + estimate_residuals). "
                         "Each worker has its own BROOM Configs (no shared "
                         "compsep_residuals state) and BLAS threads are "
@@ -744,7 +744,7 @@ def main() -> None:
     )
 
     if not args.skip_compsep:
-        print(f"Phase 1: NILC + GNILC + estimate_residuals, nsims={args.nsims}")
+        print(f"NILC + GNILC + estimate_residuals, nsims={args.nsims}")
         config = run_all_sims(config_dict, n_workers=args.workers)
     else:
         config = Configs(config=config_dict)
@@ -752,10 +752,10 @@ def main() -> None:
     print("\nResolving GNILC path and attaching spectra block ...")
     config.compute_spectra = _spectra_block(args.mask)
 
-    print("\nPhase 2: compute spectra across MC")
+    print("\nCompute spectra across MC")
     compute_all_spectra(config)
 
-    print("\nPhase 3: MC-average + Eq. 3.7 debiasing")
+    print("\nMC average + Eq. 3.7 debiasing")
     tres_raw = load_mc_spectra(
         _fgres_template_subpath(), "fgres_templates", args.nsims, args.mask)
     tres_noise = load_mc_spectra(
@@ -778,7 +778,7 @@ def main() -> None:
     n_bins = tres_mean.shape[-1]
     ell_centres = _bandpower_ell_centres(n_bins)
 
-    print("\nPhase 4: write output artifacts")
+    print("\nWrite output artifacts")
     tag = _output_tag(args.mask, args.nsims,
                       hits_prefix=args.hits_prefix,
                       knee_config=args.knee_config,

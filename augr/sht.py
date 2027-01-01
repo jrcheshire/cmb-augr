@@ -61,9 +61,7 @@ def _require_ducc():
         raise ImportError(
             "augr.sht requires the 'ducc0' package, which ships with the "
             "component-separation extra. Install it with:\n"
-            "    pip install 'cmb-augr[compsep]'\n"
-            "or, in the development env:\n"
-            "    pixi add ducc0"
+            "    pip install 'cmb-augr[compsep]'"
         ) from exc
 
 
@@ -77,9 +75,7 @@ def _require_jht():
         raise ImportError(
             "augr.sht jht backend requires 'jht' (PyPI distribution 'jaxht'). "
             "Install it with:\n"
-            "    pip install 'cmb-augr[masking]'\n"
-            "or, in the development env:\n"
-            "    pixi add --pypi 'jaxht>=0.3.0'"
+            "    pip install 'cmb-augr[masking]'"
         ) from exc
 
 

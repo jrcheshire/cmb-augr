@@ -181,6 +181,8 @@ def parallel_imap_unordered(
         protection against a worker killed by the operating system, whose result never
         arrives. Set it well above the longest single task.
     """
+    if workers > 1 and chunksize != 1:
+        raise ValueError(f"chunksize must be 1 with workers > 1, got {chunksize}")
     with process_pool(
         workers,
         pin_blas=pin_blas,

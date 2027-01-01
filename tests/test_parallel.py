@@ -281,3 +281,10 @@ class TestKillOrphanWorkers:
         n = kill_orphan_workers(name_filter="augr_no_such_process_marker_xyzzy")
         assert isinstance(n, int)
         assert n >= 0
+
+
+def test_imap_unordered_refuses_chunks_with_a_pool():
+    """Chunked pool results have no timeout, so ``chunksize`` must be 1 with workers."""
+    with pytest.raises(ValueError, match="chunksize must be 1"):
+        next(parallel_imap_unordered(_square, [1, 2], workers=2, chunksize=2))
+    assert list(parallel_imap_unordered(_square, [1, 2], workers=1, chunksize=2)) == [1, 4]

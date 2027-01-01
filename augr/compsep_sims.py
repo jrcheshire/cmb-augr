@@ -71,9 +71,7 @@ def _require_pysm():
         raise ImportError(
             "augr.compsep_sims foreground generation requires 'pysm3', which "
             "ships with the component-separation extra. Install it with:\n"
-            "    pip install 'cmb-augr[compsep]'\n"
-            "or, in the development env:\n"
-            "    pixi add pysm3"
+            "    pip install 'cmb-augr[compsep]'"
         ) from exc
 
 

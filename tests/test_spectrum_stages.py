@@ -1795,3 +1795,12 @@ def test_cleaner_cov_rejects_bad_input():
     with pytest.raises(ValueError, match="needs a mask"):
         make_cutsky_mc_context(cleaner=nilc_cleaner(), cleaner_cov="mask",
                                **dict(kw, mask=None))
+
+
+def test_a_nan_residual_counts_as_unconverged() -> None:
+    """A solve whose residual is NaN stops early, and must not pass as converged."""
+    import augr.spectrum_stages as ss
+
+    n_iter, rel = jnp.array([5, 5, 10, 10]), jnp.array([1e-9, jnp.nan, 1e-3, 1e-9])
+    got = ss._wiener_unconverged(n_iter, rel, 10, 1e-8)
+    np.testing.assert_array_equal(np.asarray(got), [False, True, True, False])

@@ -171,8 +171,8 @@ _WIENER_LEGS = ("data", "transfer (CMB B)", "leakage (CMB E)", "fg_residual")
 
 
 def _wiener_unconverged(n_iter, rel_residual, max_iter: int, tol: float):
-    """True where a CG solve stopped at ``max_iter`` with its residual still above ``tol``."""
-    return (n_iter >= max_iter) & (rel_residual > tol)
+    """True where a CG solve stopped at ``max_iter`` above ``tol``, or its residual is NaN."""
+    return ((n_iter >= max_iter) & (rel_residual > tol)) | (rel_residual != rel_residual)
 
 
 def _build_wiener_precond(inv_noise, cl_ee_prior, cl_bb_prior, *, nside, lmax, enabled, ell_split):

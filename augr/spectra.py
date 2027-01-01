@@ -104,7 +104,8 @@ class CMBSpectra:
         pars.set_cosmology(H0=H0, ombh2=ombh2, omch2=omch2, tau=tau)
         pars.InitPower.set_params(As=As, ns=ns, r=0)
         pars.WantTensors = False
-        pars.set_for_lmax(ell_max, lens_potential_accuracy=1)
+        # Lensed BB is sourced by modes far above ell_max.
+        pars.set_for_lmax(max(ell_max, 5000), lens_potential_accuracy=2)
         pars.Want_CMB_lensing = True
         results = camb.get_results(pars)
         powers = results.get_lensed_scalar_cls(lmax=ell_max, CMB_unit='muK', raw_cl=True)

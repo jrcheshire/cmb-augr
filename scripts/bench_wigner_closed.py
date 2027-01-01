@@ -348,7 +348,7 @@ def bench_iterate(l_max, spec, nl, n_L_sample, *, dense, numpy_backend):
 
     # Eager lax.map re-traces on every call, so each row times a single call.
     t, v_sg = _timed_variant(lambda: run("jax", n_L_sample), "sg", 1)
-    _print(f"    jax, n_L_sample={n_L_sample:<4d} SG tables (pre-#48)   {t:>26}   [{_now()}]")
+    _print(f"    jax, n_L_sample={n_L_sample:<4d} recursion tables      {t:>26}   [{_now()}]")
     t, v_new = _timed_variant(lambda: run("jax", n_L_sample), "closed", 1)
     worst = _check_agree("iterate_delensing", v_sg, v_new)
     _agree_with_baseline("[3]iterate", v_new)

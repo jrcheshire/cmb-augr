@@ -127,10 +127,10 @@ class ForecastConfig:
                 f"ForecastConfig: f_sky={self.f_sky} on the FULLSKY_SCALAR path with no "
                 "mask and no hit_map (cmb-augr #51). The cleaner and the residual would "
                 "run over the full sky, Galactic plane included, and the spectra would then "
-                "be divided by f_sky as if a mask had removed modes -- measured 2.4-3.8x "
-                "too high a foreground residual. Either pass mask= (with "
+                "be divided by f_sky as if a mask had removed modes, which overstates the "
+                "foreground residual several times. Either pass mask= (with "
                 "spectrum_source=SpectrumSource.CUTSKY_MC) for a real sky cut, set "
-                "f_sky=1.0 for an honest full-sky forecast, or set "
+                "f_sky=1.0 for a full-sky forecast, or set "
                 "allow_scalar_fsky_without_mask=True to opt in to the approximation."
             )
 
@@ -322,6 +322,11 @@ def cutsky_mc_bandpowers(cleaned: CleanedSky, config: ForecastConfig):
         ell_per_bin_below=config.ell_per_bin_below,
     )
     bin_matrix = sm.bin_matrix
+    if config.n_sims_mc <= sm.n_bins + 2:
+        raise ValueError(
+            f"n_sims_mc={config.n_sims_mc} is too few for a covariance of {sm.n_bins} bins; "
+            f"use at least {sm.n_bins + 3}, or fewer bins (delta_ell, ell_per_bin_below)."
+        )
 
     ls = load_lensing_spectra()
     cl_ee = (

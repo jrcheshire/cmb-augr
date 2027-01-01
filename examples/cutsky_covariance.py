@@ -1,4 +1,4 @@
-"""cutsky_headline.py - sigma(r) with a 1/f_sky Knox covariance vs a cut-sky Monte Carlo.
+"""cutsky_covariance.py - sigma(r) with a 1/f_sky Knox covariance vs a cut-sky Monte Carlo.
 
 Runs :func:`augr.pipeline.run_forecast` twice on the same instrument and sky: with the
 full-sky Knox covariance and a scalar ``1/f_sky`` (``SpectrumSource.FULLSKY_SCALAR``), and
@@ -13,8 +13,8 @@ masked-Wiener solves; ``--workers`` spreads the sims over processes. Needs the `
 ``compsep`` extras (pysm3 only when ``--fg-model`` is not ``none``).
 
 Usage:
-    pixi run python examples/cutsky_headline.py --nside 128 --f-sky 0.6 --nsims-cov 80
-    pixi run python examples/cutsky_headline.py --fg-model d10s5 --workers 4
+    pixi run python examples/cutsky_covariance.py --nside 128 --f-sky 0.6 --nsims-cov 80
+    pixi run python examples/cutsky_covariance.py --fg-model d10s5 --workers 4
 """
 
 from __future__ import annotations
@@ -102,7 +102,7 @@ def main() -> None:
     fsky_real = mk.f_sky_of(mask)
     print("=" * 68)
     print(
-        f"  cut-sky σ(r) headline   fg={args.fg_model}  nside={args.nside}  "
+        f"  cut-sky σ(r)   fg={args.fg_model}  nside={args.nside}  "
         f"lmax={args.lmax}  f_sky={fsky_real:.3f}  nsims={args.nsims_cov}"
     )
     print("=" * 68)

@@ -35,7 +35,7 @@ print(run_forecast(config).sigma_r_baseline)
 This runs the masked Wiener filter on `n_sims_mc` simulations, each with its own cleaning, and uses the
 covariance of the resulting bandpowers. It is small enough to run in a minute; a real forecast needs
 foregrounds, `nside` ≥ 64, and more simulations than bins (at least `n_bins + 3`; several times that for a
-stable covariance). The default of 50 is too few for the default bins. `examples/cutsky_headline.py` compares it
+stable covariance). The default of 50 is too few for the default bins. `examples/cutsky_covariance.py` compares it
 with the `1/f_sky` scaling.
 
 The residual template in this forecast still comes from the full sky, Galactic plane included, and its derivative in r

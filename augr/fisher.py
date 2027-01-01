@@ -736,7 +736,7 @@ class FisherForecast:
         if not converged and step_history:
             warnings.warn(
                 f"parameter_bias_iterative did not converge in "
-                f"{max_iter} iterations (last max |δθ/σ| = "
+                f"{len(step_history)} iterations (last max |δθ/σ| = "
                 f"{step_history[-1]:.3e}, tol = {tol}). The returned "
                 "biases are the latest iterate; inspect step_history "
                 "for divergence diagnostics.",
@@ -811,13 +811,13 @@ class FisherForecast:
 
         # Below ~10 modes per bin the Gaussian likelihood is narrower than a
         # Hamimeche-Lewis or Wishart one. Synthetic bins: ν_b = f_sky Σ_{ℓ in b}(2ℓ+1).
-        # Measured windows: f_sky Σ_ℓ W_b(ℓ)² (2ℓ+1).
+        # Measured windows: f_sky (Σ_ℓ W_b)² / Σ_ℓ [W_b² / (2ℓ+1)], as in the covariance.
         if sig.has_measured_bpwf:
             ells_arr = np.asarray(sig.ells)
             # Per-spectrum windows are represented by the first pair, as in bin_centers.
             W_arr = np.asarray(sig.bin_matrix_per_spectrum[0])
-            nu_b = inst.f_sky * (W_arr ** 2 * (2.0 * ells_arr + 1.0)
-                                 ).sum(axis=1)
+            nu_b = inst.f_sky * (W_arr.sum(axis=1) ** 2
+                                 / (W_arr ** 2 / (2.0 * ells_arr + 1.0)).sum(axis=1))
             mode_label = ("Knox modes/bin (BPWF, per-spec, first-pair):"
                           if sig.is_per_spectrum_bpwf
                           else "Knox modes/bin (BPWF):")

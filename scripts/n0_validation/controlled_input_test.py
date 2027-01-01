@@ -152,8 +152,8 @@ def main() -> int:
     parser.add_argument("--plancklens", action="store_true",
                         help="Also call plancklens (nhl + qresp) with the "
                              "same controlled input. Requires plancklens "
-                             "(not in the augr pixi env; use the n0val "
-                             "conda env).")
+                             "(not in the augr pixi env; see "
+                             "README.md).")
     args = parser.parse_args()
 
     # |l2| = |L - l1| reaches l_max + L; keep the spectrum constant up to there.
@@ -219,7 +219,7 @@ def main() -> int:
         print(f"plancklens: max |pl/full_ana - 1| = {max_pl_full:.3e}")
         if max_pl_full > 0.05:
             print()
-            print("INTERESTING: plancklens disagrees with the constant-C closed form")
+            print("plancklens disagrees with the constant-C closed form")
             print("by more than 5%. Either (a) the closed-form approximation breaks")
             print("(check L/l_max), or (b) plancklens uses a different convention")
             print("under our calling pattern. Inspect L = ", Ls_np.tolist())

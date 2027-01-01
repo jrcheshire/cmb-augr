@@ -243,7 +243,7 @@ def bandpower_covariance_blocks(signal_model: SignalModel,
     if signal_model.has_measured_bpwf:
         raise NotImplementedError(
             "bandpower_covariance_blocks does not support measured BPWFs: "
-            "overlapping bins couple through Σ_ℓ W_b(ℓ) W_{b'}(ℓ) (2ℓ+1) "
+            "overlapping bins couple through Σ_ℓ W_b(ℓ) W_{b'}(ℓ) / (2ℓ+1) "
             "and the per-bin block-diagonal Knox approximation breaks. "
             "Use bandpower_covariance_full or bandpower_covariance "
             "(which dispatches automatically).")
@@ -285,7 +285,7 @@ def bandpower_covariance_blocks_from_noise(
         raise NotImplementedError(
             "bandpower_covariance_blocks_from_noise does not support "
             "measured BPWFs: bins couple through "
-            "Σ_ℓ W_b(ℓ) W_{b'}(ℓ) (2ℓ+1) and the per-bin block-diagonal "
+            "Σ_ℓ W_b(ℓ) W_{b'}(ℓ) / (2ℓ+1) and the per-bin block-diagonal "
             "Knox approximation breaks. Use "
             "bandpower_covariance_full_from_noise instead.")
     M = _build_M_from_noise(signal_model, noise_nls, fiducial_params,

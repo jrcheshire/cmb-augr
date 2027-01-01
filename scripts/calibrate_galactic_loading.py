@@ -118,12 +118,12 @@ def main() -> None:
     print("  (Planck Int. XLVIII 2016 high-lat diffuse τ_353 ~ 1e-6..1e-5)")
 
     print("\n# --- paste into augr/config.py: GALACTIC_LOADING ---")
-    print(f"TAU_353         = {tau_353:.4e}   # GNILC Opacity, GAL070 mean")
-    print(f"DUST_BETA       = {dust_beta:.4f}     # GNILC Spectral-Index, GAL070 mean")
-    print(f"DUST_T_K        = {dust_T:.4f}    # GNILC Temperature [K], GAL070 mean")
-    print(f"SYNC_T_REF_K    = {sync_T_ref_K:.4e}   # Commander I_ML [K_RJ], GAL070 mean")
-    print("SYNC_NU_REF_GHZ = 0.408      # Commander NU_REF = 408 MHz")
-    print(f"SYNC_BETA       = {args.sync_beta}       # RJ index (FIDUCIAL_BK15 beta_sync)")
+    print(f'    "tau_353":         {tau_353:.4e},  # GNILC Opacity, GAL070 mean')
+    print(f'    "beta_d":          {dust_beta:.4f},  # GNILC Spectral-Index, GAL070 mean')
+    print(f'    "T_d":             {dust_T:.3f},  # GNILC Temperature [K], GAL070 mean')
+    print(f'    "T_sync_ref_K":    {sync_T_ref_K:.3f},  # Commander I_ML [K_RJ], GAL070 mean')
+    print(f'    "beta_s":          {args.sync_beta},  # RJ index (FIDUCIAL_BK15 beta_sync)')
+    print('    "sync_nu_ref_ghz": 0.408,  # Commander NU_REF = 408 MHz')
 
 
 if __name__ == "__main__":

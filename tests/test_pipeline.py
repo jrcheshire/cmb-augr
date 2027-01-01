@@ -266,3 +266,15 @@ def test_run_forecast_gnilc_source_with_foreground() -> None:
     out = run_forecast(cfg)
     assert np.isfinite(out.sigma_r_baseline) and out.sigma_r_baseline > 0
     assert np.isfinite(out.delta_r)
+
+
+def test_cutsky_mc_refuses_too_few_sims_before_running_them() -> None:
+    """The simulated covariance needs more than n_bins + 2 sims; say so before the ensemble."""
+    from augr.masking import galactic_mask
+
+    cfg = _nilc_config(
+        cleaner=nilc_cleaner(clean_e=True), spectrum_source=SpectrumSource.CUTSKY_MC,
+        mask=galactic_mask(NSIDE, 0.6), n_sims_mc=5,
+    )
+    with pytest.raises(ValueError, match="n_sims_mc=5 is too few"):
+        run_forecast(cfg)

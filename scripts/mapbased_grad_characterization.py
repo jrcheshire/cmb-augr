@@ -1224,7 +1224,7 @@ def main():
         "--optimizer",
         choices=["adam", "lbfgs"],
         default="adam",
-        help="demo: adam = re-randomized-CRN stochastic descent (the fix); "
+        help="demo: adam = re-randomized-CRN stochastic descent; "
         "lbfgs = fixed-CRN baseline (exhibits the optimism gap).",
     )
     p.add_argument("--steps", type=int, default=60, help="demo (adam): number of Adam steps")
@@ -1315,7 +1315,7 @@ def main():
         type=float,
         default=1.5,
         help="nside-ladder: lmax = factor * nside at every rung, so the exponent is "
-        "measured along the line the production configs actually sit on.",
+        "measured along the line the production configs sit on.",
     )
     p.add_argument(
         "--ladder-n-sims",
@@ -1339,15 +1339,15 @@ def main():
         type=int,
         default=1,
         help="profile: calls to capture inside the profiler (default 1). The gap "
-        "histogram needs one call's kernel sequence, not an average, and tracing a "
-        "105 s call three times is what appears to overrun the device tracer.",
+        "histogram needs one call's kernel sequence, not an average, and "
+        "tracing several long calls can overrun the device tracer.",
     )
     p.add_argument(
         "--trace-only",
         action="store_true",
         help="profile: skip the timing rungs and compile only value+grad at the high "
-        "rung, for a re-run that just wants the kernel-gap histogram. At nside=128 "
-        "that is one ~23 min compile instead of four.",
+        "rung, for a re-run that just wants the kernel-gap histogram. It "
+        "compiles once instead of four times.",
     )
     args = p.parse_args()
 

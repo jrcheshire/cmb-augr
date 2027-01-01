@@ -118,7 +118,7 @@ def _warn_if_bandpowers(cl, ells, *, gap: float = 1.5, ratio: float = 10.0
         f"it changes by {jump[k]:.3g}x between ell={ls[k]:g} and "
         f"ell={ls[k + 1]:g}. This class INTERPOLATES between the samples it is "
         f"given, so a step that large across a gap that wide will be modelled "
-        f"badly (an 11x overshoot was measured in exactly this situation). If "
+        f"badly, by up to an order of magnitude. If "
         f"these are bandpowers, use "
         f"ResidualTemplateForegroundModel.from_bandpowers(cl_b, bin_lo, "
         f"bin_hi, ells) instead.",
