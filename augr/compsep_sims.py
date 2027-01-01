@@ -160,17 +160,30 @@ class HarmonicSky(eqx.Module):
         return len(self.freqs_ghz)
 
 
+# First entry of the key that seeds each kind of random draw.
+_STREAM_CMB_B, _STREAM_CMB_E, _STREAM_CMB_B_TENSOR, _STREAM_FG = range(4)
+
+
+def _stream_seed(stream: int, *key: int) -> int:
+    """32-bit seed for one random draw, independent between streams and between keys.
+
+    Nearby simulation numbers would otherwise share draws (E of one sim with B of the next).
+    """
+    words = [int(stream), *(int(k) & 0xFFFFFFFF for k in key)]
+    return int(np.random.SeedSequence(words).generate_state(1)[0])
+
+
 def cmb_b_alm(spectra: CMBSpectra, r_in: float, lmax: int, *, seed: int = 0) -> jax.Array:
     """Gaussian CMB B-mode alm from ``C_ℓ^{BB}(r_in)``, shape ``(alm_size(lmax),)`` [μK].
 
-    Reseeds numpy's global RNG with ``seed``.
+    Independent of :func:`cmb_e_alm` at every ``seed``. Reseeds numpy's global RNG.
     """
     import healpy as hp
 
     ells = np.arange(lmax + 1)
     cl_bb = np.asarray(spectra.cl_bb(jnp.asarray(ells, dtype=float), float(r_in)))
     cl_bb = np.clip(cl_bb, 0.0, None)  # guard tiny negative interpolation undershoot
-    np.random.seed(int(seed) & 0xFFFFFFFF)  # noqa: NPY002 - healpy.synalm uses the global RNG
+    np.random.seed(_stream_seed(_STREAM_CMB_B, seed))  # noqa: NPY002 - synalm uses the global RNG
     b_alm = hp.synalm(cl_bb, lmax=lmax, new=True)
     return jnp.asarray(b_alm)
 
@@ -180,9 +193,9 @@ def cmb_b_alm_split(
 ) -> tuple[jax.Array, jax.Array]:
     """CMB B alm as independent ``(lensing, tensor)`` parts, each ``(alm_size(lmax),)`` [μK].
 
-    The sum has the statistics of :func:`cmb_b_alm`. The lensing part is drawn with ``seed`` and
-    the tensor part with ``seed + 2``, so the sum equals ``cmb_b_alm`` at the same seed only for
-    ``r_in = 0``. Reseeds numpy's global RNG.
+    The sum has the statistics of :func:`cmb_b_alm`. The lensing part uses the random numbers of
+    ``cmb_b_alm`` and the tensor part its own, so the sum equals ``cmb_b_alm`` at the same seed
+    only for ``r_in = 0``. Reseeds numpy's global RNG.
     """
     import healpy as hp
 
@@ -195,9 +208,9 @@ def cmb_b_alm_split(
     cl_lens = np.clip(cl_lens, 0.0, None)
     cl_tens = np.clip(cl_tens, 0.0, None)
 
-    np.random.seed(int(seed) & 0xFFFFFFFF)  # noqa: NPY002 - healpy.synalm uses the global RNG
+    np.random.seed(_stream_seed(_STREAM_CMB_B, seed))  # noqa: NPY002 - synalm uses the global RNG
     b_lens = hp.synalm(cl_lens, lmax=lmax, new=True)
-    np.random.seed(int(seed + 2) & 0xFFFFFFFF)  # noqa: NPY002 - as above
+    np.random.seed(_stream_seed(_STREAM_CMB_B_TENSOR, seed))  # noqa: NPY002 - as above
     b_tens = hp.synalm(cl_tens, lmax=lmax, new=True)
     return jnp.asarray(b_lens), jnp.asarray(b_tens)
 
@@ -206,12 +219,12 @@ def cmb_e_alm(cl_ee: jax.Array, lmax: int, *, seed: int = 0) -> jax.Array:
     """Gaussian CMB E-mode alm from ``cl_ee`` [μK²] on ``ℓ = 0..lmax``, shape ``(alm_size(lmax),)``.
 
     For E→B leakage use the lensed spectrum, ``augr.delensing.load_lensing_spectra().cl_ee_len``.
-    Reseeds numpy's global RNG with ``seed``.
+    Independent of :func:`cmb_b_alm` at every ``seed``. Reseeds numpy's global RNG.
     """
     import healpy as hp
 
     cl = np.clip(np.asarray(cl_ee)[: lmax + 1], 0.0, None)
-    np.random.seed(int(seed) & 0xFFFFFFFF)  # noqa: NPY002 - healpy.synalm uses the global RNG
+    np.random.seed(_stream_seed(_STREAM_CMB_E, seed))  # noqa: NPY002 - synalm uses the global RNG
     e_alm = hp.synalm(cl, lmax=lmax, new=True)
     return jnp.asarray(e_alm)
 
@@ -286,11 +299,10 @@ def _seeded_component_config(fg_model: str, fg_seed: int) -> dict:
 def _component_seeds(fg_seed: int, k: int) -> list[int]:
     """Seeds of the ``k``-th component of a preset at ``fg_seed``.
 
-    Offset per component, so that two stochastic components of one sky never share a seed.
+    One per quantity drawn, distinct between components and skies.
     ``ModifiedBlackBodyRealization`` reads all three; ``PowerLawRealization`` reads the first two.
     """
-    base = (int(fg_seed) % (2**31) + 1000 * int(k)) % (2**31)
-    return [base, base + 1, base + 2]
+    return [_stream_seed(_STREAM_FG, fg_seed, k, j) for j in range(3)]
 
 
 # Attributes a PySM *Realization component sets from ``draw_realization``, in the
@@ -595,8 +607,8 @@ def harmonic_sky(
 ) -> HarmonicSky:
     """Draw the CMB and analyze the foregrounds: the beam-independent part of a simulation.
 
-    The CMB uses the seeds ``cmb_seed`` (B), ``cmb_seed + 1`` (E) and ``cmb_seed + 2`` (tensor B,
-    with ``split_lensing``), so skies whose ``cmb_seed`` differ by 1 or 2 share random numbers.
+    Skies with different ``cmb_seed`` are independent, as are the E, lensing B, tensor B (with
+    ``split_lensing``) and foreground draws of one sky.
 
     Parameters
     ----------
@@ -619,7 +631,7 @@ def harmonic_sky(
     else:
         b_lens_alm = None
         b_alm = cmb_b_alm(spectra, r_in, lmax, seed=cmb_seed)
-    e_alm = None if cl_ee is None else cmb_e_alm(cl_ee, lmax, seed=cmb_seed + 1)
+    e_alm = None if cl_ee is None else cmb_e_alm(cl_ee, lmax, seed=cmb_seed)
     fg_eb = (
         None
         if fg_model is None
@@ -741,8 +753,8 @@ def generate_band_sky(
     cmb_seed
         Seed of the CMB B realization.
     fg_seed
-        Seed of the stochastic foreground components. Defaults to ``cmb_seed``, which shares
-        its random stream with the CMB; pass a distant seed for an independent draw.
+        Seed of the stochastic foreground components. Defaults to ``cmb_seed``; the
+        foregrounds are independent of the CMB either way.
     cl_ee
         Optional EE spectrum, to draw CMB E modes as well (:func:`harmonic_sky`).
     bandpasses

@@ -647,9 +647,9 @@ def make_cutsky_mc_context(
         ``*Realization`` component, e.g. ``d1s1``, ``d10s5``), and run PySM once for them.
         Stochastic presets keep one per sim.
     fg_seed_offset
-        Generated foregrounds: draw them at ``seed + fg_seed_offset``. ``None`` reuses the CMB
-        seed, which correlates the small scales of a stochastic first component (``d11``) with
-        the CMB, so set an offset for stochastic presets.
+        Generated foregrounds: draw them at ``seed + fg_seed_offset``, to pair the same CMB with
+        other foreground realizations. ``None`` uses the sim's own seed. The foreground is
+        independent of the CMB either way.
     beam_shape_p
         Reference per-band beam shape exponents; ``None`` → Gaussian.
     split_lensing
