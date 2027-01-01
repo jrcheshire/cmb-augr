@@ -10,23 +10,28 @@ on:
   workflow_dispatch:
     inputs:
       run_slow:
-        description: "Include @pytest.mark.slow tests (full-sky Wigner 3j + 200k MC)?"
+        description: "Also run the @pytest.mark.slow tests?"
         required: false
         default: "false"
         type: choice
         options: ["false", "true"]
   schedule:
-    # Weekly full-suite run, Sunday 04:00 UTC
+    # Weekly run including the slow tests, Sunday 04:00 UTC
     - cron: "0 4 * * 0"
 
 jobs:
+  # Each job runs every N-th test (`--shard i/N`, tests/conftest.py), so together
+  # the shards cover the whole tier and new tests need no assignment.
   pytest:
     runs-on: ubuntu-latest
     # Fast suite only (slow Wigner/MC + PySM-foreground compsep tests are marked
-    # `slow` and run in the weekly job). Per-test hangs are bounded by pytest-timeout
-    # (--timeout / --timeout-method=thread / --max-worker-restart=0 in the `test`
-    # task), so this job cap is just a backstop, not the hang guard.
+    # `slow` and run in the weekly job below). Per-test hangs are bounded by
+    # pytest-timeout (see the `test` task), so this cap is just a backstop.
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
 
     steps:
       - uses: actions/checkout@v4
@@ -38,12 +43,40 @@ jobs:
           cache: true
 
       - name: Lint with ruff
+        if: matrix.shard == 1
         run: pixi run lint
 
       - name: Run pytest (fast subset)
-        if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.run_slow != 'true')
-        run: pixi run test
+        run: pixi run test --durations=15 --shard ${{ matrix.shard }}/3
 
-      - name: Run pytest (full suite, includes slow)
-        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_slow == 'true')
-        run: pixi run test-all
+  slow:
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_slow == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    env:
+      # Each delensing worker holds ~5 GB; the runner has 16 GB.
+      AUGR_DELENS_WORKERS: "2"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up pixi
+        uses: prefix-dev/setup-pixi@v0.8.10
+        with:
+          pixi-version: v0.87.0
+          cache: true
+
+      # PySM sky templates, so a run does not depend on the template server.
+      - name: Cache astropy downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/.astropy/cache
+          key: astropy-${{ matrix.shard }}-${{ github.run_id }}
+          restore-keys: astropy-${{ matrix.shard }}-
+
+      - name: Run pytest (slow tests)
+        run: pixi run test-slow --durations=15 --shard ${{ matrix.shard }}/8

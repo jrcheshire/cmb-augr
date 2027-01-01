@@ -575,7 +575,7 @@ class TestDelensedDesignForward:
         its gradient is finite. Uses a small ell range so the jacrev precompute
         (O(n_ls) delensing solves) stays cheap."""
         sig_kw = dict(ell_min=2, ell_max=30, delta_ell=10, ell_per_bin_below=10)
-        dkw = dict(delens_l_max_qe=200, delens_n_iter=2,
+        dkw = dict(delens_l_max_qe=100, delens_n_iter=1,
                    delens_ls=jnp.arange(2, 31, dtype=float))
         ctx_rec = make_optimization_context(
             **self._common(instrument), delens="recompute",

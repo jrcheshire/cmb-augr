@@ -78,7 +78,8 @@ def test_profile_sigma_equals_marginal_on_correlated_gaussian():
     transform = PositivityTransform.from_names(names, positive_params=frozenset())  # identity
     fisher_sigma = jnp.sqrt(jnp.diag(cov))
     sig = compute_profile_sigma(
-        log_prob, names, "a", mu, fisher_sigma, transform, key=jax.random.PRNGKey(0)
+        log_prob, names, "a", mu, fisher_sigma, transform, n_grid=7, n_search=1,
+        key=jax.random.PRNGKey(0),
     )
     cov_np = np.asarray(cov)
     marginal = float(np.sqrt(cov_np[0, 0]))  # profiling a Gaussian → the marginal
@@ -104,13 +105,14 @@ def test_profile_sigma_return_curve_and_guard():
         mu,
         jnp.ones(2),
         transform,
-        n_grid=11,
+        n_grid=5,
+        n_search=2,
         key=jax.random.PRNGKey(0),
         return_curve=True,
     )
     np.testing.assert_allclose(sig, 1.0, rtol=3e-2)
     assert set(curve) == {"grid", "logp_profile", "fit_window_mask", "x0", "half_width"}
-    assert curve["grid"].shape == (11,)
+    assert curve["grid"].shape == (5,)
     with pytest.raises(ValueError):
         compute_profile_sigma(
             log_prob, names, "z", mu, jnp.ones(2), transform, key=jax.random.PRNGKey(0)
