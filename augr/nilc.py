@@ -437,21 +437,28 @@ def _needlet_channel_mask(
     return jax.lax.stop_gradient(mask)
 
 
-def _global_weights(beta: jax.Array, ridge: float, active: jax.Array) -> jax.Array:
+def _global_weights(
+    beta: jax.Array, ridge: float, active: jax.Array, cov_weight: jax.Array | None = None
+) -> jax.Array:
     """Spatially-constant weights per needlet band, shape ``(J, n_band)``.
 
-    The empirical covariance is the full cross-band ``C_j = β_jβ_jᵀ / npix``; the
-    per-band float mask ``active[j]`` selects which channels enter the ILC via the
-    fixed-shape masked solve :func:`_ilc_weights_masked` (excluded channels get
-    weight exactly 0, so their deconvolution-inflated maps never enter the cleaned
-    product). The weights are pixel-independent, returned as ``(J, n_band)`` and
-    broadcast at apply time (``combine_needlets``) — *not* materialised to
-    ``(J, n_band, npix)``, which would be a redundant ~13 GB at nside=1024.
+    The empirical covariance is the full cross-band ``C_j = β_jβ_jᵀ / npix``, or with
+    a per-pixel ``cov_weight`` ``w`` the weighted ``C_j = (β_j w)β_jᵀ / Σw`` (a binary
+    analysis mask fits the weights on the sky the analysis keeps). The per-band float
+    mask ``active[j]`` selects which channels enter the ILC via the fixed-shape masked
+    solve :func:`_ilc_weights_masked` (excluded channels get weight exactly 0, so their
+    deconvolution-inflated maps never enter the cleaned product). The weights are
+    pixel-independent, returned as ``(J, n_band)`` and broadcast at apply time
+    (``combine_needlets``) — *not* materialised to ``(J, n_band, npix)``, which would
+    be a redundant ~13 GB at nside=1024.
     """
     n_j, _n_band, npix = beta.shape
     ws = []
     for j in range(n_j):
-        cov = (beta[j] @ beta[j].T) / npix  # (n_band, n_band)
+        if cov_weight is None:
+            cov = (beta[j] @ beta[j].T) / npix  # (n_band, n_band)
+        else:
+            cov = ((beta[j] * cov_weight) @ beta[j].T) / jnp.sum(cov_weight)
         ws.append(_ilc_weights_masked(cov, active[j], ridge))  # (n_band,)
     return jnp.stack(ws, axis=0)  # (J, n_band)
 
@@ -641,6 +648,7 @@ def nilc_clean(
     beam_band_limit: float = 0.1,
     clean_e: bool = False,
     needlet_batch: int | None = None,
+    cov_weight: jax.Array | None = None,
 ) -> NILCResult:
     """Run the differentiable empirical needlet ILC on per-band Q/U maps.
 
@@ -685,11 +693,23 @@ def nilc_clean(
         and active-channel mask) so :meth:`NILCResult.cleaned_qu` can build the cut-sky
         cleaned Q/U map for the masked-Wiener spectrum stage. Roughly doubles the clean
         cost (a second needlet decomposition + weight solve + recompose).
+    cov_weight
+        Optional per-pixel weight ``(npix,)`` on the empirical covariance the global
+        weights are fitted to (``None`` → every pixel equally, the default). Pass the
+        analysis mask to fit the weights on the sky the analysis keeps rather than on
+        the full sky, Galactic plane included; the weights still apply everywhere.
+        Global weights only: with ``localization_fwhm_arcmin`` set it raises
+        ``NotImplementedError``.
 
     Returns
     -------
     :class:`NILCResult`.
     """
+    if cov_weight is not None and localization_fwhm_arcmin is not None:
+        raise NotImplementedError(
+            "cov_weight is implemented for global weights only; localized weights would "
+            "need smooth(w * beta beta^T) / smooth(w), which is not validated."
+        )
     check_band_limit(lmax, nside)
     beams = jnp.asarray(beam_fwhm_arcmin, dtype=float)
     n_band = beams.shape[0]
@@ -726,7 +746,7 @@ def nilc_clean(
 
     def _weights(beta_field):
         if localization_fwhm_arcmin is None:
-            return _global_weights(beta_field, ridge, active)
+            return _global_weights(beta_field, ridge, active, cov_weight)
         return _localized_weights(
             beta_field,
             localization_fwhm_arcmin,

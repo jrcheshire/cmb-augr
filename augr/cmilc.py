@@ -213,11 +213,12 @@ def _retained_k(k_full: int, n_act: int) -> int:
     return max(1, min(k_full, n_act))
 
 
-def _global_cilc_weights(beta, A, e, ridge, active):
+def _global_cilc_weights(beta, A, e, ridge, active, cov_weight=None):
     """Spatially-constant cMILC weights per needlet band, shape ``(J, n_band)``.
 
-    Mirrors :func:`augr.nilc._global_weights` but solves the constrained system over the
-    active channels of each band, sub-selecting both the covariance and the SED rows
+    Mirrors :func:`augr.nilc._global_weights` (including the optional per-pixel
+    ``cov_weight`` on the empirical covariance) but solves the constrained system over
+    the active channels of each band, sub-selecting both the covariance and the SED rows
     (``A[idx]``). Returns ``(weights, retained_columns_per_band)``.
     """
     n_j, n_band, npix = beta.shape
@@ -230,7 +231,10 @@ def _global_cilc_weights(beta, A, e, ridge, active):
         a_j = A[jnp.asarray(idx)][:, :k]
         e_j = e[:k]
         bj = beta[j][idx]  # (n_act, npix)
-        cov = (bj @ bj.T) / npix
+        if cov_weight is None:
+            cov = (bj @ bj.T) / npix
+        else:
+            cov = ((bj * cov_weight) @ bj.T) / jnp.sum(cov_weight)
         w_act = _cilc_weights_from_cov(_ridge(cov, ridge), a_j, e_j)  # (n_act,)
         ws.append(jnp.zeros(n_band).at[jnp.asarray(idx)].set(w_act))
         cols.append(k)
@@ -305,6 +309,7 @@ def cmilc_clean(
     clean_e=False,
     beam_shape_p=None,
     return_diagnostics=False,
+    cov_weight=None,
 ):
     """Constrained-moment needlet ILC on per-band Q/U maps → :class:`augr.nilc.NILCResult`.
 
@@ -341,11 +346,20 @@ def cmilc_clean(
         If True, return ``(result, info)`` where ``info`` carries the mixing matrix, the
         moment list, the constraint count, and the per-band retained-column count (the
         active-channel degradation diagnostic).
+    cov_weight
+        Optional per-pixel weight ``(npix,)`` on the empirical covariance, as in
+        :func:`augr.nilc.nilc_clean` (``None`` → every pixel; pass the analysis mask to
+        fit the weights on the analysed sky). Global weights only.
 
     Returns
     -------
     :class:`augr.nilc.NILCResult`, or ``(NILCResult, dict)`` if ``return_diagnostics``.
     """
+    if cov_weight is not None and localization_fwhm_arcmin is not None:
+        raise NotImplementedError(
+            "cov_weight is implemented for global weights only; localized weights would "
+            "need smooth(w * beta beta^T) / smooth(w), which is not validated."
+        )
     check_band_limit(lmax, nside)
     # cMILC still uses the concrete-beam gather solve (the masked-covariance constrained
     # solve for *traced* beams is a follow-up); beams/p are floats here. They are still
@@ -404,7 +418,7 @@ def cmilc_clean(
 
     def _cilc_weights(beta_field):
         if localization_fwhm_arcmin is None:
-            return _global_cilc_weights(beta_field, A, e, ridge, active)
+            return _global_cilc_weights(beta_field, A, e, ridge, active, cov_weight)
         return _localized_cilc_weights(
             beta_field,
             A,

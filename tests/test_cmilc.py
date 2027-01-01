@@ -379,3 +379,31 @@ def test_cmilc_differentiable_in_noise() -> None:
     eps = 1e-3
     fd = float((power(1.0 + eps) - power(1.0 - eps)) / (2 * eps))
     np.testing.assert_allclose(g, fd, rtol=2e-2, atol=1e-12)
+
+
+def test_global_cilc_binary_cov_weight_equals_a_cilc_on_the_kept_pixels():
+    """cMILC with a binary covariance weight = an independent numpy constrained ILC over
+    the gathered kept pixels, w = C^-1 A (A^T C^-1 A)^-1 e."""
+    rng = np.random.default_rng(5)
+    n_j, n_band, npix = 2, 6, 3072
+    plane = np.where(np.arange(npix) < npix // 3, 30.0, 1.0)
+    sed = (np.arange(1, n_band + 1) / 3.0) ** 1.7
+    beta = (rng.standard_normal((n_j, 1, npix))
+            + sed[None, :, None] * plane * rng.standard_normal((n_j, 1, npix))
+            + rng.uniform(0.2, 2.0, (1, n_band, 1)) * rng.standard_normal((n_j, n_band, npix)))
+    A = np.stack([np.ones(n_band), sed, sed * np.log(np.arange(1, n_band + 1))], axis=1)
+    e = np.array([1.0, 0.0, 0.0])
+    keep = np.arange(npix) >= npix // 3
+    active = np.ones((n_j, n_band), dtype=bool)
+    w, cols = _global_cilc_weights(jnp.asarray(beta), jnp.asarray(A), jnp.asarray(e), 0.0,
+                                   active, jnp.asarray(keep, dtype=float))
+    assert cols == (3, 3)
+    ref = []
+    for j in range(n_j):
+        b = beta[j][:, keep]
+        ci_a = np.linalg.solve(b @ b.T / keep.sum(), A)
+        ref.append(ci_a @ np.linalg.solve(A.T @ ci_a, e))
+    np.testing.assert_allclose(np.asarray(w), np.stack(ref), rtol=1e-10, atol=0)
+    w_full, _ = _global_cilc_weights(jnp.asarray(beta), jnp.asarray(A), jnp.asarray(e), 0.0,
+                                     active)
+    assert np.max(np.abs(np.asarray(w) - np.asarray(w_full))) > 1e-2

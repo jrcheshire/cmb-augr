@@ -64,6 +64,7 @@ N_DET = (200.0, 400.0, 200.0)
 NET = (60.0, 50.0, 80.0)
 ETA = (0.5, 0.5, 0.5)
 MISSION_YEARS = 4.0
+RTOL_DEPTH = 1e-12  # measured 4.2e-14 (depth_f_sky=1 vs eta rescale, delens + bias on)
 
 
 def _opt_ctx(ell_max=24, delta_ell=8, ell_per_bin_below=2):
@@ -194,8 +195,28 @@ def test_budget_penalty_binds_through_design_cost():
 # --- slow: end-to-end design objective + the design-level EIG/sigma(r) equivalence ---
 
 
+def _synthetic_fg(lmax=24):
+    """Static two-component foreground ``(n_band, 2, n_alm)``, needing no PySM download.
+
+    Independent dust-like (rising) and synchrotron-like (falling) skies with an l^-2.4
+    spectrum and power-law SEDs. Amplitudes (C_2 at 150 GHz, uK^2) and slopes follow the
+    full-sky d1s1 BB power in the three bands: 0.23 / 1.4 / 11 uK^2 at l = 2.
+    """
+    import healpy as hp
+
+    ell = np.arange(lmax + 1, dtype=float)
+    shape = np.where(ell >= 2, (np.maximum(ell, 2.0) / 2.0) ** -2.4, 0.0)
+    fg = 0.0
+    for i, (amp, slope) in enumerate(((1.5, 2.5), (7e-3, -3.0))):
+        np.random.seed(7_000 + i)  # noqa: NPY002 - healpy.synalm uses the global RNG
+        eb = np.stack([hp.synalm(amp * shape, lmax=lmax, new=True) for _ in range(2)])
+        sed = np.asarray([(f / 150.0) ** slope for f in FREQS])
+        fg = fg + sed[:, None, None] * eb[None]
+    return fg
+
+
 def _setup(n_sims, *, nside=16, lmax=24, ell_max=24, delta_ell=8, ell_per_bin_below=2,
-           split_lensing=False, fg_model=None):
+           split_lensing=False, fg_model=None, fg_eb_alm=None):
     """mc_ctx + opt_ctx + cleaner for the tiny CMB-only config (mirrors test_optimize_mapbased)."""
     ls = load_lensing_spectra()
     cl_ee = jnp.clip(ls.cl_ee_len[: lmax + 1], 0.0, None)
@@ -235,6 +256,7 @@ def _setup(n_sims, *, nside=16, lmax=24, ell_max=24, delta_ell=8, ell_per_bin_be
         n_sims=n_sims,
         base_seed=0,
         fg_model=fg_model,
+        fg_eb_alm=fg_eb_alm,
         r_in=0.0,
         split_lensing=split_lensing,
     )
@@ -777,7 +799,7 @@ def test_design_objective_bias_term_bites_on_a_real_residual() -> None:
 
 @pytest.mark.slow
 def test_physical_design_objective_forwards_delens_and_bias_term() -> None:
-    """The physical entry point forwards delens= and bias_w= unchanged.
+    """The physical entry point forwards delens=, bias_w=, depth_f_sky= and bias_residual=.
 
     Both are pure kwarg passthroughs, but this is the entry point the EIG driver
     actually calls (it is the one that takes aperture), so a forwarding typo would
@@ -808,7 +830,8 @@ def test_physical_design_objective_forwards_delens_and_bias_term() -> None:
     )
     shared = dict(
         mc_ctx=mc_ctx, opt_ctx=opt_ctx, cleaner=cleaner, cost_model=cm,
-        budget=1.0e12, delens=coupling, bias_w=3.0,
+        budget=1.0e12, delens=coupling, bias_w=3.0, depth_f_sky=1.0,
+        bias_residual="unmodelled",
     )
 
     got = float(physical_design_objective(
@@ -828,3 +851,108 @@ def test_physical_design_objective_forwards_delens_and_bias_term() -> None:
     ))
     np.testing.assert_allclose(got, expected, rtol=1e-12)
     assert np.isfinite(got)
+
+
+def test_design_objective_depth_f_sky_is_the_depth_coupling() -> None:
+    """depth_f_sky replaces the mask's f_sky in map depth AND delensing noise, nothing else.
+
+    Noise enters both as ``f_sky / eta``, so ``depth_f_sky=1`` must equal leaving it unset
+    with ``eta`` scaled by the context's f_sky. The comparison runs with delensing and the
+    bias term on, so a path that missed either noise consumer would fail it. Passing the
+    context's own f_sky must reproduce the default bitwise, and full-sky depth must
+    actually change the value (else the equivalence is vacuous).
+    """
+    mc_ctx, opt_ctx, cleaner = _setup(6, split_lensing=True, fg_eb_alm=_synthetic_fg())
+    f_mask = float(mc_ctx.f_sky)
+    assert 0.0 < f_mask < 0.99
+    n_det, net, eta = jnp.asarray(N_DET), jnp.asarray(NET), jnp.asarray(ETA)
+    beams = jnp.asarray(BEAMS)
+    coupling = DelensCoupling.build(
+        lensing_spectra=load_lensing_spectra(),
+        n_det=n_det, net=net, beam=beams, eta=eta,
+        mission_years=MISSION_YEARS, f_sky=1.0,
+        l_max_qe=200, n_iter=1, ls=jnp.arange(2, 30, dtype=float),
+    )
+    kw = dict(
+        mc_ctx=mc_ctx, opt_ctx=opt_ctx, cleaner=cleaner, cost_model=CostModel(),
+        budget=1.0e12, freqs_ghz=FREQS, delens=coupling, bias_w=1.0,
+    )
+
+    def obj(eta_arr, **extra):
+        return float(design_objective(
+            n_det, net, eta_arr, MISSION_YEARS, beams, jnp.ones(len(BEAMS)), **kw, **extra
+        ))
+
+    default = obj(eta)
+    assert obj(eta, depth_f_sky=f_mask) == default
+    full = obj(eta, depth_f_sky=1.0)
+    rescaled = obj(eta * f_mask)
+    np.testing.assert_allclose(full, rescaled, rtol=RTOL_DEPTH, atol=0.0)
+    assert abs(full - default) > 1e-3 * abs(default)
+
+
+def test_design_objective_bias_residual_unmodelled() -> None:
+    """bias_residual: "fg" is the default bitwise; "unmodelled" moves the value and its
+    gradient matches a central finite difference.
+
+    The FD runs along a global detector-count rescale ``n_det * exp(t)``. Measured
+    plateau (this config): relative error 2.0e-6 / 1.8e-7 / 1.9e-8 / 1.5e-8 at
+    h = 1e-2 / 3e-3 / 1e-3 / 1e-4 -- truncation falls as h^2 until roundoff takes
+    over -- so h = 1e-3 at rtol 1e-5 holds ~500x margin.
+    """
+    mc_ctx, opt_ctx, cleaner = _setup(6, fg_eb_alm=_synthetic_fg())
+    kw = dict(mc_ctx=mc_ctx, opt_ctx=opt_ctx, cleaner=cleaner, cost_model=CostModel(),
+              budget=1.0e12, freqs_ghz=FREQS, bias_w=1.0)
+
+    def obj(t, **extra):
+        return design_objective(
+            jnp.asarray(N_DET) * jnp.exp(t), jnp.asarray(NET), jnp.asarray(ETA),
+            MISSION_YEARS, jnp.asarray(BEAMS), jnp.ones(len(BEAMS)), **kw, **extra)
+
+    legacy = float(obj(0.0))
+    assert float(obj(0.0, bias_residual="fg")) == legacy
+    unmod = float(obj(0.0, bias_residual="unmodelled"))
+    assert np.isfinite(unmod) and abs(unmod - legacy) > 1e-4 * abs(legacy)
+
+    g = float(jax.grad(lambda t: obj(t, bias_residual="unmodelled"))(0.0))
+    h = 1e-3
+    fd = (float(obj(h, bias_residual="unmodelled"))
+          - float(obj(-h, bias_residual="unmodelled"))) / (2 * h)
+    np.testing.assert_allclose(g, fd, rtol=1e-5)
+
+
+def test_design_objective_bias_residual_separate() -> None:
+    """"separate" adds the FG and chance biases in quadrature; "unmodelled" nets them.
+
+    Delta r is linear in Delta D, so Delta r_unmodelled = Delta r_fg + Delta r_chance
+    exactly; the three modes' totals then fix |Delta r_fg| and |Delta r_chance|, and
+    |Delta r_unmodelled| must be their sum or difference. Measured to 6e-15 (2026-11-10,
+    opposite signs: the chance term cancels part of the FG bias, which is why
+    "separate" exists). The gradient's FD plateau matches the "unmodelled" one
+    (1.8e-8 at h = 1e-3), so the same rtol holds.
+    """
+    mc_ctx, opt_ctx, cleaner = _setup(6, fg_eb_alm=_synthetic_fg())
+    kw = dict(mc_ctx=mc_ctx, opt_ctx=opt_ctx, cleaner=cleaner, cost_model=CostModel(),
+              budget=1.0e12, freqs_ghz=FREQS, sigma_prior_r=1.0)
+
+    def obj(t, mode, w=1.0):
+        return design_objective(
+            jnp.asarray(N_DET) * jnp.exp(t), jnp.asarray(NET), jnp.asarray(ETA),
+            MISSION_YEARS, jnp.asarray(BEAMS), jnp.ones(len(BEAMS)), **kw,
+            bias_w=w, bias_residual=mode)
+
+    sigma = np.exp(float(obj(0.0, "fg", 0.0)))
+    tot = {m: np.exp(float(obj(0.0, m))) for m in ("fg", "unmodelled", "separate")}
+    dr_fg = np.sqrt(tot["fg"] ** 2 - sigma**2)
+    dr_ch = np.sqrt(tot["separate"] ** 2 - tot["fg"] ** 2)
+    dr_un = np.sqrt(tot["unmodelled"] ** 2 - sigma**2)
+    assert dr_ch > 0.0
+    assert min(abs(dr_un - (dr_fg + dr_ch)), abs(dr_un - abs(dr_fg - dr_ch))) < 1e-10 * dr_un
+    assert tot["separate"] > max(tot["fg"], tot["unmodelled"])
+
+    g = float(jax.grad(lambda t: obj(t, "separate"))(0.0))
+    h = 1e-3
+    fd = (float(obj(h, "separate")) - float(obj(-h, "separate"))) / (2 * h)
+    np.testing.assert_allclose(g, fd, rtol=1e-5)
+    with pytest.raises(ValueError, match="bias_residual must be"):
+        obj(0.0, "net")

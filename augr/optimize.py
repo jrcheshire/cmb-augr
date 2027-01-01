@@ -54,6 +54,7 @@ from augr.instrument import (
 )
 from augr.signal import SignalModel, flatten_params
 from augr.telescope import (
+    ThermalSpec,
     beam_fwhm_arcmin,
     count_pixels_continuous,
     horn_diameter,
@@ -300,6 +301,7 @@ def make_optimization_context(
     delens_fullsky: bool = True,
     delens_n_L_sample: int | str | None = AUTO_N_L_SAMPLE,
     delens_l_batch: int = 1,
+    depth_f_sky: float | None = None,
     **signal_kwargs,
 ) -> OptimizationContext:
     """One-time setup for differentiable sigma(r) optimization.
@@ -337,6 +339,12 @@ def make_optimization_context(
         delens_l_batch:  full-sky only; L values vmapped into each step of the
                          per-L map (default 1). Wall-clock knob only; trace-time
                          constant, like ``delens_remat``.
+        depth_f_sky:     Sky fraction the integration time is spread over for the
+                         delensing reference noise (delens only). Default ``None`` =
+                         ``instrument.f_sky``. Pass the same value given to
+                         :func:`sigma_r_from_channels` so the reference matches the
+                         per-eval noise (e.g. 1.0 for a full-sky L2 survey analysed
+                         on a smaller mask).
         **signal_kwargs: Passed to SignalModel (ell_min, ell_max, delta_ell,
                          ell_per_bin_below, delensed_bb, etc.)
 
@@ -377,7 +385,8 @@ def make_optimization_context(
                          if delens_ls is None else delens_ls)
         delens_nl_bb0 = _combined_white_nl_bb(
             n_det, net, beam, eta, delens_ells_arr,
-            instrument.mission_duration_years, instrument.f_sky)
+            instrument.mission_duration_years,
+            instrument.f_sky if depth_f_sky is None else depth_f_sky)
         delens_cl_bb_res0 = _delens_from_combined_bb(
             lensing_spectra, delens_nl_bb0, delens_ls_arr,
             delens_l_max_qe, delens_n_iter, delens_remat,
@@ -467,6 +476,7 @@ def sigma_r_from_channels(
     f_sky: float = 0.7,
     knee_ell: jnp.ndarray | float = 0.0,
     alpha_knee: jnp.ndarray | float = 1.0,
+    depth_f_sky: float | None = None,
 ) -> jnp.ndarray:
     """Differentiable sigma(r) as a function of channel-level instrument params.
 
@@ -483,9 +493,13 @@ def sigma_r_from_channels(
         eta_total:   Total efficiency per channel, shape (n_chan,).
         ctx:         Pre-computed OptimizationContext.
         mission_years: Mission duration [years].
-        f_sky:       Sky fraction.
+        f_sky:       Sky fraction of the analysis (Knox mode count).
         knee_ell:    1/f knee multipole (scalar or per-channel).
         alpha_knee:  1/f spectral index (scalar or per-channel).
+        depth_f_sky: Sky fraction the integration time is spread over (map depth,
+                     including the delensing noise). Default ``None`` = ``f_sky``.
+                     A full-sky L2 survey analysed on a mask takes ``1.0`` here and
+                     the mask's fraction in ``f_sky``.
 
     Returns:
         Scalar sigma(r) -- marginalized Fisher constraint on r.
@@ -496,6 +510,7 @@ def sigma_r_from_channels(
     """
     ells = ctx.ells
     n_chan = n_det.shape[0]
+    f_depth = f_sky if depth_f_sky is None else depth_f_sky
 
     # Broadcast scalar knee_ell / alpha_knee to per-channel arrays
     knee_arr = jnp.broadcast_to(jnp.asarray(knee_ell), (n_chan,))
@@ -511,7 +526,7 @@ def sigma_r_from_channels(
                 eta_total[i],
                 ells,
                 mission_years,
-                f_sky,
+                f_depth,
                 knee_arr[i],
                 alpha_arr[i],
             )
@@ -527,7 +542,7 @@ def sigma_r_from_channels(
         # and nl_tt = nl_bb/2 are applied inside _delens_from_combined_bb.
         nl_bb_del = _combined_white_nl_bb(
             n_det, net, beam_fwhm, eta_total, ctx.delens_ells,
-            mission_years, f_sky)
+            mission_years, f_depth)
         if ctx.delens_mode == "recompute":
             cl_res = _delens_from_combined_bb(
                 ctx.lensing_spectra, nl_bb_del, ctx.delens_ls,
@@ -605,6 +620,8 @@ def design_to_channels(
     illumination_factor: float = 1.22,
     packing_efficiency: float = 0.80,
     extra_loading=None,
+    thermal: ThermalSpec | None = None,
+    fractional_bandwidth: float = 0.25,
 ):
     """Differentiable telescope design -> per-channel ``(n_det, net, beam)``.
 
@@ -637,12 +654,21 @@ def design_to_channels(
                          every band's photon-noise NET. Ignored when
                          ``net_override`` is supplied. Default ``None``
                          reproduces the no-Galactic-loading baseline.
+        thermal:         :class:`augr.telescope.ThermalSpec` for the photon-noise NET
+                         (telescope temperature / emissivity, ``eta_optical``,
+                         ``extra_stages``). Default ``None`` = ``ThermalSpec()``
+                         (4 K, 1%, eta 0.35), the same loading :func:`to_instrument`
+                         uses for a default design. Ignored when ``net_override`` is
+                         supplied.
+        fractional_bandwidth: Delta nu / nu of every band's top-hat in the NET
+                         integral (default 0.25).
 
     Returns:
         ``(n_det, net, beam)``, each ``(n_chan,)`` in flattened ``freqs_per_group`` order.
         Differentiable in ``aperture_m``, ``f_number``, ``area_fractions`` (and
         ``net_override`` if given).
     """
+    th = ThermalSpec() if thermal is None else thermal
     a_fp = jnp.pi * (fp_diameter_m / 2.0) ** 2
     n_det_list, beam_list, net_list = [], [], []
     chan_idx = 0
@@ -659,7 +685,15 @@ def design_to_channels(
             if net_override is not None:
                 net_list.append(net_override[chan_idx])
             else:
-                net_list.append(photon_noise_net_jax(nu, extra_loading=extra_loading))
+                net_list.append(photon_noise_net_jax(
+                    nu,
+                    fractional_bandwidth=fractional_bandwidth,
+                    T_telescope=th.T_telescope_K,
+                    emissivity=th.emissivity,
+                    eta_optical=th.eta_optical,
+                    extra_loading=extra_loading,
+                    extra_stages=th.extra_stages,
+                ))
             chan_idx += 1
     return jnp.stack(n_det_list), jnp.stack(net_list), jnp.stack(beam_list)
 
@@ -680,6 +714,9 @@ def sigma_r_from_design(
     knee_ell: jnp.ndarray | float = 0.0,
     alpha_knee: jnp.ndarray | float = 1.0,
     extra_loading=None,
+    thermal: ThermalSpec | None = None,
+    fractional_bandwidth: float = 0.25,
+    depth_f_sky: float | None = None,
 ) -> jnp.ndarray:
     """Differentiable sigma(r) from telescope design parameters.
 
@@ -709,6 +746,9 @@ def sigma_r_from_design(
                          every band's photon-noise NET. Default ``None``
                          reproduces the no-Galactic-loading baseline. Ignored
                          when ``net_override`` is supplied.
+        thermal:         Photon-noise loading model; see :func:`design_to_channels`.
+        fractional_bandwidth: Band top-hat width in the NET integral (default 0.25).
+        depth_f_sky:     Map-depth sky fraction; see :func:`sigma_r_from_channels`.
 
     Returns:
         Scalar sigma(r).
@@ -728,6 +768,8 @@ def sigma_r_from_design(
         illumination_factor=illumination_factor,
         packing_efficiency=packing_efficiency,
         extra_loading=extra_loading,
+        thermal=thermal,
+        fractional_bandwidth=fractional_bandwidth,
     )
 
     eta_arr = (
@@ -744,4 +786,5 @@ def sigma_r_from_design(
         f_sky,
         knee_ell,
         alpha_knee,
+        depth_f_sky,
     )

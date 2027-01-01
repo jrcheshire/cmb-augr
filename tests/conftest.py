@@ -38,3 +38,28 @@ def _no_network_in_fast_gate(request):
         yield
     finally:
         conf.allow_internet = prev
+
+
+@pytest.fixture
+def jht_jax_kernels():
+    """Run the test on jht's JAX kernels (``jht.set_backend("jax")``), then restore.
+
+    Stored Legendre tables (``sht.legendre_tables``) are read only by the JAX kernels;
+    jht's native CPU / CUDA kernels recompute the recursion and ignore them. jht reads
+    the backend when a transform is traced and JAX caches traces per function, so the
+    caches are cleared on both switches.
+    """
+    jht = pytest.importorskip("jht")
+    if not hasattr(jht, "set_backend"):  # jht before native kernels: JAX only
+        yield
+        return
+    import jax
+
+    prev = jht.get_backend()
+    jht.set_backend("jax")
+    jax.clear_caches()
+    try:
+        yield
+    finally:
+        jht.set_backend(prev)
+        jax.clear_caches()

@@ -35,6 +35,9 @@ from augr.signal import SignalModel, flatten_params
 from augr.spectra import CMBSpectra
 from augr.telescope import count_pixels, count_pixels_continuous
 
+# Measured 2026-11-05 on the simple_probe fixture: the depth identity holds bit-for-bit.
+DEPTH_IDENTITY_RTOL = 1e-12
+
 # -----------------------------------------------------------------------
 # Fixtures
 # -----------------------------------------------------------------------
@@ -171,6 +174,27 @@ class TestSigmaRConsistency:
         )
 
         np.testing.assert_allclose(float(sigma_opt), sigma_ref, rtol=0.05)
+
+
+class TestDepthFsky:
+    """``depth_f_sky`` sets the map depth; ``f_sky`` only the Knox mode count."""
+
+    def _sigma(self, ctx, **kw):
+        return float(sigma_r_from_channels(ctx.n_det, ctx.net, ctx.beam, ctx.eta, ctx, **kw))
+
+    def test_default_is_f_sky(self, ctx):
+        a = self._sigma(ctx, mission_years=5.0, f_sky=0.6)
+        b = self._sigma(ctx, mission_years=5.0, f_sky=0.6, depth_f_sky=0.6)
+        assert a == b
+
+    def test_depth_enters_only_the_noise(self, ctx):
+        """Noise power ~ depth_f_sky / mission_years, so full-sky depth over 5 yr
+        equals mask-tied depth over 5 * 0.6 = 3 yr at the same mode count."""
+        full_depth = self._sigma(ctx, mission_years=5.0, f_sky=0.6, depth_f_sky=1.0)
+        equiv = self._sigma(ctx, mission_years=3.0, f_sky=0.6)
+        assert full_depth == pytest.approx(equiv, rel=DEPTH_IDENTITY_RTOL)
+        # and full-sky depth is shallower than mask-tied depth
+        assert full_depth > self._sigma(ctx, mission_years=5.0, f_sky=0.6)
 
 
 # -----------------------------------------------------------------------
@@ -438,6 +462,13 @@ class TestDelensedDesignForward:
             fixed_params=["T_dust", "Delta_dust"],
         )
 
+    @pytest.fixture(scope="class")
+    def ctx_recompute(self, instrument, lensing):
+        """One reference solve shared by the recompute-mode tests."""
+        return make_optimization_context(
+            **self._common(instrument), delens="recompute",
+            lensing_spectra=lensing, **_S2_DELENS_KW, **_S2_SIG_KW)
+
     def _eval(self, ctx, instrument, n_det=None):
         return sigma_r_from_channels(
             ctx.n_det if n_det is None else n_det,
@@ -459,12 +490,10 @@ class TestDelensedDesignForward:
                 **self._common(instrument), delens="nope",
                 lensing_spectra=lensing, **_S2_SIG_KW)
 
-    def test_recompute_reproduces_frozen_and_tightens(self, instrument, lensing):
+    def test_recompute_reproduces_frozen_and_tightens(self, instrument, ctx_recompute):
         """recompute at the reference design == frozen-delensed forecast, and
         delensing tightens sigma(r) vs the A_lens=1 forecast."""
-        ctx_rec = make_optimization_context(
-            **self._common(instrument), delens="recompute",
-            lensing_spectra=lensing, **_S2_DELENS_KW, **_S2_SIG_KW)
+        ctx_rec = ctx_recompute
         # A_lens drops from the parameter vector in delensed mode.
         assert "A_lens" not in ctx_rec.signal_model.parameter_names
 
@@ -481,16 +510,14 @@ class TestDelensedDesignForward:
             **self._common(instrument), **_S2_SIG_KW)
         assert s_rec < float(self._eval(ctx_alens, instrument))
 
-    def test_recompute_grad_finite_and_sign(self, instrument, lensing):
+    def test_recompute_grad_finite_and_sign(self, instrument, ctx_recompute):
         """grad wrt n_det is finite and negative (more detectors -> lower sigma)."""
-        ctx = make_optimization_context(
-            **self._common(instrument), delens="recompute",
-            lensing_spectra=lensing, **_S2_DELENS_KW, **_S2_SIG_KW)
+        ctx = ctx_recompute
         g = jax.grad(lambda nd: self._eval(ctx, instrument, n_det=nd))(ctx.n_det)
         assert jnp.all(jnp.isfinite(g))
         assert jnp.all(g < 0)
 
-    def test_delens_chain_grad_matches_fd(self, instrument, lensing):
+    def test_delens_chain_grad_matches_fd(self, instrument, lensing, ctx_recompute):
         """Rigorous gradient check on the design -> delensing chain, isolated
         from the ill-conditioned Fisher inversion.
 
@@ -500,9 +527,7 @@ class TestDelensedDesignForward:
         converges to autodiff as h shrinks (the sum(cl_bb_res) map is smooth;
         only the downstream sigma(r) inv() carries the known FD-noise floor).
         """
-        ctx = make_optimization_context(
-            **self._common(instrument), delens="recompute",
-            lensing_spectra=lensing, **_S2_DELENS_KW, **_S2_SIG_KW)
+        ctx = ctx_recompute
         my = instrument.mission_duration_years
         fsky = instrument.f_sky
 
@@ -525,13 +550,33 @@ class TestDelensedDesignForward:
         np.testing.assert_allclose(fd, ad, rtol=1e-3)
 
     @pytest.mark.slow
+    def test_depth_f_sky_reaches_the_delensing_reference(self, instrument, lensing):
+        """A full-sky-depth design evaluated on a smaller analysis mask: the
+        linearized reference must be built at the same depth, so linearized ==
+        recompute at the reference design. A reference built at the mask's
+        f_sky instead would leave nl_bb - nl_bb0 != 0 there."""
+        sig_kw = dict(ell_min=2, ell_max=60, delta_ell=10, ell_per_bin_below=10)
+        dkw = dict(delens_l_max_qe=200, delens_n_iter=2,
+                   delens_ls=jnp.arange(2, 61, dtype=float), depth_f_sky=1.0)
+        ctxs = {mode: make_optimization_context(
+                    **self._common(instrument), delens=mode,
+                    lensing_spectra=lensing, **dkw, **sig_kw)
+                for mode in ("recompute", "linearized")}
+        s = {mode: float(sigma_r_from_channels(
+                 c.n_det, c.net, c.beam, c.eta, c,
+                 mission_years=instrument.mission_duration_years,
+                 f_sky=instrument.f_sky, depth_f_sky=1.0))
+             for mode, c in ctxs.items()}
+        assert instrument.f_sky != 1.0
+        np.testing.assert_allclose(s["linearized"], s["recompute"], rtol=1e-9)
+
     def test_linearized_matches_recompute_at_reference(self, instrument, lensing):
         """linearized == recompute at the reference (nl_bb - nl_bb0 = 0), and
         its gradient is finite. Uses a small ell range so the jacrev precompute
         (O(n_ls) delensing solves) stays cheap."""
-        sig_kw = dict(ell_min=2, ell_max=60, delta_ell=10, ell_per_bin_below=10)
+        sig_kw = dict(ell_min=2, ell_max=30, delta_ell=10, ell_per_bin_below=10)
         dkw = dict(delens_l_max_qe=200, delens_n_iter=2,
-                   delens_ls=jnp.arange(2, 61, dtype=float))
+                   delens_ls=jnp.arange(2, 31, dtype=float))
         ctx_rec = make_optimization_context(
             **self._common(instrument), delens="recompute",
             lensing_spectra=lensing, **dkw, **sig_kw)
