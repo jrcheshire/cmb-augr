@@ -552,6 +552,10 @@ convention; naming is `omega_<species>_<quantity>` where species is
   selection is a step at a whitened eigenvalue of 4.505, and its gradient misses the
   per-pixel jumps. Both selections pass about half the CMB B power into the template,
   which inflates it where foregrounds are below the lensing B power.
+- **GNILC `deproject_cmb=True`** removes the CMB from the template exactly (BROOM
+  `depro_cmb=0`). For many bands and faint residuals; it raises when the foreground modes
+  and the CMB do not fit in the channels. It gives the residual's level, but was not seen
+  to lower the bias on r when the template amplitude is fitted.
 - **Beam-deconvolved-noise contract.**
   `bandpower_covariance_blocks_from_noise` /
   `FisherForecast(external_noise_bb=...)` require beam-deconvolved
