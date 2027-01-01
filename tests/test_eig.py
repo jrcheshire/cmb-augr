@@ -64,14 +64,14 @@ MISSION_YEARS = 4.0
 RTOL_DEPTH = 1e-12  # measured 4.2e-14 (depth_f_sky=1 vs eta rescale, delens + bias on)
 
 
-def _opt_ctx(ell_max=24, delta_ell=8, ell_per_bin_below=2):
+def _opt_ctx(ell_max=24, delta_ell=8, ell_per_bin_below=2, priors=None):
     """Lightweight cleaned-map OptimizationContext (no map forward)."""
     return make_optimization_context(
         cleaned_map_instrument(f_sky=0.6),
         NullForegroundModel(),
         CMBSpectra(),
         {"r": 0.0, "A_lens": 1.0},
-        priors={},
+        priors=priors or {},
         fixed_params=[],
         ell_min=2,
         ell_max=ell_max,
@@ -143,11 +143,15 @@ def test_gaussian_eig_grad_is_minus_half_nfree_in_scale():
 
 
 def test_posterior_fisher_symmetric_and_adds_prior():
-    """posterior_fisher_from_external_cov is symmetric to 1e-10 (no priors in this context)."""
+    """posterior_fisher_from_external_cov is symmetric, and a prior adds 1/sigma^2 to its diagonal."""
     ctx = _opt_ctx()
     cov = _synthetic_cov(ctx.J.shape[0])
     f = np.asarray(posterior_fisher_from_external_cov(cov, ctx))
     np.testing.assert_allclose(f, f.T, rtol=1e-10)
+    with_prior = np.asarray(
+        posterior_fisher_from_external_cov(cov, _opt_ctx(priors={"A_lens": 0.1}))
+    )
+    np.testing.assert_allclose(with_prior - f, np.diag([0.0, 100.0]), atol=1e-9)
 
 
 # --- cost ---------------------------------------------------------------------

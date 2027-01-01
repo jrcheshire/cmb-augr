@@ -152,7 +152,7 @@ class TestCountPixelsContinuous:
 
 class TestSigmaRConsistency:
     def test_matches_fisher_forecast(self, instrument, ctx):
-        """sigma_r_from_channels matches FisherForecast.sigma('r') to 5%."""
+        """sigma_r_from_channels matches FisherForecast.sigma('r') to 1e-6 (same Fisher primitive)."""
         ff = FisherForecast(
             ctx.signal_model, instrument, dict(FIDUCIAL_BK15),
             priors={"beta_dust": 0.11, "beta_sync": 0.3},
@@ -167,7 +167,7 @@ class TestSigmaRConsistency:
             f_sky=instrument.f_sky,
         )
 
-        np.testing.assert_allclose(float(sigma_opt), sigma_ref, rtol=0.05)
+        np.testing.assert_allclose(float(sigma_opt), sigma_ref, rtol=1e-6)
 
 
 class TestDepthFsky:
@@ -811,20 +811,22 @@ def test_delens_coupling_fullsky_flags_reach_both_solves(_coupling_design):
 
 @pytest.mark.slow
 def test_delens_coupling_fullsky_matches_flat_to_percent_level(_coupling_design):
-    """Full-sky and flat-sky (``fullsky=False``) residuals agree to 5% on the same design,
+    """Full-sky and flat-sky (``fullsky=False``) residuals agree to 2% on the same design,
     and the full-sky one is a positive fraction of the lensing BB.
 
     They differ geometrically, through the ``(L+1)^2/L^2`` factor in N_0 and the exact
-    couplings: measured full/flat = 0.986-0.989 over l=2..29 at l_max_qe=500.
+    couplings: measured full/flat = 0.9950-0.9956 over l=2..29 at l_max_qe=500. The lower
+    bound on the difference shows that the two arms are different calculations.
     """
     d = _coupling_design
     spec = load_lensing_spectra()
     ls = jnp.arange(2, 30, dtype=float)
     kw = dict(lensing_spectra=spec, l_max_qe=500, n_iter=2, ls=ls)
     full = np.asarray(DelensCoupling.build(**kw, **d, fullsky=True, n_L_sample=50).cl_bb_res0)
-    flat = np.asarray(DelensCoupling.build(**kw, **d).cl_bb_res0)
+    flat = np.asarray(DelensCoupling.build(**kw, **d, fullsky=False).cl_bb_res0)
     ratio = full / flat
-    assert np.all(np.abs(ratio - 1.0) < 0.05), ratio
+    assert np.all(np.abs(ratio - 1.0) < 0.02), ratio
+    assert np.all(np.abs(ratio - 1.0) > 1e-4), ratio
     lens = np.asarray(spec.cl_bb_len[2:30])
     assert np.all((full > 0) & (full < lens))
 
