@@ -30,7 +30,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import os
 from dataclasses import replace
 
 import jax.numpy as jnp
@@ -43,7 +42,6 @@ from augr.hit_maps import l2_hit_map
 from augr.likelihood import bandpower_ks
 from augr.likelihood.from_cutsky import build_cutsky_signal_model, build_likelihood
 from augr.likelihood.ordering import SpectrumLayout
-from augr.parallel import cpu_count
 from augr.pipeline import (
     ForecastConfig,
     ResidualTemplateSource,
@@ -121,10 +119,6 @@ def main() -> None:
         raise ValueError(f"--float may only name A_lens / A_res, got {floated}")
     if args.base_seed + args.n_train + 1 >= args.base_seed + SEED_STRIDE:
         raise ValueError("train block overlaps the test block; reduce n_train or raise SEED_STRIDE")
-    if args.workers > 1:
-        # Keep workers x ducc threads near cpu_count; spawned children inherit the environment.
-        # ducc reads DUCC0_NUM_THREADS before OMP_NUM_THREADS.
-        os.environ["DUCC0_NUM_THREADS"] = str(max(1, cpu_count() // args.workers))
 
     npix = 12 * args.nside**2
     hit = jnp.ones(npix) if args.uniform_hits else jnp.asarray(l2_hit_map(args.nside, coord="G"))

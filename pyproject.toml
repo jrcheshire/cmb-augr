@@ -39,10 +39,10 @@ Repository = "https://github.com/jrcheshire/cmb-augr"
 Issues = "https://github.com/jrcheshire/cmb-augr/issues"
 
 [project.optional-dependencies]
-dev = ["pytest>=7.0", "pywigxjpf"]
+dev = ["pytest>=7.0", "pywigxjpf", "ducc0"]
 camb = ["camb"]
 broom = ["cmbroom", "pyyaml"]
-compsep = ["ducc0", "pysm3"]
+compsep = ["jaxht[native]>=0.8.2", "pysm3"]
 sampling = ["blackjax", "optax"]
 masking = ["jaxht[native]>=0.8.2"]
 
@@ -88,7 +88,7 @@ matplotlib = ">=3.7"
 healpy = ">=1.16"
 pytest = ">=7.0"
 pytest-xdist = ">=3.0"
-ducc0 = "*"
+ducc0 = "*"  # reference for the transform tests
 pysm3 = "*"
 ipython = "*"
 ruff = "*"

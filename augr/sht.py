@@ -1,4 +1,4 @@
-"""sht.py: differentiable HEALPix spherical-harmonic transforms, on ducc0 or jht.
+"""sht.py: differentiable HEALPix spherical-harmonic transforms, on jht.
 
 Spin-0 (T) and spin-2 (E/B ↔ Q/U) transforms on the RING grid, traceable and reverse-mode
 differentiable: :func:`synthesis`, :func:`adjoint_synthesis`, :func:`map2alm`,
@@ -7,15 +7,14 @@ sign; negate U for IAU.
 
 Backends
 --------
-The default is jht on a GPU or TPU, and on a CPU where its compiled kernels are installed; ducc
-otherwise. The choice is made at import. Override it with the ``AUGR_SHT_BACKEND`` environment variable, :func:`set_sht_backend` or the
-:func:`sht_backend` context manager.
+The default is jht. ducc0 can be selected instead, if installed, as an independent check: with the
+``AUGR_SHT_BACKEND`` environment variable, :func:`set_sht_backend` or :func:`sht_backend`.
 
-* ``ducc`` (``ducc0``, the ``[compsep]`` extra): a host callback (``jax.pure_callback``), so the
-  transform always runs on the CPU. Accurate up to ``lmax ≈ 3·nside − 1``.
-* ``jht`` (``jaxht``, the ``[masking]`` extra): JAX primitives with compiled kernels for CPU and
-  GPU. Without the kernels it runs as plain JAX, which is slow on a CPU. Agrees with ducc to
-  fp64 on synthesis and adjoint. Validated for ``lmax <= 1.5·nside``; jht warns above that.
+* ``jht`` (``jaxht``, in the ``[compsep]`` and ``[masking]`` extras): JAX primitives with compiled
+  kernels for CPU and GPU, or plain JAX where there are none. Agrees with ducc to fp64 on
+  synthesis and adjoint. Validated for ``lmax <= 1.5·nside``; jht warns above that.
+* ``ducc`` (``ducc0``, in no user extra): a host callback (``jax.pure_callback``), so the transform
+  always runs on the CPU. Accurate up to ``lmax ≈ 3·nside − 1``.
 
 ``compiled.memory_analysis()`` does not see ducc's working memory, which is allocated inside the
 callback. Size GPU memory on the jht backend.
@@ -46,12 +45,12 @@ import jax.numpy as jnp
 import numpy as np
 
 # ---------------------------------------------------------------------------
-# backend imports (ducc0: [compsep] extra; jht: [masking] extra)
+# backend imports
 # ---------------------------------------------------------------------------
 
 
 def _require_ducc():
-    """Return ducc0, or raise an ``ImportError`` that names the extra."""
+    """Return ducc0, or raise an ``ImportError`` that says how to install it."""
     try:
         import ducc0
         import ducc0.healpix
@@ -60,9 +59,8 @@ def _require_ducc():
         return ducc0
     except ImportError as exc:  # pragma: no cover - exercised only without ducc0
         raise ImportError(
-            "augr.sht requires the 'ducc0' package, which ships with the "
-            "component-separation extra. Install it with:\n"
-            "    pip install 'cmb-augr[compsep]'"
+            "The 'ducc' backend of augr.sht requires the 'ducc0' package: "
+            "pip install ducc0. The default backend, jht, does not."
         ) from exc
 
 
@@ -74,9 +72,9 @@ def _require_jht():
         return jht
     except ImportError as exc:  # pragma: no cover - exercised only without jht
         raise ImportError(
-            "augr.sht jht backend requires 'jht' (PyPI distribution 'jaxht'). "
+            "augr.sht requires 'jht' (PyPI distribution 'jaxht'). "
             "Install it with:\n"
-            "    pip install 'cmb-augr[masking]'"
+            "    pip install 'cmb-augr[compsep]'"
         ) from exc
 
 
@@ -102,21 +100,14 @@ def jht_runs_compiled_on_cpu() -> bool:
         return False
 
 
-def _default_backend() -> str:
-    """``"jht"`` on a GPU or TPU, or with jht's compiled CPU kernels; else ``"ducc"``."""
-    try:
-        on_cpu = jax.default_backend() == "cpu"
-    except Exception:  # pragma: no cover - never fail import on a device probe
-        return "ducc"
-    return "jht" if not on_cpu or jht_runs_compiled_on_cpu() else "ducc"
-
-
-_BACKEND = os.environ.get("AUGR_SHT_BACKEND", _default_backend()).lower()
+_BACKEND = os.environ.get("AUGR_SHT_BACKEND", "jht").lower()
 if _BACKEND not in _VALID_BACKENDS:  # pragma: no cover - guards a typo'd env var
     raise ValueError(
         f"AUGR_SHT_BACKEND={_BACKEND!r} is not a valid SHT backend; "
         f"expected one of {_VALID_BACKENDS}."
     )
+if _BACKEND == "ducc":
+    _require_ducc()
 
 
 def get_sht_backend() -> str:
@@ -136,6 +127,8 @@ def set_sht_backend(name: str) -> None:
         raise ValueError(
             f"unknown SHT backend {name!r}; expected one of {_VALID_BACKENDS}."
         )
+    if name == "ducc":
+        _require_ducc()
     _BACKEND = name
 
 

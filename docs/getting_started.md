@@ -16,12 +16,15 @@ delensing, optimization and scan strategy. Optional features need extras:
 
 | extra | installs | for |
 |---|---|---|
-| `compsep` | ducc0, pysm3 | map-based component separation and simulated skies |
-| `masking` | jaxht with its compiled CPU kernels | cut-sky estimators; faster spherical harmonic transforms |
+| `compsep` | jaxht with its compiled CPU kernels, pysm3 | map-based component separation and simulated skies |
+| `masking` | jaxht with its compiled CPU kernels | cut-sky estimators on maps of your own |
 | `sampling` | blackjax, optax | NUTS, maximum-likelihood and profile fits, design descent |
 | `broom` | cmbroom, pyyaml | the driver for the external BROOM pipeline |
 | `camb` | camb | regenerating the CMB spectra |
-| `dev` | pytest, pywigxjpf | tests |
+| `dev` | pytest, pywigxjpf, ducc0 | tests |
+
+jaxht has compiled kernels for Linux and for Apple silicon Macs. Elsewhere it runs as plain JAX, with the same results
+but several times slower.
 
 NaMaster (`pymaster`), used by `augr.pseudo_cl`, is easiest to install from conda-forge.
 

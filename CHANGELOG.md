@@ -23,7 +23,8 @@ Results that change relative to 0.2.0 are marked **results**.
 
 ### Changed
 - JAX ≥ 0.12.1 and, for the `masking` extra, jaxht ≥ 0.8.2 with its compiled CPU kernels.
-- Spherical harmonic transforms on a CPU use jht where its compiled kernels are installed, instead of ducc0.
+- Spherical harmonic transforms use jht on a CPU as well as on a GPU. The `compsep` extra installs it instead of ducc0, which
+  remains selectable if installed.
 - The CAMB spectra are part of the package (`augr/data/`), so an installed copy works without the repository.
 - **Results:** the per-bin Fisher matrix is computed from the channel covariance. σ(r) moves by about 0.1% for a PICO-like
   instrument; errors on foreground moments and decorrelation were wrong by factors of 2 to 3.

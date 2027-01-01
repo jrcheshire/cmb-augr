@@ -10077,10 +10077,11 @@ packages:
   - equinox>=0.11
   - pytest>=7.0 ; extra == 'dev'
   - pywigxjpf ; extra == 'dev'
+  - ducc0 ; extra == 'dev'
   - camb ; extra == 'camb'
   - cmbroom ; extra == 'broom'
   - pyyaml ; extra == 'broom'
-  - ducc0 ; extra == 'compsep'
+  - jaxht[native]>=0.8.2 ; extra == 'compsep'
   - pysm3 ; extra == 'compsep'
   - blackjax ; extra == 'sampling'
   - optax ; extra == 'sampling'

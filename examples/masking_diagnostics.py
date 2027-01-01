@@ -9,7 +9,7 @@ Galactic mask and prints, per ell bin:
 * ``fidelity``: mean debiased recovery of an injected r = ``--r-fid`` BB, over the input.
 
 Every sim carries white noise of variance ``--var-pix``, so ``F_b`` and the leakage include
-its noise bias. Needs the ``masking`` (jaxht) and ``compsep`` (ducc0) extras.
+its noise bias. Needs the ``compsep`` extra.
 
 Usage:
     pixi run python examples/masking_diagnostics.py --nside 256 --f-sky 0.6 --nsims 4

@@ -5,7 +5,7 @@
 :class:`ResidualTemplateSource` selects the residual-foreground template, and
 :class:`SpectrumSource` selects how the bandpower covariance is formed.
 
-Needs the ``[compsep]`` extra (ducc0, plus pysm3 when ``fg_model`` is not ``None``). To
+Needs the ``[compsep]`` extra (jaxht, plus pysm3 when ``fg_model`` is not ``None``). To
 forecast from existing spectra without it, call :func:`augr.forecast.forecast_from_spectra`.
 """
 

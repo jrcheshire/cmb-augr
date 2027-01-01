@@ -1244,7 +1244,7 @@ def main():
         default=3,
         help="demo: # disjoint held-out TEST ensembles for the generalization check.",
     )
-    p.add_argument("--backend", choices=["ducc", "jht"], default="ducc")
+    p.add_argument("--backend", choices=["ducc", "jht"], default="jht")
     p.add_argument(
         "--fft-mode",
         choices=["unrolled", "looped"],
