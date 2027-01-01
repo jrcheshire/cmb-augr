@@ -1,20 +1,14 @@
-"""delensing_fullsky_jax.py -- pure-jnp full-sky QE N_0 and lensing kernel.
+"""Full-sky QE N_0 and lensing kernel in pure jnp.
 
-Differentiable (jax.jit / jax.grad) counterparts of the numpy full-sky drivers
-in ``delensing.py``. Each per-L body is ``jnp`` throughout and uses the traced-L
-Wigner cores in ``wigner_jax`` (``spin2_body`` / ``spin0_body``); the per-L
-sweep is a ``lax.map`` over the static ``_fullsky_L_samples`` grid, optionally
-batched and device-sharded (see :func:`_map`). The log-interp onto the
-requested Ls is a differentiable ``jnp.interp``.
+jit- and grad-traceable counterparts of the numpy full-sky drivers in
+``delensing.py``, with the same couplings, parity masks, filters and weights. The L
+loop is a ``lax.map`` over the static ``_fullsky_L_samples`` grid, optionally batched
+and sharded (:func:`_map`), log-interpolated onto the requested Ls.
 
-Shape contract: ``L`` is traced inside ``lax.map``; the l2 grid bounds are
-static (a *global* l2_max = l_max + max(L_sample) for the spin-2 estimators, so
-the (n_l1, n_l2) table shape is uniform across L -- extra columns fall outside
-the per-L triangle and are zeroed by the Wigner mask).
-
-Math (couplings, parity masks, filters, weights) is identical to the numpy
-per-L workers ``_per_L_{eb,tb,tt,ee,te}`` and ``_per_L_lensing_kernel``; only
-the backend changes.
+``L`` is traced inside the map, so the l2 grid bounds are static: the spin-2
+estimators use ``l2_max = l_max + max(L_samples)`` for every L, and the Wigner mask
+zeroes the columns outside each triangle. ``ls``, ``Ls`` and the integer arguments
+must be concrete.
 """
 
 from __future__ import annotations
@@ -34,11 +28,11 @@ _PI = float(np.pi)
 
 
 # -----------------------------------------------------------------------
-# Spectrum gather helpers (safe out-of-range -> 0), jnp
+# Spectrum gather helpers
 # -----------------------------------------------------------------------
 
 def _inv_spectrum_jax(cl_tot: jnp.ndarray, l_grid: jnp.ndarray) -> jnp.ndarray:
-    """Safe 1/C_l at integer positions ``l_grid`` (0 outside [0, len))."""
+    """1/C_l at integer positions ``l_grid``; 0 where C_l <= 0 or out of range."""
     n = cl_tot.shape[0]
     li = l_grid.astype(int)
     valid = (li >= 0) & (li < n)
@@ -49,7 +43,7 @@ def _inv_spectrum_jax(cl_tot: jnp.ndarray, l_grid: jnp.ndarray) -> jnp.ndarray:
 
 def _gather_spectrum_jax(cl: jnp.ndarray, l_grid: jnp.ndarray,
                          l_min_valid: int = 0) -> jnp.ndarray:
-    """C_l gathered at integer positions ``l_grid`` (0 outside range)."""
+    """C_l at integer positions ``l_grid``; 0 outside [l_min_valid, len(cl))."""
     n = cl.shape[0]
     li = l_grid.astype(int)
     valid = (li >= l_min_valid) & (li < n)
@@ -57,11 +51,13 @@ def _gather_spectrum_jax(cl: jnp.ndarray, l_grid: jnp.ndarray,
 
 
 def _odd_mask(l_row: jnp.ndarray, l_col: jnp.ndarray, L_f) -> jnp.ndarray:
+    """1.0 where l_row + l_col + L is odd, else 0.0; shape (n_row, n_col)."""
     parity = jnp.round(l_row[:, None] + l_col[None, :] + L_f).astype(int) % 2
     return (parity == 1).astype(float)
 
 
 def _even_mask(l_row: jnp.ndarray, l_col: jnp.ndarray, L_f) -> jnp.ndarray:
+    """1.0 where l_row + l_col + L is even, else 0.0; shape (n_row, n_col)."""
     parity = jnp.round(l_row[:, None] + l_col[None, :] + L_f).astype(int) % 2
     return (parity == 0).astype(float)
 
@@ -72,9 +68,8 @@ _NO_SHARD_ENV = "AUGR_DELENS_NO_SHARD"
 def _shard_devices() -> int:
     """Number of CPU devices the per-L map shards over (1 = no sharding).
 
-    Read from ``JAX_NUM_CPU_DEVICES``, which JAX fixes at import, so the value is
-    constant for the life of the process and is baked in at trace time.
-    ``AUGR_DELENS_NO_SHARD=1`` forces 1; non-CPU backends are left alone.
+    Set by ``JAX_NUM_CPU_DEVICES``, which JAX reads once at import.
+    ``AUGR_DELENS_NO_SHARD=1`` forces 1; non-CPU backends always give 1.
     """
     if os.environ.get(_NO_SHARD_ENV, "") not in ("", "0"):
         return 1
@@ -87,19 +82,15 @@ def _shard_devices() -> int:
 def _l_mesh(n_dev: int):
     """Cached 1-D device mesh over the L axis.
 
-    ``AxisType.Auto``, not ``make_mesh``'s ``Explicit`` default: the per-L bodies
-    close over unsharded ell-length vectors, which an explicit mesh rejects unless
-    every caller supplies an ambient mesh context.
+    ``AxisType.Auto`` because the per-L bodies close over unsharded ell-length vectors,
+    which an explicit mesh rejects.
     """
     return jax.make_mesh((n_dev,), ("L",),
                          axis_types=(jax.sharding.AxisType.Auto,))
 
 
 def _pad_rows(xs: jnp.ndarray, multiple: int) -> jnp.ndarray:
-    """Repeat the last row of ``xs`` up to a length divisible by ``multiple``.
-
-    A padded slot costs a full slot, so callers report ``n -> n_pad``.
-    """
+    """Repeat the last row of ``xs`` up to a length divisible by ``multiple``."""
     n = xs.shape[0]
     rem = (-n) % multiple
     if rem == 0:
@@ -108,27 +99,20 @@ def _pad_rows(xs: jnp.ndarray, multiple: int) -> jnp.ndarray:
 
 
 def _map(body, xs, *, remat: bool, l_batch: int = 1, consts: tuple = ()):
-    """``lax.map`` over ``body(L, *consts)``, optionally checkpointed and batched.
+    """``lax.map`` over ``body(L, *consts)``, optionally checkpointed, batched, sharded.
 
-    Sibling of :func:`augr.delensing._scan` for the full-sky per-L bodies.
+    ``remat=True`` stores only the per-L inputs and recomputes the body on the backward
+    pass; otherwise reverse mode retains several ``(n_l1, n_l2)`` tables per L sample
+    (tens of GB at l_max_qe ~ 1000).
 
-    ``remat=True`` stores only the per-L inputs and recomputes the body on the
-    backward pass; each body builds several ``(n_l1, n_l2)`` tables that reverse
-    mode would otherwise retain for every L sample (tens of GB at l_max_qe ~ 1000).
-    No ``policy=``: every candidate intermediate is the same full table.
+    ``l_batch > 1`` vmaps that many L values into each step. It multiplies memory and
+    is not faster on many-core CPUs. Results agree with ``l_batch=1`` to rounding.
+    ``_shard_devices() > 1`` splits the grid across CPU devices with ``shard_map``.
 
-    ``l_batch > 1`` vmaps that many L values into each sequential step; it
-    reassociates the trailing reduction, so agreement with ``l_batch=1`` is
-    measured rather than exact. ``_shard_devices() > 1`` splits the grid across CPU
-    devices with ``shard_map``. ``l_batch=1`` on one device is an early return to a
-    plain ``lax.map``, hence bit-identical.
-
-    Caller contract: any body input derived from the caller's *noise* spectra must
-    be passed through ``consts``, not closed over. Values carrying a mesh sharding
-    -- anything produced by an earlier ``shard_map``, e.g. the previous delensing
-    iteration's residual -- may not be closed over by a later ``shard_map`` body.
-    Arrays that are pure functions of the fiducial spectra or the ell grids carry
-    no sharding and may close over.
+    Anything ``body`` uses that derives from the noise spectra must be passed through
+    ``consts``, not closed over: a value produced by an earlier ``shard_map`` (such as
+    the previous iteration's residual) carries a sharding that a later ``shard_map``
+    body may not close over. Functions of the fiducial spectra or ell grids may be.
     """
     if isinstance(l_batch, bool) or not isinstance(l_batch, int) or l_batch < 1:
         raise ValueError(f"l_batch must be a Python int >= 1, got {l_batch!r}")
@@ -169,7 +153,10 @@ def _map(body, xs, *, remat: bool, l_batch: int = 1, consts: tuple = ()):
 
 def _interp_n0(n0_inv_samples: jnp.ndarray, L_samples: np.ndarray,
                Ls_np: np.ndarray, use_abs: bool = False) -> jnp.ndarray:
-    """Log-interp N_0^{-1} samples onto Ls, then invert -> N_0(L)."""
+    """Log-interpolate N_0^{-1} samples onto ``Ls_np`` and invert to N_0(L).
+
+    ``use_abs`` interpolates |N_0^{-1}|, for TE filters that are not sign-definite.
+    """
     vals = jnp.abs(n0_inv_samples) if use_abs else n0_inv_samples
     log_n0 = jnp.log(jnp.maximum(vals, 1e-300))
     Ls_f = jnp.asarray(np.asarray(Ls_np), dtype=float)
@@ -178,17 +165,13 @@ def _interp_n0(n0_inv_samples: jnp.ndarray, L_samples: np.ndarray,
     return jnp.where(n0_inv > 0, 1.0 / n0_inv, jnp.inf)
 
 
-# -----------------------------------------------------------------------
-# EB
-# -----------------------------------------------------------------------
-
 def compute_n0_eb_fullsky_jax(Ls, spectra: LensingSpectra,
                               nl_ee, nl_bb,
                               l_min: int = 2, l_max: int = 3000,
                               *, n_L_sample: int | None = None,
                               l_batch: int = 1,
                               remat: bool = True) -> jnp.ndarray:
-    """jnp full-sky N_0^{EB}(L). Mirrors ``_per_L_eb`` / ``_compute_n0_eb_fullsky``."""
+    """Full-sky N_0^{EB}(L); see :func:`augr.delensing._compute_n0_eb_fullsky`."""
     Ls_np = np.asarray(Ls)
     L_samples = _fullsky_L_samples(Ls_np, n_L_sample)
     Lmax_s = int(L_samples.max())
@@ -201,7 +184,7 @@ def compute_n0_eb_fullsky_jax(Ls, spectra: LensingSpectra,
     ee_tot = cl_ee_tot[l_min:l_max + 1]
     l_E_weight = jnp.where(ee_tot > 0, ee_unl ** 2 / jnp.where(ee_tot > 0, ee_tot, 1.0), 0.0)
 
-    l2_min = max(0, abs(-(-2 + 0)))         # |m3| for (m1,m2)=(-2,0) -> 2
+    l2_min = max(0, abs(-(-2 + 0)))         # |m3| for (m1,m2)=(-2,0)
     l2_max = l_max + Lmax_s
     l_B_grid = jnp.arange(l2_min, l2_max + 1, dtype=float)
     l_E_ll = l_E_arr * (l_E_arr + 1)
@@ -224,17 +207,13 @@ def compute_n0_eb_fullsky_jax(Ls, spectra: LensingSpectra,
     return _interp_n0(n0_inv, L_samples, Ls_np)
 
 
-# -----------------------------------------------------------------------
-# TB
-# -----------------------------------------------------------------------
-
 def compute_n0_tb_fullsky_jax(Ls, spectra: LensingSpectra,
                               nl_tt, nl_bb,
                               l_min: int = 2, l_max: int = 3000,
                               *, n_L_sample: int | None = None,
                               l_batch: int = 1,
                               remat: bool = True) -> jnp.ndarray:
-    """jnp full-sky N_0^{TB}(L). Same parity-odd coupling as EB, C^TE/C^TT weights."""
+    """Full-sky N_0^{TB}(L): the EB coupling with C_TE^2 / C_TT weights."""
     Ls_np = np.asarray(Ls)
     L_samples = _fullsky_L_samples(Ls_np, n_L_sample)
     Lmax_s = int(L_samples.max())
@@ -270,16 +249,12 @@ def compute_n0_tb_fullsky_jax(Ls, spectra: LensingSpectra,
     return _interp_n0(n0_inv, L_samples, Ls_np)
 
 
-# -----------------------------------------------------------------------
-# TT
-# -----------------------------------------------------------------------
-
 def compute_n0_tt_fullsky_jax(Ls, spectra: LensingSpectra, nl_tt,
                               l_min: int = 2, l_max: int = 3000,
                               *, n_L_sample: int | None = None,
                               l_batch: int = 1,
                               remat: bool = True) -> jnp.ndarray:
-    """jnp full-sky N_0^{TT}(L) via (l1 l2 L; 0 0 0). Mirrors ``_per_L_tt``."""
+    """Full-sky N_0^{TT}(L), with the (l1 l2 L; 0 0 0) coupling."""
     Ls_np = np.asarray(Ls)
     L_samples = _fullsky_L_samples(Ls_np, n_L_sample)
 
@@ -315,16 +290,12 @@ def compute_n0_tt_fullsky_jax(Ls, spectra: LensingSpectra, nl_tt,
     return _interp_n0(n0_inv, L_samples, Ls_np)
 
 
-# -----------------------------------------------------------------------
-# EE
-# -----------------------------------------------------------------------
-
 def compute_n0_ee_fullsky_jax(Ls, spectra: LensingSpectra, nl_ee,
                               l_min: int = 2, l_max: int = 3000,
                               *, n_L_sample: int | None = None,
                               l_batch: int = 1,
                               remat: bool = True) -> jnp.ndarray:
-    """jnp full-sky N_0^{EE}(L) (parity-even spin-2). Mirrors ``_per_L_ee``."""
+    """Full-sky N_0^{EE}(L); see :func:`augr.delensing._compute_n0_ee_fullsky`."""
     Ls_np = np.asarray(Ls)
     L_samples = _fullsky_L_samples(Ls_np, n_L_sample)
     Lmax_s = int(L_samples.max())
@@ -362,22 +333,15 @@ def compute_n0_ee_fullsky_jax(Ls, spectra: LensingSpectra, nl_ee,
     return _interp_n0(n0_inv, L_samples, Ls_np)
 
 
-# -----------------------------------------------------------------------
-# TE
-# -----------------------------------------------------------------------
-
 def compute_n0_te_fullsky_jax(Ls, spectra: LensingSpectra, nl_tt, nl_ee,
                               l_min: int = 2, l_max: int = 3000,
                               te_filter: str = "ho02_exact",
                               *, n_L_sample: int | None = None,
                               l_batch: int = 1,
                               remat: bool = True) -> jnp.ndarray:
-    """jnp full-sky N_0^{TE}(L) (spin-mixed). Mirrors ``_per_L_te``.
+    """Full-sky N_0^{TE}(L); see :func:`augr.delensing._compute_n0_te_fullsky`.
 
-    ``te_filter`` must track :func:`augr.delensing.compute_n0_te` -- this backend
-    is gated against the numpy one at rtol 1e-5, so a default that differs there
-    is a silent 1.8x disagreement on N_0^TE (0.065% on the MV-combined residual,
-    small enough to look like drift rather than a bug).
+    ``te_filter`` and its default must match :func:`augr.delensing.compute_n0_te`.
     """
     if te_filter not in ("ho02_exact", "ho02_diag_approx", "strict_diagonal"):
         raise ValueError(
@@ -403,7 +367,7 @@ def compute_n0_te_fullsky_jax(Ls, spectra: LensingSpectra, nl_tt, nl_ee,
     te_l2 = _gather_spectrum_jax(cl_te_unl, l2_grid)
     ee_l2 = _gather_spectrum_jax(cl_ee_tot, l2_grid)
     te_tot_l2 = _gather_spectrum_jax(cl_te_tot, l2_grid)
-    # Eq. 13's transposed leg: C_EE on l1 and C_TT on l2.
+    # HO02 Eq. 13's transposed leg: C_EE on l1 and C_TT on l2.
     ee_l1 = cl_ee_tot[l_min:l_max + 1]
     tt_l2 = _gather_spectrum_jax(cl_tt_tot, l2_grid)
 
@@ -420,10 +384,9 @@ def compute_n0_te_fullsky_jax(Ls, spectra: LensingSpectra, nl_tt, nl_ee,
         f_0 = te_l2[None, :] * alpha2 * pf * w000
         f_total = f_2 + f_0
         if te_filter == "ho02_exact":
-            # f(l2, l1): the spin-2 leg moves onto l2. The Wigner arrays are
-            # unchanged -- (l2 L l1; -2 0 2) == (l1 L l2; -2 0 2), the
-            # column-exchange and all-m-sign-flip factors (both (-1)^(l1+L+l2))
-            # cancelling -- so only alpha and C^TE swap legs.
+            # f(l2, l1). (l2 L l1; -2 0 2) == (l1 L l2; -2 0 2), because the
+            # column-exchange and m-sign-flip factors (-1)^(l1+L+l2) cancel, so
+            # only alpha and C^TE swap legs.
             f_swap = (te_l2[None, :] * alpha2 * pf * w2F * even_L
                       + te_l1[:, None] * alpha1 * pf * w000)
             cross = te_tot_l1[:, None] * te_tot_l2[None, :]
@@ -450,17 +413,14 @@ def compute_n0_te_fullsky_jax(Ls, spectra: LensingSpectra, nl_tt, nl_ee,
     return _interp_n0(n0_inv, L_samples, Ls_np, use_abs=True)
 
 
-# -----------------------------------------------------------------------
-# Lensing kernel
-# -----------------------------------------------------------------------
-
 def lensing_kernel_fullsky_jax(ls, Ls, spectra: LensingSpectra,
                                l_min: int = 2, l_max: int = 3000,
                                *, w_ee=None, l_batch: int = 1,
                                remat: bool = True) -> jnp.ndarray:
-    """jnp full-sky lensing kernel K(l, L). Mirrors ``_per_L_lensing_kernel``.
+    """Full-sky lensing kernel K(l, L), shape (n_l, n_L).
 
-    Returns (n_l, n_L). C_l^{BB,lens} = sum_L K(l,L) C_L^{phiphi}.
+    See :func:`augr.delensing._lensing_kernel_fullsky`. ``ls`` must be integers in
+    [2, l_max + max(Ls)].
     """
     ls_np = np.asarray(ls)
     Ls_np = np.asarray(Ls)
@@ -474,7 +434,7 @@ def lensing_kernel_fullsky_jax(ls, Ls, spectra: LensingSpectra,
     l_E_ll = l_E_arr * (l_E_arr + 1)
     ee = _gather_spectrum_jax(cl_ee_unl, l_E_arr, l_min_valid=l_min)
 
-    # L sample grid (same construction as the numpy kernel driver).
+    # Must match the L grid of delensing._lensing_kernel_fullsky.
     L_min_int = max(2, int(Ls_np.min()))
     L_max_int = int(Ls_np.max())
     n_L_sample = min(n_L, max(50, L_max_int // 20))
@@ -487,8 +447,7 @@ def lensing_kernel_fullsky_jax(ls, Ls, spectra: LensingSpectra,
     l2_min, l2_max = 2, l_max + Lmax_s
     l_B_grid = jnp.arange(l2_min, l2_max + 1, dtype=float)
     l_B_ll = l_B_grid * (l_B_grid + 1)
-    # Columns of f_eb_sq we actually need: the target l_B == ls values.
-    ls_idx = jnp.asarray(np.asarray(ls_np, dtype=int) - l2_min)   # into l_B_grid
+    ls_idx = jnp.asarray(np.asarray(ls_np, dtype=int) - l2_min)   # columns l_B == ls
     ls_f = jnp.asarray(np.asarray(ls_np), dtype=float)
 
     def body(L_f, ee_w):
@@ -499,14 +458,12 @@ def lensing_kernel_fullsky_jax(ls, Ls, spectra: LensingSpectra,
                       * (2 * L_f + 1) / (16.0 * _PI))
         odd_L = _odd_mask(l_E_arr, l_B_grid, L_f)
         f_eb_sq = (pf * w3j * geom) ** 2 * odd_L        # (n_lE, n_l2)
-        # K_col[i_l] = sum_lE ee * f_eb_sq[:, col(ls[i_l])] / (2 ls + 1)
         cols = f_eb_sq[:, ls_idx]                       # (n_lE, n_l)
         K_col = jnp.sum(ee_w[:, None] * cols, axis=0) / (2.0 * ls_f + 1.0)
         return jnp.where(L_f >= 2.0, K_col, 0.0)        # (n_l,)
 
     K_samples = _map(body, jnp.asarray(L_samples, dtype=float), remat=remat,
                      l_batch=l_batch, consts=(ee,))         # (n_Lsamp, n_l)
-    # Per-l log-interp onto Ls.
     log_K = jnp.log(jnp.maximum(K_samples.T, 1e-300))   # (n_l, n_Lsamp)
     Ls_f = jnp.asarray(np.asarray(Ls_np), dtype=float)
     L_s = jnp.asarray(L_samples, dtype=float)
@@ -514,17 +471,13 @@ def lensing_kernel_fullsky_jax(ls, Ls, spectra: LensingSpectra,
     return K
 
 
-# -----------------------------------------------------------------------
-# MV combination + residual BB (the entry points iterate_delensing calls)
-# -----------------------------------------------------------------------
-
 def compute_n0_mv_fullsky_jax(Ls, spectra: LensingSpectra,
                               nl_tt, nl_ee, nl_bb,
                               l_min: int = 2, l_max: int = 3000,
                               *, n_L_sample: int | None = None,
                               l_batch: int = 1,
                               remat: bool = True) -> jnp.ndarray:
-    """jnp full-sky MV N_0(L) = 1 / sum_alpha 1/N_0^alpha. Mirrors ``_compute_n0_mv_body``."""
+    """Full-sky MV N_0(L) = 1 / sum_alpha 1/N_0^alpha over the five estimators."""
     kw = dict(n_L_sample=n_L_sample, l_batch=l_batch, remat=remat)
     n0_tt = compute_n0_tt_fullsky_jax(Ls, spectra, nl_tt, l_min, l_max, **kw)
     n0_ee = compute_n0_ee_fullsky_jax(Ls, spectra, nl_ee, l_min, l_max, **kw)
@@ -540,11 +493,7 @@ def residual_cl_bb_fullsky_jax(ls, Ls, spectra: LensingSpectra, n0_mv,
                                l_min: int = 2, l_max: int = 3000,
                                *, nl_ee=None, l_batch: int = 1,
                                remat: bool = True) -> jnp.ndarray:
-    """jnp full-sky residual lensing BB (Smith+ 2012 Eq. 12). Mirrors ``residual_cl_bb``.
-
-    CAMB's lensed BB minus the delensing template's power, so the residual is
-    exactly ``spectra.cl_bb_len`` with no reconstruction (see ``residual_cl_bb``).
-    """
+    """Full-sky residual lensing BB [μK²]; see :func:`augr.delensing.residual_cl_bb`."""
     cl_pp_at_L = _interp_at(spectra.cl_pp, Ls)
     w_pp = cl_pp_at_L / (cl_pp_at_L + n0_mv)
     cl_bb_len = _interp_at(spectra.cl_bb_len, jnp.asarray(np.asarray(ls), dtype=float))

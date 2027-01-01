@@ -1,18 +1,14 @@
-"""Gate for the Stage-2 HL-EIG estimator (augr.eig.hl_eig_from_external_cov).
+"""Tests of the Hamimeche-Lewis expected information gain (augr.eig.hl_eig_from_external_cov).
 
-Fast tests run on a synthetic SPD covariance + a real cleaned-map linear signal model (no
-map forward), so they exercise the nested-MC + grid-quadrature estimator directly:
+They use a synthetic covariance and a cleaned-map signal model, without maps:
 
-* 4a-i  -- the Gaussian column reproduces the exact linear-Gaussian r-marginal mutual
-  information ``log(sigma_prior_r / sigma_post)`` to MC error (validates the whole
-  draw / grid / KL machinery, no HL approximation involved).
-* 4a-ii -- in the small-residual (Gaussian) limit the HL column reduces to the Gaussian
-  column (CRN-paired), validating that HL -> Gaussian.
-* 4c    -- convergence: the MC standard error falls as ``1/sqrt(n_outer)`` and the estimate
-  is stable under doubling the r-grid; the r-grid is wide enough (small edge mass).
+* the Gaussian column equals the exact linear-Gaussian r-marginal mutual information
+  ``log(sigma_prior_r / sigma_post)`` within MC error;
+* for small residuals the HL column tends to the Gaussian column;
+* the estimate converges in ``n_outer``, in the r-grid and in the nuisance grid, and
+  unsuitable grids raise.
 
-Importing ``augr.eig`` pulls in the map-based forward (spectrum_stages -> jht / ducc0), so
-these are skipped without the [masking] extra even though the math needs no map.
+Importing ``augr.eig`` needs jht and ducc0.
 """
 
 from __future__ import annotations
@@ -64,12 +60,11 @@ def _build(
     ell_max=60,
     floated=frozenset({"A_lens", "A_res"}),
 ):
-    """HLEIGContext + synthetic diagonal cov + mean_bandpower, sized for an O(1) EIG.
+    """(ctx, diagonal covariance, mean_bandpower, sigma_prior_r).
 
-    ``frac`` sets the per-bin fluctuation level ``sqrt(diag(cov)) = frac * mean_bandpower``
-    (small ``frac`` -> Gaussian limit). ``sigma_prior_r`` is set to ``ratio`` x the data-only
-    marginal sigma(r) so the EIG ~ log(ratio) is O(1) (the positive-information regime where
-    the nested-MC estimator is well-conditioned), independent of the tensor template scale.
+    ``frac`` is the per-bin fluctuation ``sqrt(diag(cov)) / mean_bandpower``; small ``frac``
+    is the Gaussian limit. ``sigma_prior_r`` is ``ratio`` x the data-only marginal sigma(r),
+    so the EIG is ~ log(ratio).
     """
     kw = dict(
         template_ells=np.arange(2, ell_max + 1, dtype=float),
@@ -94,13 +89,8 @@ def _build(
 
 
 def test_gaussian_column_matches_analytic_mi():
-    """4a-i: the Gaussian-column EIG reproduces the exact linear-Gaussian marginal MI.
-
-    Floats one nuisance (A_res) at a well-resolved grid -- validates the on-grid nuisance
-    marginalization, not just the r quadrature. (Two nuisances at this resolution is an
-    n_nuis_grid**2 grid and too slow for the fast gate; the convergence test covers the
-    resolution dependence.)
-    """
+    """The Gaussian-column EIG reproduces the exact linear-Gaussian marginal MI, with one
+    nuisance (A_res) marginalized on its grid."""
     ctx, cov, mean_bp, sigma_prior_r = _build(
         frac=0.05, n_grid=300, n_nuis_grid=61, floated=frozenset({"A_res"})
     )
@@ -108,25 +98,20 @@ def test_gaussian_column_matches_analytic_mi():
         cov, mean_bp, ctx, key=jax.random.PRNGKey(0), n_outer=2000, return_diagnostics=True
     )
     mi = _analytic_marginal_mi(ctx, cov, sigma_prior_r)
-    # Gate on the *computed* MC standard-error band (no hand rtol); a small grid-quadrature
-    # allowance covers the residual nuisance-grid bias at this resolution (see 4c below).
+    # 4 MC standard errors, plus 2% for the nuisance-grid bias at this resolution.
     band = 4.0 * res.stderr_gauss + 0.02 * abs(mi)
     assert abs(res.eig_gauss - mi) < band, (res.eig_gauss, mi, res.stderr_gauss)
     assert res.edge_frac < 1e-3  # r-grid wide enough that the KL is not truncated
 
 
 def test_hl_reduces_to_gaussian_small_residual():
-    """4a-ii: in the small-residual limit HL -> Gaussian (the g() transform -> identity).
-
-    No nuisances floated, so this isolates the per-bin HL transform vs Gaussian (the nuisance
-    grid is a separate concern, gated in 4a-i / the convergence test).
-    """
+    """For small residuals the HL column equals the Gaussian one within MC error, because the
+    HL transform g() tends to the identity. No nuisance floats."""
     ctx, cov, mean_bp, _sigma_prior_r = _build(frac=0.03, n_grid=600, floated=frozenset())
     res = hl_eig_from_external_cov(
         cov, mean_bp, ctx, key=jax.random.PRNGKey(1), n_outer=2000, return_diagnostics=True
     )
-    # The two columns see the *same* draws (CRN), so the only difference is the g()
-    # nonlinearity, which vanishes as the residuals shrink.
+    # Both columns use the same draws, so they differ only through g().
     band = 4.0 * (res.stderr_hl + res.stderr_gauss)
     assert abs(res.eig_hl - res.eig_gauss) < band + 0.02 * abs(res.eig_gauss), (
         res.eig_hl,
@@ -135,12 +120,10 @@ def test_hl_reduces_to_gaussian_small_residual():
 
 
 def test_nuisance_grid_converges():
-    """4c: the nuisance-grid bias shrinks to within MC error as n_nuis_grid grows.
+    """The nuisance-grid bias shrinks monotonically, to within MC error, as n_nuis_grid grows.
 
-    A tightly-constrained nuisance (A_res posterior ~3x narrower than its prior here) is
-    badly under-resolved by a coarse grid; doubling n_nuis_grid must drive the Gaussian-column
-    EIG to the analytic MI. This operationalizes the resolution discipline in
-    HLEIGContext.build's docstring.
+    The A_res posterior is ~3x narrower than its prior here, so a coarse grid under-resolves
+    it.
     """
     floated = frozenset({"A_res"})
     diffs = []
@@ -154,7 +137,6 @@ def test_nuisance_grid_converges():
         )
         mi = _analytic_marginal_mi(ctx, cov, sigma_prior_r)
         diffs.append((abs(res.eig_gauss - mi), res.stderr_gauss))
-    # monotone improvement, and the finest grid is within the MC band.
     assert diffs[0][0] > diffs[1][0] > diffs[2][0], diffs
     assert diffs[2][0] < 4.0 * diffs[2][1] + 0.02, diffs
 
@@ -200,7 +182,7 @@ def test_grid_check_measures_the_spacings():
 
 
 def test_stderr_scales_with_n_outer():
-    """4c: the MC standard error falls as 1/sqrt(n_outer)."""
+    """The MC standard error falls as 1/sqrt(n_outer), to 20%."""
     ctx, cov, mean_bp, _sp = _build(frac=0.08, n_grid=400, floated=frozenset())
     se = []
     for n_outer in (500, 2000):
@@ -213,7 +195,7 @@ def test_stderr_scales_with_n_outer():
 
 
 def test_grid_resolution_stable():
-    """4c: the HL-EIG estimate is stable (within MC error) under doubling the r-grid."""
+    """Doubling the r-grid leaves the HL EIG unchanged within MC error."""
     se = None
     vals = []
     for n_grid in (400, 800):
@@ -227,7 +209,7 @@ def test_grid_resolution_stable():
 
 
 def test_flatten_params_smoke():
-    """Sanity: the context fiducial round-trips the (r, A_lens, A_res) layout."""
+    """The context fiducial follows the (r, A_lens, A_res) parameter order."""
     ctx, _cov, _mean, _sp = _build(frac=0.05, n_grid=8, floated=frozenset())
     names = list(ctx.signal_model.parameter_names)
     fid = flatten_params({"r": 0.0, "A_lens": 1.0, "A_res": 1.0}, names)

@@ -1,34 +1,18 @@
-"""
-delensing.py — Self-consistent QE delensing for Fisher forecasting.
+"""Self-consistent quadratic-estimator (QE) delensing for Fisher forecasting.
 
-Computes the quadratic-estimator (QE) lensing reconstruction noise N_0
-for all five estimators (TT, TE, TB, EE, EB) plus a minimum-variance
-combination, the residual lensing B-mode power spectrum after delensing,
-and an iterative procedure that self-consistently updates both.
+Computes the reconstruction noise N_0 of the five QE estimators (TT, TE, TB, EE,
+EB) and their minimum-variance (MV) combination, the residual lensing BB after
+delensing, and the iteration that updates both. CMB spectra are C_ell in μK²;
+φφ is dimensionless; arrays are indexed by integer ell from 0.
 
-Two implementations:
-  - **Flat-sky** (default): 2-D Fourier integrals via Gauss-Legendre
-    quadrature over the azimuthal angle φ. Follows Hu & Okamoto (2002)
-    Table 1 weight functions directly. Accurate to ~1% vs CAMB for ℓ > 5.
-  - **Full-sky**: Wigner 3j coupling via Schulten-Gordon recursion
-    (augr/wigner.py). Uses Smith et al. (2012) Eq. 6-7 coupling with
-    the cyclic 3j identity for efficient vectorized computation. Correct
-    at low ℓ where flat-sky breaks down; the first-order gradient
-    approximation limits accuracy to ~2% at ℓ ~ 50.
+  - Flat-sky: Gauss-Legendre quadrature over the azimuthal angle with the Hu &
+    Okamoto (2002) Table 1 weights. ~1% from CAMB for ℓ > 5.
+  - Full-sky: Wigner-3j coupling, Smith et al. (2012) Eq. 6-7. Correct at low ℓ;
+    the first-order gradient expansion limits lensed BB to ~2% at ℓ ~ 50.
 
-The residual BB formula C_l^{BB,res} = K @ C_φφ^{res} approximates
-W_EE ≈ 1 (perfect E-mode Wiener filter), valid for space missions
-where C_EE >> N_EE at the relevant multipoles. See residual_cl_bb()
-for details.
-
-Key references:
-  - Hu & Okamoto (2002), astro-ph/0111606 — flat-sky QE formalism
-  - Okamoto & Hu (2003), astro-ph/0301031 — full-sky QE formalism
-  - Smith et al. (2012), 1010.0048 — residual BB, iterative delensing
-  - Trendafilova, Hotinli & Meyers (2024), JCAP 06, 017; arXiv:2312.02954
-    — CLASS_delens iterative procedure
-
-All spectra in C_ell convention [μK²] for CMB, dimensionless for φφ.
+References: Hu & Okamoto (2002), astro-ph/0111606; Okamoto & Hu (2003),
+astro-ph/0301031; Smith et al. (2012), arXiv:1010.0048; Trendafilova, Hotinli &
+Meyers (2024), JCAP 06, 017, arXiv:2312.02954 (CLASS_delens).
 """
 
 from __future__ import annotations
@@ -49,32 +33,18 @@ from jax import lax
 from augr.parallel import cpu_count as _cpu_count
 
 # ---------------------------------------------------------------------------
-# Per-L parallelism inside the full-sky N_0 / lensing_kernel routines.
-#
-# Each ``_compute_n0_X_fullsky`` and ``_lensing_kernel_fullsky`` runs an outer
-# ``for L in L_samples`` loop whose per-L work is Wigner-3j table generation
-# plus a numpy matmul. The loop is dispatched to a module-level lazy
-# ``ProcessPoolExecutor``: separate processes avoid GIL contention from the
-# Schulten-Gordon recursion's Python loop and nested-thread oversubscription
-# against the BLAS. A ThreadPool is slower than sequential here.
-#
-# The fast path is ``backend="jax"`` (closed-form Wigner tables, one fused
-# kernel per L) on the sampled L grid; this numpy pool is the reference
-# implementation, and the sampled grid applies to it too.
-#
-# AUGR_DELENS_WORKERS overrides the worker count; set it to 1 when an outer
-# multiprocessing caller would otherwise oversubscribe.
-#
-# The pool is created lazily and reused (``atexit`` cleans it up). Per-L worker
-# functions must be *module-level*, not closures, to be picklable for spawn:
-# each ``_compute_n0_X_fullsky`` defines a module-level ``_per_L_X`` and passes
-# ``functools.partial(_per_L_X, ...)`` to ``_per_L_map``.
+# Per-L parallelism of the numpy full-sky N_0 and lensing-kernel drivers.
+# The loop over L runs on a lazily created, reused ProcessPoolExecutor (processes,
+# because the Wigner recursion is a Python loop that holds the GIL). Workers must be
+# module-level functions bound with functools.partial, so that spawn can pickle them.
+# AUGR_DELENS_WORKERS sets the worker count; set it to 1 under an outer
+# multiprocessing caller to avoid oversubscription.
 # ---------------------------------------------------------------------------
 _PER_L_WORKERS = int(os.environ.get("AUGR_DELENS_WORKERS",
                                      str(_cpu_count())))
 
 _PER_L_POOL: ProcessPoolExecutor | None = None
-_force_serial: bool = False  # opt-out per-call escape hatch
+_force_serial: bool = False  # set by compute_n0_mv(max_workers=1)
 
 
 def _get_per_L_pool() -> ProcessPoolExecutor | None:
@@ -97,16 +67,10 @@ def _shutdown_per_L_pool() -> None:
 
 
 def _per_L_map(per_L_fn, L_samples):
-    """Apply ``per_L_fn(L)`` for each L in ``L_samples``; return list of results.
+    """Return ``[per_L_fn(L) for L in L_samples]``, on the process pool when enabled.
 
-    Uses the module-level ProcessPool when ``_PER_L_WORKERS > 1`` and the
-    sample count justifies parallelism. Falls back to sequential list
-    comprehension otherwise.
-
-    ``per_L_fn`` MUST be picklable (use ``functools.partial`` of a
-    module-level function, not a closure). All extra args bound by
-    ``partial`` must be picklable too -- numpy arrays are fine; jnp
-    arrays cost extra serialisation, prefer to convert in advance.
+    ``per_L_fn`` must be picklable: a ``functools.partial`` of a module-level
+    function, with numpy (not jnp) array arguments to keep serialisation cheap.
     """
     pool = _get_per_L_pool()
     if pool is None or len(L_samples) <= 1:
@@ -120,29 +84,18 @@ DEFAULT_LENSED_FILE = os.path.join(_DATA_DIR, "camb_lensed_cls.dat")
 DEFAULT_CLPP_FILE = os.path.join(_DATA_DIR, "camb_clpp.dat")
 
 
-# -----------------------------------------------------------------------
-# Dataclasses
-# -----------------------------------------------------------------------
-
 @dataclass(frozen=True)
 class LensingSpectra:
-    """CMB and lensing potential spectra needed for QE delensing.
+    """CMB and lensing-potential spectra needed for QE delensing.
 
-    All arrays are indexed by multipole: array[ell] gives the value at
-    that ell, from ell=0 to ell=ell_max. ell=0,1 entries are zero.
-
-    CMB spectra in μK² (C_ell convention). φφ is dimensionless.
+    Every array has shape (ell_max + 1,) and is indexed by multipole from ell=0;
+    the ell=0,1 entries are zero. CMB spectra are C_ell in μK²; φφ is dimensionless.
 
     Attributes:
-        ells:       1-D array of multipole values [0, ..., ell_max].
-        cl_tt_unl:  Unlensed TT C_ell [μK²].
-        cl_ee_unl:  Unlensed EE C_ell [μK²].
-        cl_bb_unl:  Unlensed BB C_ell [μK²] (zero for scalar-only).
-        cl_te_unl:  Unlensed TE C_ell [μK²].
-        cl_tt_len:  Lensed TT C_ell [μK²].
-        cl_ee_len:  Lensed EE C_ell [μK²].
-        cl_bb_len:  Lensed BB C_ell [μK²].
-        cl_te_len:  Lensed TE C_ell [μK²].
+        ells:       Multipoles [0, ..., ell_max].
+        cl_tt_unl, cl_ee_unl, cl_bb_unl, cl_te_unl:  Unlensed C_ell [μK²]
+            (BB is zero for scalar-only spectra).
+        cl_tt_len, cl_ee_len, cl_bb_len, cl_te_len:  Lensed C_ell [μK²].
         cl_pp:      Lensing potential C_L^{φφ} [dimensionless].
     """
     ells: jnp.ndarray
@@ -168,17 +121,16 @@ def load_lensing_spectra(
 ) -> LensingSpectra:
     """Load CMB and lensing potential spectra from CAMB output files.
 
-    Files must have columns: ell, TT, EE, BB, TE for CMB; L, C_L^{φφ} for φφ.
-    All in C_ell convention (not D_ell).
+    Columns are (ell, TT, EE, BB, TE) for the CMB files and (L, C_L^{φφ}) for the
+    φφ file, all C_ell (not D_ell), one row per integer multipole starting at
+    ell=0. The result is cut to the smallest ell_max of the three files.
     """
     unl = np.loadtxt(unlensed_file, comments="#")
     lns = np.loadtxt(lensed_file, comments="#")
     cpp = np.loadtxt(clpp_file, comments="#")
 
-    # Ensure all files cover the same ell range
     ell_max = min(int(unl[-1, 0]), int(lns[-1, 0]), int(cpp[-1, 0]))
 
-    # Slice to common range (files start at ell=0)
     unl = unl[:ell_max + 1]
     lns = lns[:ell_max + 1]
     cpp = cpp[:ell_max + 1]
@@ -204,43 +156,32 @@ def load_lensing_spectra(
 # -----------------------------------------------------------------------
 
 def _gl_nodes(n_phi: int) -> tuple[jnp.ndarray, jnp.ndarray]:
-    """Gauss-Legendre nodes and weights for the azimuthal φ integral.
+    """Gauss-Legendre nodes and weights on [0, 2π] for the azimuthal integral.
 
-    The QE N_0 integral is over d²l₁ = l₁ dl₁ dφ / (2π)².
-    We handle the φ integral via GL quadrature on [0, 2π].
-
-    Returns:
-        (phi_nodes, phi_weights): arrays of shape (n_phi,).
-        Weights sum to 2π.
+    Returns (phi_nodes, phi_weights), each of shape (n_phi,); the weights sum to 2π.
     """
-    # GL nodes on [-1, 1], then map to [0, 2π]
     nodes, weights = np.polynomial.legendre.leggauss(n_phi)
-    phi = jnp.array((nodes + 1.0) * jnp.pi)      # [0, 2π]
-    w = jnp.array(weights * jnp.pi)                # weights sum to 2π
+    phi = jnp.array((nodes + 1.0) * jnp.pi)
+    w = jnp.array(weights * jnp.pi)
     return phi, w
 
 
 def _triangle_geometry(L: jnp.ndarray, l1: float,
                        phi: jnp.ndarray) -> tuple[jnp.ndarray, jnp.ndarray]:
-    """Compute |l₂| and cos(2φ_{l₁,L}) for the triangle l₂ = L - l₁.
+    """Flat-sky geometry of the triangle l₂ = L - l₁.
 
-    In the flat-sky convention, we place L along the x-axis. Then:
-        l₁ = l₁ (cos φ, sin φ)
-        l₂ = L - l₁ = (L - l₁ cos φ, -l₁ sin φ)
-
-    The angle φ_{l₁,L} between l₁ and L is just φ (our integration variable).
+    L lies along the x-axis, so l₁ = l₁ (cos φ, sin φ) and
+    l₂ = (L - l₁ cos φ, -l₁ sin φ).
 
     Args:
-        L:   1-D array of reconstruction multipoles, shape (n_L,).
-        l1:  Scalar, the magnitude |l₁|.
-        phi: 1-D array of azimuthal angles, shape (n_phi,).
+        L:   Reconstruction multipoles, shape (n_L,).
+        l1:  Scalar magnitude |l₁|.
+        phi: Angle between l₁ and L, shape (n_phi,).
 
     Returns:
-        l2:        |l₂|, shape (n_L, n_phi).
-        cos2phi12: cos(2(φ_{l₁} - φ_{l₂})), shape (n_L, n_phi).
-                   This is the geometric factor for spin-2 coupling.
+        (l2, cos2phi12, sin2phi12), each of shape (n_L, n_phi): |l₂| and the cosine
+        and sine of 2(φ_{l₁} - φ_{l₂}), the spin-2 coupling factors.
     """
-    # Shape: (n_L, 1) and (1, n_phi) for broadcasting
     L_ = L[:, None]
     phi_ = phi[None, :]
 
@@ -248,10 +189,8 @@ def _triangle_geometry(L: jnp.ndarray, l1: float,
     l2y = -l1 * jnp.sin(phi_)
     l2 = jnp.sqrt(l2x**2 + l2y**2)
 
-    # Angle of l₁ w.r.t. x-axis is φ; angle of l₂ is atan2(l2y, l2x)
-    # φ_{l₁} - φ_{l₂} is the relative angle
-    phi_l1 = phi_                           # angle of l₁
-    phi_l2 = jnp.arctan2(l2y, l2x)         # angle of l₂
+    phi_l1 = phi_
+    phi_l2 = jnp.arctan2(l2y, l2x)
     dphi = phi_l1 - phi_l2
     cos2phi12 = jnp.cos(2.0 * dphi)
     sin2phi12 = jnp.sin(2.0 * dphi)
@@ -260,26 +199,21 @@ def _triangle_geometry(L: jnp.ndarray, l1: float,
 
 
 def _interp_at(cl: jnp.ndarray, l_vals: jnp.ndarray) -> jnp.ndarray:
-    """Interpolate a spectrum cl (indexed by integer ell) at arbitrary l_vals.
+    """Linearly interpolate ``cl`` (indexed by integer ell) at ``l_vals``.
 
-    Uses linear interpolation. Values outside [0, len(cl)-1] are zeroed.
+    Values outside [0, len(cl)-1] are zero.
     """
     ells = jnp.arange(len(cl), dtype=float)
     return jnp.interp(l_vals, ells, cl, left=0.0, right=0.0)
 
 
 def _qe_domain(l2, denom, l_min, l_max):
-    """Mask of (l1, phi) cells the QE integral may use.
+    """Mask of (l1, φ) cells the QE integral may use: ``l_min <= l2 <= l_max``.
 
-    The reconstruction cut is **geometric**: the estimator uses only observed modes
-    with ``l_min <= l <= l_max``, and that applies to ``l2 = L - l1`` exactly as to
-    ``l1``. It is not a property of the noise -- expressing it as ``denom > 0``
-    admits modes outside the survey (below ``l_min`` the templates are zero while
-    the total keeps its noise floor, so ``f**2 / denom`` explodes) and makes the
-    integration domain noise-dependent, which puts a moving-boundary term into
-    ``jax.grad``.
-
-    ``denom`` is still tested, but only as a divide-by-zero guard.
+    The cut on ``l2 = L - l1`` is geometric, as for ``l1``. ``denom > 0`` is only a
+    divide-by-zero guard; it must not define the domain, because below ``l_min`` the
+    templates vanish while the noise does not, and a noise-dependent boundary adds a
+    spurious term to ``jax.grad``.
     """
     return (l2 >= l_min) & (l2 <= l_max) & (denom > 0)
 
@@ -289,20 +223,16 @@ _TE_FILTERS = ('ho02_exact', 'ho02_diag_approx', 'strict_diagonal')
 
 
 def _scan(body, init, xs, *, remat: bool):
-    """``lax.scan`` over ``body``, optionally gradient-checkpointed.
+    """``lax.scan`` over ``body``, gradient-checkpointed when ``remat``.
 
-    The N_0 scan bodies are pure accumulations, but each step builds a dozen or more
-    ``(n_L, n_phi)`` intermediates that reverse mode would retain for all
-    ``l_max_qe`` steps -- a tape growing as ``l_max_qe**2 * n_phi``, which OOMs a
-    124 GB node at production ``l_max_qe``. ``remat=True`` recomputes them on the
-    backward pass instead, leaving only the ``(n_L,)`` carry. Forward values are
-    bit-identical; gradients move by 1-2 ulp; gradient runtime roughly doubles.
+    Each step builds ``(n_L, n_phi)`` intermediates that reverse mode would retain for
+    every step, a tape growing as ``l_max_qe**2 * n_phi``. ``remat=True`` recomputes
+    them on the backward pass: same forward values, gradients equal to 1-2 ulp, about
+    twice the gradient runtime.
 
-    ``prevent_cse=False`` because ``scan`` already prevents CSE from undoing the
-    remat. No ``policy=``: these bodies contain no ``dot_general``, so the
-    ``dots_*_saveable`` policies are no-ops, and every candidate intermediate is the
-    same full ``(n_L, n_phi)`` table, so saving any one re-introduces the whole
-    quadratic term.
+    ``prevent_cse=False`` because ``scan`` already prevents CSE from undoing the remat.
+    No ``policy=``: the bodies have no ``dot_general``, and saving any one intermediate
+    restores the quadratic term.
     """
     if remat:
         body = jax.checkpoint(body, prevent_cse=False)
@@ -324,69 +254,62 @@ def compute_n0_eb(Ls: jnp.ndarray,
                   *,
                   remat: bool = True,
                   n_L_sample: int | None = None) -> jnp.ndarray:
-    """N_0^{EB}(L) — QE reconstruction noise for the EB estimator.
+    """N_0^{EB}(L): QE reconstruction noise of the EB estimator.
 
-    Hu & Okamoto (2002) Eq. 11 with Table 1 weight functions.
+    Hu & Okamoto (2002) Eq. 11 with Table 1 weights:
 
-    The response uses **unlensed** C_EE; the filter denominator uses
-    **total** (lensed + noise) C_EE and C_BB.
+        f_EB = C_{l₁}^{EE,unl} × (L·l₁) × sin(2φ_{l₁,l₂})
+        F_EB = f_EB / (C_{l₁}^{EE,tot} × C_{l₂}^{BB,tot})
+
+    The response uses unlensed spectra; the filter uses total (lensed + noise) ones.
+    The arguments below are common to the other ``compute_n0_*`` functions.
 
     Args:
-        Ls:      1-D array of reconstruction multipoles L.
-        spectra: LensingSpectra with unlensed/lensed CMB spectra.
-        nl_ee:   Noise N_ℓ^EE array indexed by ell (same length as spectra.ells).
-        nl_bb:   Noise N_ℓ^BB array indexed by ell.
-        l_min:   Minimum ell for internal sum over l₁.
-        l_max:   Maximum ell for internal sum.
-        n_phi:   Number of GL quadrature nodes for φ integral (flat-sky only).
-        fullsky: Use full-sky Wigner 3j coupling (default False = flat-sky).
+        Ls:      Reconstruction multipoles L, shape (n_L,).
+        spectra: LensingSpectra.
+        nl_ee, nl_bb:  Noise spectra [μK²], beam-deconvolved, indexed by ell, with
+                 the same length as spectra.ells.
+        l_min, l_max:  Multipole range of l₁ and l₂. The full-sky path cuts only the
+                 E leg at these limits; its B leg runs over the whole triangle.
+        n_phi:   Azimuthal quadrature nodes (flat-sky only).
+        fullsky: Use the numpy full-sky Wigner-3j drivers.
+        remat:   Gradient checkpointing, see :func:`_scan` (flat-sky only).
+        n_L_sample: L grid of the full-sky path, see :func:`_fullsky_L_samples`.
 
     Returns:
-        N_0^{EB}(L), array of shape (n_L,).
+        N_0^{φφ}(L), shape (n_L,); ``inf`` where the estimator has no response.
     """
     if fullsky:
         return _compute_n0_eb_fullsky(Ls, spectra, nl_ee, nl_bb, l_min, l_max,
                                       n_L_sample=n_L_sample)
     phi, w_phi = _gl_nodes(n_phi)
 
-    # Total observed spectra (lensed + noise)
     cl_ee_tot = spectra.cl_ee_len + nl_ee
     cl_bb_tot = spectra.cl_bb_len + nl_bb
-
-    # Response uses unlensed C_EE
     cl_ee_unl = spectra.cl_ee_unl
 
     l1_vals = jnp.arange(l_min, l_max + 1, dtype=float)
 
     def scan_fn(integral_acc, l1):
-        """Accumulate the N_0 integrand over l₁ values."""
         l2, _cos2phi12, sin2phi12 = _triangle_geometry(Ls, l1, phi)
 
-        # Response: f_EB = C_{l₁}^{EE,unl} × (L · l₁) × sin(2φ_{l₁,l₂})
-        # L · l₁ = L * l₁ * cos(φ), where φ is the angle between L and l₁
         Ldotl1 = Ls[:, None] * l1 * jnp.cos(phi[None, :])  # (n_L, n_phi)
         f_eb = _interp_at(cl_ee_unl, l1) * Ldotl1 * sin2phi12
 
-        # Filter: F_EB = f_EB / (C_{l₁}^{EE,tot} × C_{l₂}^{BB,tot})
         denom = _interp_at(cl_ee_tot, l1) * _interp_at(cl_bb_tot, l2)
-        # Avoid division by zero for out-of-range l₂
         ok = _qe_domain(l2, denom, l_min, l_max)
         F_eb = jnp.where(ok, f_eb / jnp.where(ok, denom, 1.0), 0.0)
 
-        # Integrand: f × F × l₁ / (2π)²  weighted by φ quadrature
-        # d²l₁ = l₁ dl₁ dφ, so integrand per dl₁ is l₁ × ∫dφ (f×F) / (2π)²
+        # d²l₁/(2π)² = l₁ dl₁ dφ / (2π)², with dl₁ = 1
         integrand_phi = f_eb * F_eb * w_phi[None, :]  # (n_L, n_phi)
         integral_l1 = jnp.sum(integrand_phi, axis=1)  # (n_L,)
-
-        # Multiply by l₁ / (2π)² (the dl₁ is implicit: step size = 1)
         contribution = integral_l1 * l1 / (2.0 * jnp.pi)**2
         return integral_acc + contribution, None
 
     total_integral, _ = _scan(scan_fn, jnp.zeros_like(Ls), l1_vals, remat=remat)
 
-    # N_0^{φφ} = 1 / integral.
-    # HO02 Eq. 11 gives A(L) = L²/∫ for the deflection field d = ∇φ.
-    # Since C_L^{dd} = L² C_L^{φφ}, we need N_0^{φφ} = A/L² = 1/integral.
+    # HO02 Eq. 11 gives A(L) = L²/∫ for the deflection d = ∇φ. C_L^{dd} = L² C_L^{φφ},
+    # so N_0^{φφ} = A/L² = 1/∫.
     return jnp.where(total_integral > 0, 1.0 / total_integral, jnp.inf)
 
 
@@ -401,10 +324,12 @@ def compute_n0_tb(Ls: jnp.ndarray,
                   *,
                   remat: bool = True,
                   n_L_sample: int | None = None) -> jnp.ndarray:
-    """N_0^{TB}(L) — QE reconstruction noise for the TB estimator.
+    """N_0^{TB}(L): QE reconstruction noise of the TB estimator.
 
-    Response: f_TB = C_{l₁}^{TE,unl} × (L·l₁) × sin(2φ_{l₁,l₂})
-    Filter:   F_TB = f_TB / (C_{l₁}^{TT,tot} × C_{l₂}^{BB,tot})
+        f_TB = C_{l₁}^{TE,unl} × (L·l₁) × sin(2φ_{l₁,l₂})
+        F_TB = f_TB / (C_{l₁}^{TT,tot} × C_{l₂}^{BB,tot})
+
+    Arguments as in :func:`compute_n0_eb`.
     """
     if fullsky:
         return _compute_n0_tb_fullsky(Ls, spectra, nl_tt, nl_bb, l_min, l_max,
@@ -439,11 +364,13 @@ def compute_n0_tt(Ls: jnp.ndarray,
                   *,
                   remat: bool = True,
                   n_L_sample: int | None = None) -> jnp.ndarray:
-    """N_0^{TT}(L) — QE reconstruction noise for the TT estimator.
+    """N_0^{TT}(L): QE reconstruction noise of the TT estimator.
 
-    Response: f_TT = C_{l₁}^{TT,unl} (L·l₁) + C_{l₂}^{TT,unl} (L·l₂)
-    Filter:   F_TT = f_TT / (2 × C_{l₁}^{TT,tot} × C_{l₂}^{TT,tot})
-    Factor of 2 from same-field estimator.
+        f_TT = C_{l₁}^{TT,unl} (L·l₁) + C_{l₂}^{TT,unl} (L·l₂)
+        F_TT = f_TT / (2 × C_{l₁}^{TT,tot} × C_{l₂}^{TT,tot})
+
+    The factor of 2 is for two legs of the same field. Arguments as in
+    :func:`compute_n0_eb`.
     """
     if fullsky:
         return _compute_n0_tt_fullsky(Ls, spectra, nl_tt, l_min, l_max,
@@ -456,9 +383,6 @@ def compute_n0_tt(Ls: jnp.ndarray,
     def scan_fn(acc, l1):
         l2, _cos2phi12, _sin2phi12 = _triangle_geometry(Ls, l1, phi)
         Ldotl1 = Ls[:, None] * l1 * jnp.cos(phi[None, :])
-        # L · l₂: need cos of angle between L and l₂
-        # l₂ = (L - l₁ cos φ, -l₁ sin φ), L = (L, 0)
-        # L · l₂ = L × (L - l₁ cos φ)
         Ldotl2 = Ls[:, None] * (Ls[:, None] - l1 * jnp.cos(phi[None, :]))
 
         f = (_interp_at(cl_tt_unl, l1) * Ldotl1
@@ -483,10 +407,13 @@ def compute_n0_ee(Ls: jnp.ndarray,
                   *,
                   remat: bool = True,
                   n_L_sample: int | None = None) -> jnp.ndarray:
-    """N_0^{EE}(L) — QE reconstruction noise for the EE estimator.
+    """N_0^{EE}(L): QE reconstruction noise of the EE estimator.
 
-    Response: f_EE = [C_{l₁}^{EE,unl} (L·l₁) + C_{l₂}^{EE,unl} (L·l₂)] cos(2φ_{l₁,l₂})
-    Filter:   F_EE = f_EE / (2 × C_{l₁}^{EE,tot} × C_{l₂}^{EE,tot})
+        f_EE = [C_{l₁}^{EE,unl} (L·l₁) + C_{l₂}^{EE,unl} (L·l₂)] cos(2φ_{l₁,l₂})
+        F_EE = f_EE / (2 × C_{l₁}^{EE,tot} × C_{l₂}^{EE,tot})
+
+    Arguments as in :func:`compute_n0_eb`. The full-sky path cuts only l₁ at
+    ``l_max``; its l₂ runs over the whole triangle.
     """
     if fullsky:
         return _compute_n0_ee_fullsky(Ls, spectra, nl_ee, l_min, l_max,
@@ -525,38 +452,35 @@ def compute_n0_te(Ls: jnp.ndarray,
                   *,
                   remat: bool = True,
                   n_L_sample: int | None = None) -> jnp.ndarray:
-    """N_0^{TE}(L) -- QE reconstruction noise for the TE estimator.
+    """N_0^{TE}(L): QE reconstruction noise of the TE estimator.
 
-    Hu & Okamoto 2002 (astro-ph/0111606) Table 1 with alpha = ThetaE: T at l1, E at
-    l2, response ``f_TE(l1, l2) = C_TE(l1) (L.l1) cos(2phi) + C_TE(l2) (L.l2)``.
-    cos(2phi) attaches to the C_TE(l1) term because the Wick contraction generating
-    it pairs Theta(l1) with Etilde(-l1).
+    Hu & Okamoto (2002) Table 1 with alpha = ThetaE, T at l1 and E at l2::
 
-    Unlike the other four estimators TE has C^{xx'} != 0, so neither HO02 Eq. 14
-    (x = x') nor Eq. 15 (Ctilde^{xx'} = 0) applies; the filter is the general Eq. 13
-    form, requiring a 2x2 covariance inversion at each (l1, l2).
+        f_TE(l1, l2) = C_TE(l1) (L.l1) cos(2phi) + C_TE(l2) (L.l2)
+
+    The T-E total spectrum is non-zero, so the filter is the general HO02 Eq. 13,
+    a 2x2 covariance inversion at each (l1, l2). Other arguments as in
+    :func:`compute_n0_eb`.
 
     Parameters
     ----------
     te_filter : {'ho02_exact', 'ho02_diag_approx', 'strict_diagonal'}
-        Filter denominator; applies to the flat-sky and full-sky paths alike.
+        Filter, for the flat-sky and full-sky paths alike.
 
-        ``'ho02_exact'`` (default) is HO02 Eq. 13 in full::
+        ``'ho02_exact'`` (default) is HO02 Eq. 13::
 
             F = [C_EE(l1) C_TT(l2) f(l1,l2) - C_TE(l1) C_TE(l2) f(l2,l1)]
                 / [C_TT(l1) C_EE(l2) C_EE(l1) C_TT(l2) - (C_TE(l1) C_TE(l2))**2]
 
-        The numerator's first factor is ``C_EE(l1) C_TT(l2)``, transposed relative
-        to the denominator's leading term. The denominator is non-negative by
-        Cauchy-Schwarz, so the integrand cannot change sign.
+        The numerator's first factor is transposed relative to the denominator's
+        leading term. The denominator is non-negative by Cauchy-Schwarz.
 
-        ``'ho02_diag_approx'`` uses ``C_TT(l1) C_EE(l2) + C_TE(l1) C_TE(l2)``,
-        which is **not** positive-definite: N_0^{TE} can go negative and flip sign
-        under phi-refinement. Retained only for reproducing pre-fix numbers.
+        ``'ho02_diag_approx'`` divides f by ``C_TT(l1) C_EE(l2) + C_TE(l1) C_TE(l2)``,
+        which is not positive-definite, so 1/N_0 can be negative and need not converge
+        with ``n_phi``. For comparison only.
 
-        ``'strict_diagonal'`` drops the cross term, giving ``C_TT(l1) C_EE(l2)``;
-        positive by construction, and matches plancklens with ``fal['te']=0`` for
-        the validation harness in ``scripts/n0_validation/``.
+        ``'strict_diagonal'`` divides f by ``C_TT(l1) C_EE(l2)``, which is positive;
+        it matches the weights of plancklens with ``fal['te']=0``.
     """
     if te_filter not in _TE_FILTERS:
         raise ValueError(
@@ -567,7 +491,7 @@ def compute_n0_te(Ls: jnp.ndarray,
     phi, w_phi = _gl_nodes(n_phi)
     cl_tt_tot = spectra.cl_tt_len + nl_tt
     cl_ee_tot = spectra.cl_ee_len + nl_ee
-    cl_te_tot = spectra.cl_te_len  # noise is uncorrelated between T and E
+    cl_te_tot = spectra.cl_te_len  # T and E noise are uncorrelated
     cl_te_unl = spectra.cl_te_unl
     l1_vals = jnp.arange(l_min, l_max + 1, dtype=float)
 
@@ -578,15 +502,13 @@ def compute_n0_te(Ls: jnp.ndarray,
 
         te1u = _interp_at(cl_te_unl, l1)
         te2u = _interp_at(cl_te_unl, l2)
-        # Response, HO02 Table 1 (alpha = ThetaE)
         f = te1u * Ldotl1 * cos2phi12 + te2u * Ldotl2
 
         tt1 = _interp_at(cl_tt_tot, l1)
         ee2 = _interp_at(cl_ee_tot, l2)
 
         if te_filter == 'ho02_exact':
-            # Same response with l1 and l2 exchanged; cos(2 phi_{l2 l1})
-            # = cos(2 phi_{l1 l2}) because cosine is even.
+            # f(l2, l1); cos(2phi) is even under the exchange.
             f_swap = te2u * Ldotl2 * cos2phi12 + te1u * Ldotl1
             ee1 = _interp_at(cl_ee_tot, l1)
             tt2 = _interp_at(cl_tt_tot, l2)
@@ -611,11 +533,7 @@ def compute_n0_te(Ls: jnp.ndarray,
         return acc + contrib, None
 
     total, _ = _scan(scan_fn, jnp.zeros_like(Ls), l1_vals, remat=remat)
-    # Under 'ho02_exact' the Eq. 13 denominator is non-negative by
-    # Cauchy-Schwarz, so `total` is a genuine inverse variance and this
-    # guard is defensive only. Under 'ho02_diag_approx' the denominator
-    # is NOT sign-definite and `total` really can go negative -- see the
-    # te_filter docs above.
+    # `total` can be negative only under 'ho02_diag_approx'.
     return jnp.where(total > 0, 1.0 / total, jnp.inf)
 
 def compute_n0_mv(Ls: jnp.ndarray,
@@ -633,29 +551,23 @@ def compute_n0_mv(Ls: jnp.ndarray,
                   remat: bool = True,
                   n_L_sample: int | None = None,
                   l_batch: int = 1) -> jnp.ndarray:
-    """Minimum-variance combination of all five QE estimators.
+    """Minimum-variance combination of the five QE estimators.
 
-    1/N_0^{MV}(L) = Σ_α 1/N_0^α(L)    (HO02 Eq. 22)
+    1/N_0^{MV}(L) = Σ_α 1/N_0^α(L)    (HO02 Eq. 22, diagonal approximation)
 
-    This is the diagonal approximation: it ignores cross-correlations
-    between estimators. Parity-even {TT, TE, EE} and parity-odd {EB, TB}
-    are exactly uncorrelated; within each sector, cross-correlations are
-    a percent-level correction. For low-noise space experiments, EB
-    dominates the MV and the approximation has negligible impact.
+    Correlations between estimators are ignored. Parity-even {TT, TE, EE} and
+    parity-odd {EB, TB} are uncorrelated; within each group the correlations are a
+    percent-level correction, negligible where EB dominates.
 
-    The five estimators run sequentially in the parent process; each
-    one's per-L sweep dispatches to the module-level ProcessPool that
-    saturates all cores via ``_per_L_map``. This single-level
-    parallelism strategy beats nested cross-estimator+per-L pools
-    (which oversubscribed cores against Apple Accelerate's intrinsic
-    BLAS multi-threading and ran *slower* than sequential in
-    benchmarks). The ``max_workers`` parameter is retained for
-    backward compatibility: ``max_workers=1`` disables the per-L pool
-    for this call (use ``AUGR_DELENS_WORKERS=1`` env var for the same
-    effect process-wide).
+    Args (the rest as in :func:`compute_n0_eb`):
+        backend:     Full-sky only. 'numpy' runs each estimator's L loop on the process
+                     pool; 'jax' is jit- and grad-traceable. Flat-sky is always jnp.
+        max_workers: 1 disables the process pool for this call (``AUGR_DELENS_WORKERS=1``
+                     does so process-wide). Any other value has no effect.
+        remat:       Gradient checkpointing, for the flat-sky and full-sky JAX paths.
+        l_batch:     Full-sky JAX backend only; see :func:`augr.delensing_fullsky_jax._map`.
     """
     if fullsky and backend == "jax":
-        # Differentiable jnp full-sky MV (issue #45 Stage 3). No ProcessPool.
         from augr.delensing_fullsky_jax import compute_n0_mv_fullsky_jax
         return compute_n0_mv_fullsky_jax(
             Ls, spectra, nl_tt, nl_ee, nl_bb, l_min, l_max,
@@ -694,22 +606,15 @@ def _compute_n0_mv_body(Ls, spectra, nl_tt, nl_ee, nl_bb,
 
 
 # -----------------------------------------------------------------------
-# Full-sky N_0 via Wigner 3j coupling
-#
-# The per-L helpers (``_per_L_X``, ``_per_L_lensing_kernel``) are
-# module-level so they're picklable for the spawn-mode ProcessPool used
-# by ``_per_L_map``. Each one is invoked via ``functools.partial``
-# binding the L-independent precomputed arrays. All array args must be
-# numpy (not jnp) for cheap pickle.
+# Full-sky N_0 via Wigner 3j coupling (numpy; per-L workers run on the pool)
 # -----------------------------------------------------------------------
 
 
 def _per_L_eb(L_in, *, l_E_arr, l_E_weight, cl_bb_tot):
-    """N_0^{EB}(L) per-L worker. Returns scalar 1/N_0^{EB}(L)."""
+    """1/N_0^{EB}(L) at one L (scalar)."""
     from augr.wigner import wigner3j_vectorized
     L = int(L_in)
 
-    # Cyclic: (l_B, l_E, L; 2,-2,0) = (l_E, L, l_B; -2, 0, 2)
     l_B_grid, w3j = wigner3j_vectorized(L, l_E_arr, m1=-2, m2=0)
 
     l_E_ll = l_E_arr * (l_E_arr + 1)
@@ -739,19 +644,19 @@ def _compute_n0_eb_fullsky(Ls: jnp.ndarray,
                            l_min: int = 2,
                            l_max: int = 3000,
                            n_L_sample: int | None = None) -> jnp.ndarray:
-    """Full-sky N_0^{EB}(L) using Smith et al. (2012) Eq. 6-7.
+    """Full-sky N_0^{EB}(L), Smith et al. (2012) Eq. 6-7.
 
     [N_0(L)]^{-1} = 1/(2L+1) × sum_{l_E, l_B, odd}
         [C_{l_E}^{EE,unl}]^2 × |f^{EB}(l_B, l_E, L)|^2
         / (C_{l_E}^{EE,tot} × C_{l_B}^{BB,tot})
 
-    where the parity-odd coupling is (Smith Eq. 6-7, odd l_E+l_B+L only):
+    with the parity-odd coupling (l_E+l_B+L odd)
+
     |f^{EB}|^2 = [-l_B(l_B+1)+l_E(l_E+1)+L(L+1)]^2
                  × (2l_B+1)(2l_E+1)(2L+1)/(16π)
                  × (l_B, l_E, L; 2, -2, 0)^2
 
-    Computed via cyclic 3j identity:
-        (l_B, l_E, L; 2, -2, 0) = (l_E, L, l_B; -2, 0, 2)
+    and (l_B, l_E, L; 2, -2, 0) = (l_E, L, l_B; -2, 0, 2) by cyclic symmetry.
     """
     cl_ee_tot = np.asarray(spectra.cl_ee_len + nl_ee)
     cl_bb_tot = np.asarray(spectra.cl_bb_len + nl_bb)
@@ -762,7 +667,6 @@ def _compute_n0_eb_fullsky(Ls: jnp.ndarray,
 
     L_samples = _fullsky_L_samples(Ls_np, n_L_sample)
 
-    # Spectrum weights: C_EE^2 / C_EE_tot (indexed by l_E) -- L-independent.
     ee_unl_sq = cl_ee_unl[l_min:l_max + 1] ** 2
     ee_tot = cl_ee_tot[l_min:l_max + 1]
     safe_ee_tot = np.where(ee_tot > 0, ee_tot, 1.0)
@@ -773,7 +677,6 @@ def _compute_n0_eb_fullsky(Ls: jnp.ndarray,
                 cl_bb_tot=cl_bb_tot),
         L_samples))
 
-    # Interpolate N_0^{-1} to the requested L grid (log-space for smoothness)
     log_n0_inv = np.log(np.maximum(n0_inv_samples, 1e-300))
     n0_inv_interp = np.exp(np.interp(Ls_np, L_samples.astype(float),
                                      log_n0_inv))
@@ -787,16 +690,13 @@ AUTO_N_L_SAMPLE = "auto"
 
 
 def default_n_L_sample(L_max: int) -> int:
-    """Production N_0 L-sample count for ``n_L_sample="auto"``.
+    """Number of log-spaced L samples used by ``n_L_sample="auto"``.
 
-    100 at L_max=1000, 108 at 1500, 125 at 3000, 132 at 4000. The count grows with
-    ``ln(L_max / 20)`` because the log-L interpolation error is set by points per
-    e-fold of L.
-
-    Set by ``scripts/n0_validation/l_sampling_convergence.py``: at these counts the
-    worst case over PICO-like and LiteBIRD-like noise at l_max_qe 1000 and 1500 is
-    4.2e-4 relative on the ``A_lens_eff`` derivative and 4.1e-4 on ``A_lens_eff``
-    itself.
+    100 at L_max=1000, 108 at 1500, 125 at 3000, 132 at 4000: the log-L interpolation
+    error is set by the number of points per e-fold of L. Keeps ``A_lens_eff`` and its
+    noise derivative within 4.2e-4 (relative) of the every-L result for PICO-like and
+    LiteBIRD-like noise at l_max_qe 1000 and 1500
+    (``scripts/n0_validation/l_sampling_convergence.py``).
     """
     return max(100, round(_N_L_PER_EFOLD * math.log(max(int(L_max), 21) / 20.0)))
 
@@ -806,21 +706,18 @@ _N_L_PER_EFOLD = 25.0
 
 def _fullsky_L_samples(Ls_np: np.ndarray,
                        n_L_sample: int | str | None = None) -> np.ndarray:
-    """Generate L sample points for the full-sky N_0 evaluation.
+    """Integer L grid on which the full-sky N_0 is evaluated.
 
-    The full-sky path computes the (l1, l2) sum at these sample L values and
-    log-interpolates ``N_0^{-1}`` onto the requested ``Ls``.
+    ``N_0^{-1}`` is log-interpolated from this grid onto the requested ``Ls``.
 
-    ``n_L_sample=None`` (exact, slow): the requested ``Ls`` are unioned into the
-    sample grid so the interp is a no-op at every requested point, with an internal
-    log-spaced grid filling gaps so intermediate queries still interpolate
-    monotonically. Do not cap the internal grid by ``len(Ls_np)`` -- with sparse
-    ``Ls`` that collapses it and gives ~10-20% interp error at intermediate L.
+    ``n_L_sample=None``: the requested ``Ls`` are included, so the result is exact
+    there. The log-spaced fill must not be capped by ``len(Ls_np)``: with sparse ``Ls``
+    that gives 10-20% interpolation error between them.
 
-    ``n_L_sample=n`` (sampled): every L below 20, where N_0 changes fastest, plus
-    ``n`` log-spaced samples from 20 to ``L_max``, with the requested ``Ls`` *not*
-    unioned in. Same construction :func:`lensing_kernel` uses.
-    ``n_L_sample="auto"`` (:data:`AUTO_N_L_SAMPLE`) takes ``n`` from
+    ``n_L_sample=n`` (int >= 2): every L below 20, where N_0 changes fastest, plus
+    ``n`` log-spaced samples from 20 to ``max(Ls)``.
+
+    ``n_L_sample="auto"`` (:data:`AUTO_N_L_SAMPLE`): ``n`` from
     :func:`default_n_L_sample`.
     """
     L_min = max(2, int(Ls_np.min()))
@@ -847,22 +744,16 @@ def _fullsky_L_samples(Ls_np: np.ndarray,
 
 
 def _fullsky_spin2_coupling(L: int, l_E_arr: np.ndarray):
-    """Full-sky spin-2 lensing coupling |f^{EB}|^2 for fixed L.
-
-    Implements Smith et al. (2012) Eq. 6-7 coupling via cyclic 3j identity:
-        (l_B, l_E, L; 2, -2, 0) = (l_E, L, l_B; -2, 0, 2)
-
-    This allows efficient vectorized computation: recurse on l_B (column)
-    with l_E (row) as the input array.
+    """Full-sky spin-2 lensing coupling |f|^2 at fixed L, Smith et al. (2012) Eq. 6-7.
 
     Args:
-        L:        Fixed lensing multipole.
-        l_E_arr:  Array of l values (rows; E-mode side for EB/TB).
+        L:        Lensing multipole.
+        l_E_arr:  Row multipoles (the E or T leg for EB/TB), shape (n_E,).
 
     Returns (l_B_grid, f_odd_sq, f_even_sq):
-        l_B_grid:      1-D array of l_B values (columns).
-        f_odd_sq[i,j]: Parity-odd |f|^2 at (l_E[i], l_B[j], L). For EB/TB.
-        f_even_sq[i,j]: Parity-even |f|^2.  For EE.
+        l_B_grid:  Column multipoles, shape (n_B,).
+        f_odd_sq, f_even_sq:  |f|^2 at (l_E[i], l_B[j], L), shape (n_E, n_B), non-zero
+            only for l_E+l_B+L odd (EB, TB) and even (EE) respectively.
     """
     from augr.wigner import wigner3j_vectorized
 
@@ -873,15 +764,12 @@ def _fullsky_spin2_coupling(L: int, l_E_arr: np.ndarray):
     l_B_ll = l_B_grid * (l_B_grid + 1)
     L_LL = L * (L + 1)
 
-    # Smith's three-term geometric factor
     geom = -l_B_ll[None, :] + l_E_ll[:, None] + L_LL
 
-    # Prefactor: sqrt[(2l_E+1)(2l_B+1)(2L+1)/(16π)]
     pf = np.sqrt((2 * l_E_arr + 1)[:, None]
                  * (2 * l_B_grid + 1)[None, :]
                  * (2 * L + 1) / (16.0 * np.pi))
 
-    # Parity masks: EB/TB use odd l_E+l_B+L, EE uses even
     parity_sum = (l_E_arr.astype(int)[:, None]
                   + l_B_grid.astype(int)[None, :] + L)
     odd_mask = (parity_sum % 2 == 1).astype(float)
@@ -894,7 +782,7 @@ def _fullsky_spin2_coupling(L: int, l_E_arr: np.ndarray):
 
 
 def _fullsky_inv_spectrum(cl_tot: np.ndarray, l2_grid: np.ndarray) -> np.ndarray:
-    """Safe 1/C_l at l2_grid positions."""
+    """1/C_l at the multipoles ``l2_grid``; 0 where C_l <= 0 or out of range."""
     l2_int = l2_grid.astype(int)
     valid = (l2_int >= 0) & (l2_int < len(cl_tot))
     inv_cl = np.zeros(len(l2_grid))
@@ -904,7 +792,7 @@ def _fullsky_inv_spectrum(cl_tot: np.ndarray, l2_grid: np.ndarray) -> np.ndarray
 
 
 def _per_L_tb(L_in, *, l_E_arr, l1_weight, cl_bb_tot):
-    """N_0^{TB}(L) per-L worker."""
+    """1/N_0^{TB}(L) at one L (scalar)."""
     L = int(L_in)
     l_B_grid, f_odd_sq, _ = _fullsky_spin2_coupling(L, l_E_arr)
     inv_bb = _fullsky_inv_spectrum(cl_bb_tot, l_B_grid)
@@ -914,7 +802,7 @@ def _per_L_tb(L_in, *, l_E_arr, l1_weight, cl_bb_tot):
 
 def _compute_n0_tb_fullsky(Ls, spectra, nl_tt, nl_bb, l_min, l_max,
                            n_L_sample=None):
-    """Full-sky N_0^{TB}: same parity-odd coupling as EB, but C^{TE}/C^{TT} weights."""
+    """Full-sky N_0^{TB}: the EB coupling with C_TE^2 / C_TT weights."""
     cl_tt_tot = np.asarray(spectra.cl_tt_len + nl_tt)
     cl_bb_tot = np.asarray(spectra.cl_bb_len + nl_bb)
     cl_te_unl = np.asarray(spectra.cl_te_unl)
@@ -923,7 +811,6 @@ def _compute_n0_tb_fullsky(Ls, spectra, nl_tt, nl_bb, l_min, l_max,
     l_E_arr = np.arange(l_min, l_max + 1, dtype=float)
     L_samples = _fullsky_L_samples(Ls_np, n_L_sample)
 
-    # L-independent weights
     te_unl_sq = cl_te_unl[l_min:l_max + 1] ** 2
     tt_tot = cl_tt_tot[l_min:l_max + 1]
     safe_tt = np.where(tt_tot > 0, tt_tot, 1.0)
@@ -942,7 +829,7 @@ def _compute_n0_tb_fullsky(Ls, spectra, nl_tt, nl_bb, l_min, l_max,
 
 def _per_L_tt(L_in, *, l1_arr, l1_ll1, tt_l1, inv_tt_l1, cl_tt_unl,
               cl_tt_tot, l_min, l_max):
-    """N_0^{TT}(L) per-L worker."""
+    """1/N_0^{TT}(L) at one L (scalar)."""
     from augr.wigner import wigner3j_000_vectorized
     L = int(L_in)
     L_LL = L * (L + 1)
@@ -970,7 +857,7 @@ def _per_L_tt(L_in, *, l1_arr, l1_ll1, tt_l1, inv_tt_l1, cl_tt_unl,
 
 
 def _compute_n0_tt_fullsky(Ls, spectra, nl_tt, l_min, l_max, n_L_sample=None):
-    """Full-sky N_0^{TT} using vectorized (l1 l2 L; 0 0 0)."""
+    """Full-sky N_0^{TT}, with the (l1 l2 L; 0 0 0) coupling."""
     cl_tt_tot = np.asarray(spectra.cl_tt_len + nl_tt)
     cl_tt_unl = np.asarray(spectra.cl_tt_unl)
 
@@ -997,7 +884,7 @@ def _compute_n0_tt_fullsky(Ls, spectra, nl_tt, l_min, l_max, n_L_sample=None):
 
 def _per_L_ee(L_in, *, l1_arr, l1_ll1, ee_l1, inv_ee_l1, cl_ee_unl,
               cl_ee_tot, l_min):
-    """N_0^{EE}(L) per-L worker."""
+    """1/N_0^{EE}(L) at one L (scalar)."""
     from augr.wigner import wigner3j_vectorized
     L = int(L_in)
     L_LL = L * (L + 1)
@@ -1030,21 +917,18 @@ def _per_L_ee(L_in, *, l1_arr, l1_ll1, ee_l1, inv_ee_l1, cl_ee_unl,
 
 
 def _compute_n0_ee_fullsky(Ls, spectra, nl_ee, l_min, l_max, n_L_sample=None):
-    """Full-sky N_0^{EE} using parity-even spin-2 coupling.
+    """Full-sky N_0^{EE} with parity-even spin-2 coupling.
 
-    Implements Okamoto & Hu 2003 (astro-ph/0301031) Eq. 14 for the EE
-    estimator (Table I, EE row): each leg is the spin-2 building block
+    Okamoto & Hu (2003) Eq. 14 and Table I (EE row)::
+
+        f^EE(l1, l2, L) = C_EE(l1) _2F_{l2 L l1} + C_EE(l2) _2F_{l1 L l2}
 
         _2F_{l_j L l_i} = [L(L+1) + l_i(l_i+1) - l_j(l_j+1)]
                         × sqrt[(2L+1)(2 l_i + 1)(2 l_j + 1)/(16π)]
                         × (l_j L l_i; +2 0 -2)
 
-    so the response is f^EE(l1, l2, L)
-        = C_EE(l1) · _2F_{l2 L l1}  +  C_EE(l2) · _2F_{l1 L l2}.
-
-    The bracket factor is the same for all spins; only the Wigner-3j
-    m-values change between spin-0 and spin-2 (see OkaHu 2003 Eq. 14
-    and `scripts/n0_validation/derivation.md`).
+    The bracket is the same for all spins; only the 3j m-values change. Derivation in
+    ``scripts/n0_validation/derivation.md``.
     """
     cl_ee_tot = np.asarray(spectra.cl_ee_len + nl_ee)
     cl_ee_unl = np.asarray(spectra.cl_ee_unl)
@@ -1074,7 +958,7 @@ def _compute_n0_ee_fullsky(Ls, spectra, nl_ee, l_min, l_max, n_L_sample=None):
 def _per_L_te(L_in, *, l1_arr, l1_ll1, te_l1, tt_l1, te_tot_l1, ee_l1,
               cl_te_unl, cl_te_tot, cl_ee_tot, cl_tt_tot, l_min, l_max,
               te_filter):
-    """N_0^{TE}(L) per-L worker (spin-mixed coupling)."""
+    """1/N_0^{TE}(L) at one L (scalar), with spin-mixed coupling."""
     from augr.wigner import wigner3j_000_vectorized, wigner3j_vectorized
     L = int(L_in)
     L_LL = L * (L + 1)
@@ -1082,11 +966,8 @@ def _per_L_te(L_in, *, l1_arr, l1_ll1, te_l1, tt_l1, te_tot_l1, ee_l1,
     l2_grid, w000 = wigner3j_000_vectorized(
         L, l1_arr, l2_min=l_min, l2_max=l_max,
     )
-    # The spin-2 table is a Schulten-Gordon recursion normalized over the grid
-    # it is handed, so it must see every row's full triangle [|l1-L|, l1+L].
-    # Build it on the covering grid and slice the QE domain [l_min, l_max] out
-    # afterwards; handing it the square grid seeds rows with l1 + L > l_max
-    # off-grid and makes N_0^TE up to ~20x too small at low L.
+    # The recursion is normalized over the grid it is given, so build the table on
+    # every row's full triangle [|l1-L|, l1+L], then slice out [l_min, l_max].
     l2_full, w2F_full = wigner3j_vectorized(
         L, l1_arr, m1=-2, m2=0,
         l2_min_global=0, l2_max_global=int(np.max(l1_arr)) + L,
@@ -1112,7 +993,7 @@ def _per_L_te(L_in, *, l1_arr, l1_ll1, te_l1, tt_l1, te_tot_l1, ee_l1,
                   + l2_grid.astype(int)[None, :] + L)
     even_mask = (parity_sum % 2 == 0).astype(float)
 
-    # Spin-2 leg on l1, spin-0 leg on l2 (OkaHu Table I single projection).
+    # Spin-2 leg on l1, spin-0 leg on l2 (Okamoto & Hu Table I).
     f_2 = te_l1[:, None] * alpha1 * pf * w2F * even_mask
     f_0 = te_l2[None, :] * alpha2 * pf * w000
     f_total = f_2 + f_0
@@ -1121,10 +1002,9 @@ def _per_L_te(L_in, *, l1_arr, l1_ll1, te_l1, tt_l1, te_tot_l1, ee_l1,
     ee_l2[valid] = cl_ee_tot[l2_grid[valid]]
 
     if te_filter == 'ho02_exact':
-        # f(l2, l1): the spin-2 leg moves onto l2. The Wigner arrays are
-        # unchanged -- (l2 L l1; -2 0 2) == (l1 L l2; -2 0 2), because the
-        # column-exchange factor (-1)^(l1+L+l2) and the all-m-sign-flip
-        # factor (-1)^(l1+L+l2) cancel -- so only alpha and C^TE swap legs.
+        # f(l2, l1). (l2 L l1; -2 0 2) == (l1 L l2; -2 0 2), because the
+        # column-exchange and m-sign-flip factors (-1)^(l1+L+l2) cancel, so
+        # only alpha and C^TE swap legs.
         f_swap = (te_l2[None, :] * alpha2 * pf * w2F * even_mask
                   + te_l1[:, None] * alpha1 * pf * w000)
         tt_l2 = np.zeros(len(l2_grid))
@@ -1154,37 +1034,20 @@ def _per_L_te(L_in, *, l1_arr, l1_ll1, te_l1, tt_l1, te_tot_l1, ee_l1,
 
 def _compute_n0_te_fullsky(Ls, spectra, nl_tt, nl_ee, l_min, l_max,
                            te_filter='ho02_exact', n_L_sample=None):
-    """Full-sky N_0^{TE} using OkaHu Table I spin-mixed coupling.
-
-    Implements the spin-mixed response per Okamoto & Hu 2003 Table I::
+    """Full-sky N_0^{TE} with the spin-mixed coupling of Okamoto & Hu (2003) Table I::
 
         f^TE(l1, l2, L) = C^TE(l1) * _2F_{l2 L l1} * eps_TE
                         + C^TE(l2) * _0F_{l1 L l2}
 
-    _2F uses the spin-2 Wigner-3j (l1, L, l2; -2, 0, 2) and _0F the spin-0
-    (0, 0, 0). The spin-2 leg carries the parity-even mask eps_TE (OkaHu Eq. 22);
-    the spin-0 3j vanishes for L+l1+l2 odd by symmetry, so its leg needs no mask.
-    With mixed spins the squared response carries an interference cross term that
-    ``(f_2 + f_0)**2`` captures and pure-spin codes hide via flat-sky
-    phi-integration.
+    _2F uses the 3j (l1, L, l2; -2, 0, 2) and _0F uses (0, 0, 0). eps_TE (Eq. 22)
+    selects l1+l2+L even; the spin-0 3j already vanishes for odd sums. Both legs use
+    the spin-0 form of bracket and prefactor (bracket/2, sqrt[.../(4π)]), whose product
+    equals the spin-2 form's.
 
-    Bracket / prefactor convention: the spin-0 form (alpha = bracket/2,
-    pf = sqrt(...(2L+1)/(4 pi))) is used on BOTH legs; ``pf * alpha`` is identical
-    in the spin-0 and spin-2 conventions of OkaHu Eq. 14, so the only spin
-    dependence enters through the Wigner-3j building block.
-
-    Known residual vs plancklens ``'p_te'``: this is OkaHu's *single-projection*
-    response, while plancklens uses the symmetric ``g_pte + g_pet``, whose variance
-    carries a cross-Wick term this form omits. The structural residual is ~5% across
-    mid-L (10-20% at the C_TE zero-crossings near l~1850), which propagates to
-    <0.1% on N_0^MV and <1% on A_L. ``TestN0TEAgainstPlancklens`` locks the floor at
-    6e-2 in bulk-L. Closing it requires porting ``plancklens.nhl._get_nhl``'s
-    leg-pair Wick logic to harmonic space; deferred.
-
-    Parameters
-    ----------
-    te_filter : {'ho02_exact', 'ho02_diag_approx', 'strict_diagonal'}
-        Filter denominator; see ``compute_n0_te``.
+    This is a single-projection response. The symmetric plancklens ``'p_te'``
+    (``g_pte + g_pet``) has an extra ``2 Cov(pte, pet)`` variance term, so the two
+    differ by ~5% at mid L with matched (``'strict_diagonal'``) filters. N_0^{-1} is
+    interpolated through its absolute value. ``te_filter`` as in :func:`compute_n0_te`.
     """
     if te_filter not in _TE_FILTERS:
         raise ValueError(
@@ -1220,7 +1083,7 @@ def _compute_n0_te_fullsky(Ls, spectra, nl_tt, nl_ee, l_min, l_max,
 
 
 def _per_L_lensing_kernel(L_in, *, l_E_arr, l_E_ll, ee, ls_np, n_l):
-    """Lensing kernel K(:, L) per-L worker. Returns column of length n_l."""
+    """Column K(:, L) of the lensing kernel at one L, shape (n_l,)."""
     from augr.wigner import wigner3j_vectorized
     L = int(L_in)
     K_col = np.zeros(n_l)
@@ -1257,23 +1120,18 @@ def _lensing_kernel_fullsky(ls: jnp.ndarray, Ls: jnp.ndarray,
                             l_max: int = 3000,
                             *,
                             w_ee: jnp.ndarray | None = None) -> jnp.ndarray:
-    """Full-sky lensing kernel K(l, L) using Smith et al. (2012) coupling.
+    """Full-sky lensing kernel K(l, L), Smith et al. (2012) Eq. 6-7; shape (n_l, n_L).
 
-    C_l^{BB,lens} = Σ_L K(l,L) C_L^{φφ}
-
-    K(l_B, L) = 1/(2l_B+1) × Σ_{l_E, odd} C_{l_E}^{EE,unl}
+    K(l_B, L) = 1/(2l_B+1) × Σ_{l_E, odd} C_{l_E}^{EE,unl} [× W_EE(l_E)]
                 × |f^{EB}(l_B, l_E, L)|^2
 
-    where |f^{EB}|^2 is the Smith et al. parity-odd coupling (Eq. 6-7).
-    Computed via cyclic 3j: (l_B, l_E, L; 2,-2,0) = (l_E, L, l_B; -2, 0, 2).
-
-    If w_ee is provided, C_EE is multiplied by W_EE(ℓ_E) inside the sum --
-    needed for the exact Smith+ Eq. 12 residual BB (see residual_cl_bb).
+    with ``l_min <= l_E <= l_max`` and the coupling of :func:`_compute_n0_eb_fullsky`.
+    Evaluated on a log-spaced L grid and log-interpolated onto ``Ls``.
     """
     cl_ee_unl = np.asarray(spectra.cl_ee_unl)
     if w_ee is not None:
         cl_ee_unl = cl_ee_unl * np.asarray(w_ee)
-    ls_np = np.asarray(ls, dtype=float)  # target l_B values
+    ls_np = np.asarray(ls, dtype=float)
     Ls_np = np.asarray(Ls, dtype=float)
     n_l = len(ls_np)
     n_L = len(Ls_np)
@@ -1300,7 +1158,6 @@ def _lensing_kernel_fullsky(ls: jnp.ndarray, Ls: jnp.ndarray,
         L_samples)
     K_samples = np.stack(K_columns, axis=1)  # (n_l, n_L_sample)
 
-    # Interpolate K to the requested L grid (per-l, log-space)
     K = np.zeros((n_l, n_L))
     L_samp_f = L_samples.astype(float)
     for i_l in range(n_l):
@@ -1325,36 +1182,28 @@ def lensing_kernel(ls: jnp.ndarray, Ls: jnp.ndarray,
                    remat: bool = True) -> jnp.ndarray:
     """Lensing kernel K(l, L) such that C_l^{BB,lens} = Σ_L K(l,L) C_L^{φφ}.
 
-    The kernel encodes how lensing power at multipole L generates B-mode
-    power at multipole l, by deflecting the E-mode gradient:
+    First order in the gradient expansion. Flat-sky:
 
-      K(l_B, L) = Σ_{l_E} C_{l_E}^{EE,unl} × |coupling(l_B, l_E, L)|^2
+      K(l, L) = L/(2π)² ∫dψ C_{|l-L|}^{EE,unl} [L·(l-L)]² sin²(2φ_{l-L})
 
-    In flat-sky: the coupling involves (L·(l-L)) sin(2φ) from the spin-2
-    geometry. In full-sky: it uses Smith et al. (2012) Eq. 6-7 Wigner 3j
-    coupling (first-order gradient approximation, ~1% accurate at ℓ ≤ 20,
-    degrades at higher ℓ due to the perturbative expansion).
-
-    The same kernel enters the residual BB calculation after delensing:
-      C_l^{BB,res} = Σ_L K(l,L) × C_L^{φφ} × N_0/(C_φφ + N_0)
+    Full-sky: see :func:`_lensing_kernel_fullsky` (~1% from CAMB at ℓ ≤ 20, worse at
+    higher ℓ).
 
     Args:
-        ls:      1-D array of BB multipoles (output).
-        Ls:      1-D array of lensing multipoles (input).
+        ls:      BB multipoles, shape (n_l,).
+        Ls:      Lensing multipoles, shape (n_L,); consecutive integers for the sum
+                 above to hold.
         spectra: LensingSpectra.
-        l_min:   Minimum ell for internal E-mode sum.
-        l_max:   Maximum ell for internal E-mode sum.
-        n_phi:   GL quadrature nodes (flat-sky only).
-        fullsky: Use Wigner 3j coupling instead of flat-sky.
-        w_ee:    Optional E-mode Wiener filter W_EE(ℓ_E) = C_EE/(C_EE+N_EE),
-                 indexed on the same grid as spectra.cl_ee_unl.  When
-                 provided, the kernel integrand carries an extra factor
-                 W_EE(ℓ_E) on top of C_EE(ℓ_E) -- needed for the exact
-                 Smith+ 2012 Eq. 12 residual BB when the E map is not
-                 signal-dominated (see residual_cl_bb).
+        l_min, l_max:  E-mode multipole range (full-sky only; the flat-sky integral
+                 uses every E mode in ``spectra``).
+        n_phi:   Quadrature nodes (flat-sky only).
+        fullsky: Use the numpy Wigner-3j coupling.
+        w_ee:    Optional factor W_EE(ℓ_E) multiplying C_EE(ℓ_E), on the grid of
+                 spectra.cl_ee_unl; used by :func:`residual_cl_bb`.
+        remat:   Gradient checkpointing, see :func:`_scan` (flat-sky only).
 
     Returns:
-        K: array of shape (n_l, n_L).
+        K, shape (n_l, n_L).
     """
     if fullsky:
         return _lensing_kernel_fullsky(ls, Ls, spectra, l_min, l_max,
@@ -1364,22 +1213,12 @@ def lensing_kernel(ls: jnp.ndarray, Ls: jnp.ndarray,
     cl_ee_unl = spectra.cl_ee_unl
     cl_ee_weighted = cl_ee_unl if w_ee is None else cl_ee_unl * w_ee
 
-    # Flat-sky lensing BB at first order in the gradient expansion:
-    #   C_l^{BB} = ∫ d²L/(2π)² C_L^{φφ} C_{|l-L|}^{EE,unl}
-    #              × [L·(l-L)]² sin²(2φ_{l-L})
-    #
-    # We factor as C_l^{BB} = Σ_L K(l,L) C_L^{φφ} and compute K by GL
-    # quadrature over the azimuthal angle ψ between l and L.
-    # Geometry: l along x-axis, L = L(cos ψ, sin ψ), so
-    #   |l-L| = √(l² + L² - 2lL cos ψ)
+    # Geometry: l along the x-axis, L = L(cos ψ, sin ψ), so
     #   L·(l-L) = lL cos ψ - L²
     #   φ_{l-L} = atan2(-L sin ψ, l - L cos ψ)
 
-    # Scan over L and compute K(l, L) for all l at once
     def compute_K_column(L_val):
-        """Compute K(l, L_val) for all l via φ quadrature."""
-        # For each (l, ψ): compute |l - L|, L·(l-L), sin(2φ_{l-L})
-        # Shapes: ls is (n_l,), phi is (n_phi,)
+        """K(l, L_val) for all l, shape (n_l,)."""
         ls_ = ls[:, None]       # (n_l, 1)
         psi = phi[None, :]      # (1, n_phi)
 
@@ -1387,29 +1226,22 @@ def lensing_kernel(ls: jnp.ndarray, Ls: jnp.ndarray,
         lmL_y = -L_val * jnp.sin(psi)          # (1, n_phi) broadcasts
         lmL_mag = jnp.sqrt(lmL_x**2 + lmL_y**2)
 
-        # L · (l - L)
         LdotlmL = L_val * (ls_ * jnp.cos(psi) - L_val)
 
-        # sin(2φ_{l-L}) where φ_{l-L} = atan2(lmL_y, lmL_x)
         phi_lmL = jnp.arctan2(lmL_y, lmL_x)
         sin2phi = jnp.sin(2.0 * phi_lmL)
 
-        # C_{|l-L|}^{EE,unl} × W_EE(|l-L|) if w_ee was provided
         cl_ee_at_lmL = _interp_at(cl_ee_weighted, lmL_mag)
 
-        # Integrand: C_EE [× W_EE] × (L·(l-L))² × sin²(2φ) × L / (2π)²
         integrand = cl_ee_at_lmL * LdotlmL**2 * sin2phi**2
 
-        # Integrate over ψ with GL weights, factor of L/(2π)²
         K_col = jnp.sum(integrand * w_phi[None, :], axis=1) * L_val / (2 * jnp.pi)**2
-        return K_col  # shape (n_l,)
+        return K_col
 
-    # Scan over L values
     def scan_K(_, L_val):
         return None, compute_K_column(L_val)
 
     _, K_columns = _scan(scan_K, None, Ls, remat=remat)
-    # K_columns shape: (n_L, n_l) -> transpose to (n_l, n_L)
     return K_columns.T
 
 
@@ -1427,40 +1259,30 @@ def residual_cl_bb(ls: jnp.ndarray, Ls: jnp.ndarray,
                    l_batch: int = 1) -> jnp.ndarray:
     """Residual lensing BB after QE delensing (Smith et al. 2012, Eq. 12).
 
-    The full Smith+ 2012 formula is
-        C_l^{BB,res} ∝ ∫ [1 - W_EE(ℓ_E) W_φφ(L)] C_EE(ℓ_E) C_φφ(L) × (kernel)
-    with W_EE(ℓ) = C_EE / (C_EE + N_EE) and W_φφ(L) = C_φφ / (C_φφ + N_0),
-    i.e. the lensed BB minus the power of the delensing template:
-        C_l^{BB,res} = C_l^{BB,len} - K_WEE @ [C_φφ W_φφ]
-    where K_WEE is the first-order lensing kernel with an extra W_EE(ℓ_E)
-    factor inside the C_EE integrand. The lensed BB is CAMB's
-    (``spectra.cl_bb_len``), not the kernel's first-order ``K @ C_φφ``:
-    the kernel only spans ℓ_E <= l_max and L <= max(Ls), and lensing B
-    power sourced above that range cannot be removed but is still there
-    (``K @ C_φφ`` falls short of CAMB by 3.5% at l_max = max(Ls) = 1500,
-    0.7% at 3000). With no reconstruction (N_0 -> inf) the residual is
-    exactly CAMB's lensed BB.
+    The lensed BB minus the power of the delensing template:
 
-    When nl_ee is None we use the W_EE=1 simplification (K_WEE -> K)
-        C_l^{BB,res} = C_l^{BB,len} - K @ [C_φφ W_φφ]
-    which is fine for space missions (C_EE/N_EE ~ 10²-10³ at the
-    lensing peak) but optimistic for ground experiments.
+        C_l^{BB,res} = C_l^{BB,len} - K_WEE @ [C_φφ W_φφ]
+        W_φφ(L) = C_φφ / (C_φφ + N_0),   W_EE(ℓ) = C_EE / (C_EE + N_EE)
+
+    where K_WEE is :func:`lensing_kernel` with the factor W_EE(ℓ_E). The lensed BB is
+    ``spectra.cl_bb_len``, not ``K @ C_φφ``: B power sourced above the kernel's ℓ_E and
+    L ranges cannot be removed but is still present. As N_0 -> inf the residual is
+    exactly the lensed BB.
 
     Args:
-        ls:      BB multipoles to compute residual at.
-        Ls:      Lensing multipoles for the kernel sum.
+        ls:      BB multipoles, shape (n_l,).
+        Ls:      Lensing multipoles, shape (n_L,).
         spectra: LensingSpectra.
-        n0_mv:   MV reconstruction noise N_0(L), same length as Ls.
-        l_min, l_max, n_phi: passed to lensing_kernel().
-        nl_ee:   EE noise spectrum on the same ℓ grid as spectra.cl_ee_unl.
-                 If provided, the exact Eq. 12 form is used; if None, the
-                 W_EE=1 approximation.
+        n0_mv:   MV reconstruction noise N_0(L), shape (n_L,).
+        l_min, l_max, n_phi, remat: passed to :func:`lensing_kernel`.
+        nl_ee:   EE noise [μK²] on the grid of spectra.cl_ee_unl. None sets W_EE = 1,
+                 which is optimistic unless C_EE >> N_EE at the lensing peak.
+        backend, l_batch: as in :func:`compute_n0_mv`.
 
     Returns:
-        C_l^{BB,res} at each l in ls.
+        C_l^{BB,res} [μK²], shape (n_l,).
     """
     if fullsky and backend == "jax":
-        # Differentiable jnp full-sky residual (issue #45 Stage 3).
         from augr.delensing_fullsky_jax import residual_cl_bb_fullsky_jax
         return residual_cl_bb_fullsky_jax(
             ls, Ls, spectra, n0_mv, l_min, l_max, nl_ee=nl_ee,
@@ -1474,7 +1296,6 @@ def residual_cl_bb(ls: jnp.ndarray, Ls: jnp.ndarray,
 
     w_ee = None
     if nl_ee is not None:
-        # Exact Smith+ 2012 Eq. 12: the template kernel carries W_EE(ℓ_E).
         cl_ee = spectra.cl_ee_unl
         w_ee = cl_ee / (cl_ee + jnp.asarray(nl_ee))
     K_tmpl = lensing_kernel(ls, Ls, spectra, l_min, l_max, n_phi,
@@ -1491,12 +1312,12 @@ class DelensedSpectra:
     """Output of the iterative delensing procedure.
 
     Attributes:
-        ls:         BB multipoles at which residual is computed.
-        cl_bb_res:  Residual lensing BB, shape (n_l,) [μK²].
-        n0_mv:      MV reconstruction noise at final iteration, shape (n_L,).
+        ls:         BB multipoles of the residual, shape (n_l,).
+        cl_bb_res:  Residual lensing BB [μK²], shape (n_l,).
+        n0_mv:      MV reconstruction noise at the final iteration, shape (n_L,).
         Ls:         Lensing multipoles, shape (n_L,).
         n_iter:     Number of iterations performed.
-        A_lens_eff: Effective A_lens = sum(cl_bb_res) / sum(cl_bb_lens) at ls.
+        A_lens_eff: sum(cl_bb_res) / sum(cl_bb_lens) over ls (unweighted).
     """
     ls: jnp.ndarray
     cl_bb_res: jnp.ndarray
@@ -1506,7 +1327,7 @@ class DelensedSpectra:
     A_lens_eff: float
 
 
-#: BB multipoles the delensing iteration solves the residual on (log-spaced).
+#: Number of log-spaced BB multipoles on which the iteration solves the residual.
 _N_FILTER_LS = 80
 
 
@@ -1532,37 +1353,27 @@ def _delens_core(spectra: LensingSpectra,
                  n_L_sample: int | str | None = AUTO_N_L_SAMPLE,
                  l_batch: int = 1
                  ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
-    """Pure iterative-delensing core -- no host-side casts or I/O.
+    """Iterative delensing in jnp, with no host-side casts or I/O.
 
-    Runs the Smith+ 2012 self-consistent QE-delensing iteration and returns
-    jnp arrays only.  In the flat-sky path (fullsky=False) every operation is
-    lax.scan + jnp, so the whole computation is a single jax.jit / jax.grad
-    trace in the noise spectra (nl_tt, nl_ee, nl_bb).  The public
-    iterate_delensing wraps this and adds the host-side DelensedSpectra
-    packaging plus optional verbose printing.  fullsky=True still runs
-    (eagerly) but hits the numpy Wigner island and is neither jit- nor
-    grad-able (Stage 3 territory).
+    Jit- and grad-traceable in the noise spectra for flat-sky and for full-sky with
+    ``backend="jax"``; full-sky with ``backend="numpy"`` runs eagerly only. ``spectra``
+    is a compile-time constant: close over it when jitting. ``Ls`` must be concrete.
 
-    The BB in the EB/TB filters is delensed at every multipole the filters use, on
-    the grid of :func:`_filter_ls`; ``ls`` only sets where the final residual is
-    returned, so the result at a multipole does not depend on which others are
-    requested. Most of the EB reconstruction noise comes from lensing B at ell of
-    several hundred and above, so the filters must not be limited to the
-    multipoles of the r fit. The filters' B reaches l_max_qe in flat sky, and
-    l_max_qe + max(Ls) in full sky, where only the E or T leg is cut at l_max_qe.
-
-    spectra is treated as a compile-time constant (the fiducial CMB spectra
-    don't vary across designs); close over it when jitting.
+    The BB in the EB/TB filters is delensed at every multipole the filters use, on the
+    grid of :func:`_filter_ls`, which reaches l_max_qe in flat-sky and
+    l_max_qe + max(Ls) in full-sky (only the E or T leg is cut there). ``ls`` only sets
+    where the final residual is returned. Most of the EB reconstruction noise comes from
+    lensing B at ell of several hundred and above, so the filters must not be limited
+    to ``ls``.
 
     Returns:
-        (cl_bb_res, n0_mv, A_lens_eff, a_lens_history) -- all jnp.  cl_bb_res
-        is at ls; n0_mv at Ls; A_lens_eff is a scalar; a_lens_history has
-        shape (n_iter,), its entries before the last interpolated to ls.
+        (cl_bb_res, n0_mv, A_lens_eff, a_lens_history): at ls, at Ls, a scalar, and the
+        A_lens_eff of each iteration, shape (n_iter,). History entries before the last
+        use the residual interpolated to ls.
     """
     cl_bb_lens_at_ls = _interp_at(spectra.cl_bb_len, ls)
 
-    # The iteration updates the BB spectrum used in the EB/TB filter
-    # denominators.  Start with the full lensed BB.
+    # BB in the EB/TB filter denominators; starts at the full lensed BB.
     cl_bb_current = spectra.cl_bb_len
     cl_bb_res = jnp.zeros_like(ls)
     n0 = jnp.zeros_like(Ls)
@@ -1573,20 +1384,16 @@ def _delens_core(spectra: LensingSpectra,
 
     for iteration in range(n_iter):
         last = iteration == n_iter - 1
-        # Total BB in the filters is cl_bb_current + nl_bb, but the estimator
-        # functions add spectra.cl_bb_len + nl_bb; pass an effective noise
-        # that makes the total come out right:
-        # nl_bb_eff = cl_bb_current + nl_bb - spectra.cl_bb_len
+        # The estimators add spectra.cl_bb_len to the noise they are given; this
+        # effective noise makes their total cl_bb_current + nl_bb.
         nl_bb_eff = cl_bb_current - spectra.cl_bb_len + nl_bb
 
-        # MV N_0 with the current BB in the EB/TB filters.
         n0 = compute_n0_mv(Ls, spectra, nl_tt, nl_ee, nl_bb_eff,
                            l_min_qe, l_max_qe, n_phi, fullsky=fullsky,
                            backend=backend, remat=remat,
                            n_L_sample=n_L_sample, l_batch=l_batch)
 
-        # Residual BB (exact Smith+ Eq. 12 with the W_EE Wiener filter): for the
-        # next iteration's filters, or at the requested ls after the last one.
+        # For the next iteration's filters, or at the requested ls after the last.
         res = residual_cl_bb(ls if last else filter_ls, Ls, spectra, n0,
                              l_min_qe, l_max_qe, n_phi,
                              fullsky=fullsky, nl_ee=nl_ee,
@@ -1603,7 +1410,6 @@ def _delens_core(spectra: LensingSpectra,
         a_lens_hist.append(jnp.sum(jnp.interp(ls, filter_ls, ratio) * cl_bb_lens_at_ls)
                            / jnp.sum(cl_bb_lens_at_ls))
 
-    # Final effective A_lens (kept as a jnp scalar; the public wrapper casts).
     A_lens_eff = jnp.sum(cl_bb_res) / jnp.sum(cl_bb_lens_at_ls)
     return cl_bb_res, n0, A_lens_eff, jnp.stack(a_lens_hist)
 
@@ -1623,40 +1429,22 @@ def delens_residual_bb(spectra: LensingSpectra,
                        n_L_sample: int | str | None = AUTO_N_L_SAMPLE,
                        l_batch: int = 1,
                        fullsky: bool = True) -> jnp.ndarray:
-    """Differentiable residual lensing BB from iterative QE delensing.
+    """Residual lensing BB from iterative QE delensing, differentiable in the noise.
 
-    Pure-jnp entry point for the residual C_l^{BB} the design forward needs:
-    jax.jit / jax.grad-traceable in the noise spectra (nl_tt, nl_ee, nl_bb)
-    (close over spectra and the integer knobs, which are compile-time
-    constants).  Equivalent to ``iterate_delensing(..., backend="jax")
-    .cl_bb_res`` without the host-side dataclass packaging.  Returns
-    C_l^{BB,res} at ls.
+    jax.jit- and jax.grad-traceable in (nl_tt, nl_ee, nl_bb). Every other argument is a
+    compile-time constant: close over it, or keep it a Python value. Returns
+    C_l^{BB,res} [μK²] at ``ls`` (default 2..300).
 
-    ``fullsky=True`` (default) runs the full-sky Wigner-3j drivers on the JAX
-    backend, gradient-checkpointed per L when ``remat``, with ``n_L_sample``
-    selecting the N_0 L-sample grid (see :func:`_fullsky_L_samples`);
-    ``fullsky=False`` is the flat-sky Gauss-Legendre QE. Full-sky is both the
-    exact geometry at low L and the parallel path -- its per-L bodies are fused
-    kernels, where the flat-sky ``_scan`` over l1 is serial. Note
-    :func:`iterate_delensing` keeps its own flat-sky / numpy defaults.
+    Arguments as in :func:`iterate_delensing`, with these differences: the full-sky path
+    always uses the JAX backend, and ``fullsky`` defaults to True. Full-sky is exact at
+    low L and its L loop parallelises; the flat-sky scan over l1 is serial.
 
-    ``remat`` (default True) gradient-checkpoints the QE scan bodies, which is
-    what keeps a ``jax.grad`` through this function from allocating
-    ``O(l_max_qe**2 * n_phi)`` of reverse-mode tape -- ~90 GB at
-    ``l_max_qe=1000`` without it, and an OOM at 1500. Forward values are
-    bit-identical either way; only the gradient's runtime (~2x) and memory
-    (~200-500x less) change. See :func:`_scan`. Flat-sky only.
-
-    ``remat`` is read at trace time, so it must be a Python ``bool``, not a
-    traced value -- do not pass it through ``jax.jit``'s traced arguments.
-    The same applies to ``l_batch`` (full-sky only), which vmaps that many
-    L values into each step of the per-L map -- a wall-clock knob for
-    many-core nodes, forward bit-identical at every measured shape.
+    ``remat=True`` keeps reverse-mode memory small; without it the tape grows as
+    ``l_max_qe**2 * n_phi`` (~90 GB at l_max_qe=1000, flat-sky). See :func:`_scan`.
     """
     if ls is None:
         ls = jnp.arange(2, 301, dtype=float)
-    # numpy on purpose: the full-sky drivers size their L-sample grid from
-    # it at trace time, so it must stay concrete under an outer jax.jit.
+    # numpy, so that Ls stays concrete under jit: it sizes the full-sky L grid.
     Ls = np.arange(2, L_max + 1, dtype=float)
     cl_bb_res, _n0, _a, _hist = _delens_core(
         spectra, nl_tt, nl_ee, nl_bb, ls, Ls,
@@ -1682,55 +1470,41 @@ def iterate_delensing(spectra: LensingSpectra,
                       remat: bool = True,
                       n_L_sample: int | str | None = AUTO_N_L_SAMPLE,
                       l_batch: int = 1) -> DelensedSpectra:
-    """Iterative QE delensing: compute residual lensing BB self-consistently.
+    """Iterative QE delensing: self-consistent residual lensing BB.
 
-    Lensed B-mode power acts as noise for the EB lens reconstruction (Smith et al.
-    2012 sec. 3.1), so the reduced BB from one round of delensing can be fed back
-    into the QE for a better phi estimate. Converges in 3-5 iterations for typical
-    space experiments.
+    Lensing B modes act as noise for the EB reconstruction (Smith et al. 2012 Sec. 3.1),
+    so each round's residual BB replaces the lensed BB in the next round's filters, as
+    in CLASS_delens (Trendafilova, Hotinli & Meyers 2024):
+      1. Start from C_l^{BB,tot} = C_l^{BB,lensed} + N_l^{BB}.
+      2. Compute the MV N_0(L) with the current C_l^{BB,tot} in the EB/TB filters.
+      3. Compute C_l^{BB,res} (:func:`residual_cl_bb`, with W_EE).
+      4. Set C_l^{BB,tot} = C_l^{BB,res} + N_l^{BB} and repeat from 2.
 
-    Procedure (CLASS_delens-inspired, Trendafilova, Hotinli & Meyers 2024):
-      1. Start with C_l^{BB,tot} = C_l^{BB,lensed} + N_l^{BB}
-      2. Compute MV N_0(L) using current C_l^{BB,tot} in EB/TB filters
-      3. Compute residual C_l^{BB,res} via lensing kernel x Wiener filter
-      4. Update C_l^{BB,tot} = C_l^{BB,res} + N_l^{BB}
-      5. Repeat until converged
-
-    Response functions always use **unlensed** spectra; only the filter denominators
-    change between iterations, which is what makes the iteration converge rather
-    than diverge.
-
-    Each iteration builds two lensing kernels -- the standard K and the W_EE-weighted
-    K_WEE for the exact Smith+ 2012 Eq. 12 residual -- so it costs ~2x the W_EE=1
-    version.
+    Responses always use unlensed spectra; only the filter denominators change.
 
     Args:
-        spectra:    LensingSpectra with unlensed/lensed CMB and C_L^{phi phi}.
-        nl_tt:      Combined TT noise, indexed by ell.
-        nl_ee:      Combined EE noise, indexed by ell.
-        nl_bb:      Combined BB noise, indexed by ell.
-        ls:         BB multipoles for output (default: 2..300). The iteration itself
-                    always delenses every BB multipole its filters use.
+        spectra:    LensingSpectra.
+        nl_tt, nl_ee, nl_bb:  Combined noise spectra [μK²], beam-deconvolved, indexed
+                    by ell, with the same length as spectra.ells.
+        ls:         BB multipoles for output (default: 2..300). The filters are
+                    delensed at every multipole they use, whatever ``ls`` is.
         L_max:      Maximum lensing multipole for reconstruction.
-        l_min_qe:   Minimum ell for QE integrals.
-        l_max_qe:   Maximum ell for QE integrals.
-        n_phi:      GL quadrature nodes (flat-sky only).
+        l_min_qe, l_max_qe:  Multipole range of the QE integrals.
+        n_phi:      Quadrature nodes (flat-sky only).
         n_iter:     Number of iterations (3-5 typically sufficient).
         verbose:    Print A_lens_eff at each iteration.
         fullsky:    Use full-sky Wigner 3j coupling.
-        backend:    'numpy' (default) or 'jax'; consulted only when fullsky=True.
-                    'numpy' uses the ProcessPool Wigner drivers; 'jax' uses the
-                    differentiable pure-jnp drivers in
-                    ``augr.delensing_fullsky_jax``, making the whole full-sky solve
-                    jit/grad-traceable in the noise spectra. The flat-sky path is
-                    jnp regardless.
-        n_L_sample: Full-sky only. ``"auto"`` (default) evaluates the five N_0
-                    estimators at every L < 20 plus :func:`default_n_L_sample`
-                    log-spaced samples and log-interpolates ``N_0^{-1}``; an int
-                    sets that count; ``None`` evaluates every requested L.
-        l_batch:    Full-sky JAX backend only. L values vmapped into each step of
-                    the per-L map; trace-time constant, like ``remat``. See
-                    :func:`augr.delensing_fullsky_jax._map`.
+        backend:    Full-sky only. 'numpy' (default) uses the process-pool drivers;
+                    'jax' the jit- and grad-traceable ones in
+                    ``augr.delensing_fullsky_jax``. Flat-sky is always jnp.
+        remat:      Gradient checkpointing, for the flat-sky and full-sky JAX paths.
+                    Python bool, read at trace time.
+        n_L_sample: Full-sky only. ``"auto"`` (default) evaluates N_0 at every L < 20
+                    plus :func:`default_n_L_sample` log-spaced samples and
+                    log-interpolates ``N_0^{-1}``; an int sets that count; ``None``
+                    evaluates every L.
+        l_batch:    Full-sky JAX backend only. L values vmapped into each step of the
+                    L loop; Python int. See :func:`augr.delensing_fullsky_jax._map`.
 
     Returns:
         DelensedSpectra with residual BB, final N_0, and effective A_lens.
@@ -1738,8 +1512,7 @@ def iterate_delensing(spectra: LensingSpectra,
     if ls is None:
         ls = jnp.arange(2, 301, dtype=float)
 
-    # numpy on purpose: the full-sky drivers size their L-sample grid from
-    # it at trace time, so it must stay concrete under an outer jax.jit.
+    # numpy, so that Ls stays concrete under jit: it sizes the full-sky L grid.
     Ls = np.arange(2, L_max + 1, dtype=float)
 
     cl_bb_res, n0, A_lens_eff, a_lens_hist = _delens_core(

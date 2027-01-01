@@ -1,16 +1,8 @@
-"""Inference-layer Protocols + the :class:`BinnedSpectra` carrier.
+"""Protocols of the likelihood layer and the :class:`BinnedSpectra` carrier.
 
-equinox enters augr **here, and (for now) only here**: :class:`BinnedSpectra`
-is an ``eqx.Module`` so its ``cl`` array is a differentiable pytree leaf while
-the :class:`~augr.likelihood.ordering.SpectrumLayout` descriptor rides along as
-static metadata. The existing frozen-dataclass config types (``Instrument``,
-``Channel``, ``TelescopeDesign``, ``CMBSpectra``) are unchanged — they remain
-hashable static config; ``eqx.Module`` is reserved for structured *traced* state.
-
-The three Protocols are structural (duck-typed), mirroring
-``augr.foregrounds``'s pluggable-model pattern: anything with the right methods
-qualifies. They never name augr- or bk-jax-internal classes, so both augr's
-Knox/Fisher path and (later) bk-jax's BPCM path are first-class consumers.
+The Protocols are structural: any object with the right methods qualifies. Traced state is held in
+``eqx.Module`` classes, whose arrays are differentiable pytree leaves; static configuration stays
+in frozen dataclasses.
 """
 
 from __future__ import annotations
@@ -24,22 +16,17 @@ from augr.likelihood.ordering import SpectrumLayout, spectra_to_matrices
 
 
 class BinnedSpectra(eqx.Module):
-    """Binned cross-spectra plus the layout needed to interpret them.
+    """Binned cross-spectra with the layout needed to interpret them.
 
-    One carrier, two views: :meth:`as_vector` (flat ``(n_data,)``, what the
-    Gaussian/Knox likelihood wants) and :meth:`as_bin_matrices` (per-bin
-    symmetric ``(n_field, n_field, n_bins)``, what Hamimeche-Lewis wants), both
-    derived from the same static ``layout``.
-
-    ``cl`` is the traced leaf (flows through ``jax.grad`` / ``jit``); ``layout``
-    is static metadata.
+    ``cl`` is the flat ``(n_data,)`` vector, spectrum slowest and bin fastest, and is the traced
+    leaf. ``layout`` is static.
     """
 
     cl: jax.Array
     layout: SpectrumLayout = eqx.field(static=True)
 
     def as_vector(self) -> jax.Array:
-        """Flat data vector ``(n_data,)``, ``spec``-slowest / ``bin``-fastest."""
+        """Flat data vector ``(n_data,)``."""
         return self.cl
 
     def as_bin_matrices(self) -> jax.Array:
@@ -49,7 +36,7 @@ class BinnedSpectra(eqx.Module):
 
 @runtime_checkable
 class SpectrumModel(Protocol):
-    """params → predicted :class:`BinnedSpectra`. The forward model."""
+    """Forward model: full constrained parameter vector to predicted :class:`BinnedSpectra`."""
 
     @property
     def parameter_names(self) -> list[str]: ...
@@ -59,10 +46,9 @@ class SpectrumModel(Protocol):
 
 @runtime_checkable
 class Likelihood(Protocol):
-    """predicted :class:`BinnedSpectra` → scalar log-likelihood.
+    """Predicted :class:`BinnedSpectra` to scalar log-likelihood.
 
-    Implementations own the data + covariance/prep (built once at the
-    fiducial); only the prediction varies per call.
+    Implementations hold the data and covariance; only the prediction varies per call.
     """
 
     def log_prob(self, prediction: BinnedSpectra) -> jax.Array: ...
@@ -70,24 +56,15 @@ class Likelihood(Protocol):
 
 @runtime_checkable
 class Prior(Protocol):
-    """constrained free-parameter vector → scalar log-prior density.
-
-    Injected into :func:`augr.likelihood.posterior.make_log_posterior` so the
-    sampler is agnostic to where the prior comes from (augr's
-    :class:`~augr.likelihood.prior.GaussianPrior`, or a future bk-jax prior).
-    """
+    """Constrained free-parameter vector ``(n_free,)`` to scalar log-prior density."""
 
     def log_prob(self, free_params: jax.Array) -> jax.Array: ...
 
 
 class SignalSpectrumModel:
-    """Adapter wrapping an augr ``SignalModel`` as a :class:`SpectrumModel`.
+    """Wrap a ``SignalModel`` as a :class:`SpectrumModel`.
 
-    Kept in the likelihood layer (not as a ``SignalModel`` method) so the
-    dependency direction stays one-way: the likelihood layer depends on
-    ``SignalModel``, never the reverse. Duck-typed — any object exposing
-    ``freq_pairs``, ``n_bins``, ``parameter_names`` and ``data_vector(params)``
-    works, so the same wrapper serves a future bk-jax model.
+    Needs only ``freq_pairs``, ``n_bins``, ``parameter_names`` and ``data_vector(params)``.
     """
 
     def __init__(self, signal_model) -> None:
@@ -96,11 +73,14 @@ class SignalSpectrumModel:
 
     @property
     def parameter_names(self) -> list[str]:
+        """Names and order of the full parameter vector."""
         return self._signal.parameter_names
 
     @property
     def layout(self) -> SpectrumLayout:
+        """The :class:`SpectrumLayout` of the predictions."""
         return self._layout
 
     def predict(self, params: jax.Array) -> BinnedSpectra:
+        """Binned spectra at the full parameter vector ``params``."""
         return BinnedSpectra(cl=self._signal.data_vector(params), layout=self._layout)

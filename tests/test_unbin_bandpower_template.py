@@ -1,10 +1,8 @@
-"""Un-binning a natively binned template, and the guard against not doing it.
+"""Un-binning a bandpower template, and the warning when it is skipped.
 
-The bug this closes: a component-separation residual template arrives as one
-number per bandpower bin, and handing its bin CENTRES to a consumer that
-interpolates silently reinterprets it as a function sampled on an ell grid.
-With a wide reionization bin followed by narrow ones, linear interpolation
-across the resulting cliff overshoots the next bin by an order of magnitude.
+A residual template given as one number per bin is piecewise constant.
+Interpolating it between bin centres overshoots a narrow bin that follows a wide
+reionization bin by an order of magnitude.
 """
 from __future__ import annotations
 
@@ -14,7 +12,7 @@ import pytest
 from augr.bandpower_windows import unbin_bandpower_template
 from augr.foregrounds import ResidualTemplateForegroundModel
 
-# A CMB-analysis binning: one wide reionization bin, then delta_ell = 20.
+# One wide reionization bin, then delta_ell = 20.
 BIN_LO = np.array([2, *range(30, 250, 20)])
 BIN_HI = np.array([29, *range(49, 269, 20)])
 ELLS = np.arange(257, dtype=float)
@@ -27,7 +25,7 @@ def _steep_template():
 
 
 def test_roundtrip_through_tophat_is_exact():
-    """THE defining property: re-binning the un-binned template returns it."""
+    """Top-hat re-binning of the un-binned template returns it (rtol 1e-12)."""
     cl_b = _steep_template()
     cl_ell = unbin_bandpower_template(cl_b, BIN_LO, BIN_HI, ELLS)
     for value, lo, hi in zip(cl_b, BIN_LO, BIN_HI, strict=True):
@@ -36,11 +34,10 @@ def test_roundtrip_through_tophat_is_exact():
 
 
 def test_interpolating_bin_centres_overshoots_the_narrow_bin():
-    """The bug itself, pinned: centres + interp vs the correct un-binning.
+    """Interpolating bin centres overshoots the bin after the wide one by > 5x.
 
-    Re-binned through a top-hat, the interpolated version overshoots the bin
-    after the wide one by ~10x while its neighbours come out low. If this test
-    ever goes quiet, the failure mode has changed and the guard needs revisiting.
+    The bins on either side come out low. This is the error the warning in
+    ResidualTemplateForegroundModel guards against.
     """
     cl_b = _steep_template()
     centres = 0.5 * (BIN_LO + BIN_HI)
@@ -66,8 +63,7 @@ def test_ends_extend_by_nearest_neighbour():
 
 
 def test_constant_template_is_constant_everywhere():
-    """A controlled-input check that is NOT measure-zero on its own, so it is
-    paired with the steep cases above."""
+    """A constant template un-bins to the same constant at every ell."""
     cl_b = np.full(len(BIN_LO), 3.0)
     out = unbin_bandpower_template(cl_b, BIN_LO, BIN_HI, ELLS)
     assert np.allclose(out, 3.0)
@@ -110,7 +106,7 @@ def test_from_bandpowers_does_not_warn():
 
 
 def test_passing_bin_centres_warns():
-    """The guard fires on exactly the mistake that caused the bug."""
+    """Steep bandpowers given at their bin centres raise a UserWarning."""
     cl_b = _steep_template()
     centres = 0.5 * (BIN_LO + BIN_HI)
     with pytest.warns(UserWarning, match="looks like BANDPOWERS"):
@@ -118,7 +114,7 @@ def test_passing_bin_centres_warns():
 
 
 def test_smooth_template_on_a_coarse_grid_does_not_warn():
-    """Guard must not cry wolf: coarse sampling alone is fine."""
+    """Coarse sampling of a smooth template does not warn."""
     ells = np.arange(2, 300, 25, dtype=float)
     smooth = 1e-8 * (ells / 80.0) ** -0.4
     with warnings_as_errors():
@@ -126,7 +122,7 @@ def test_smooth_template_on_a_coarse_grid_does_not_warn():
 
 
 def test_noisy_unit_grid_template_does_not_warn():
-    """A big jump on a UNIT grid is not the bandpower signature."""
+    """Large jumps between adjacent ells on a unit grid do not warn."""
     rng = np.random.default_rng(0)
     ells = np.arange(2, 200, dtype=float)
     noisy = 1e-8 * rng.lognormal(sigma=1.5, size=ells.size)

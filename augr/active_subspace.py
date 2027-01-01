@@ -1,40 +1,18 @@
-"""active_subspace.py -- Constantine active subspaces over instrument design knobs.
+"""Active subspaces over instrument design parameters (Constantine 2015).
 
-Given a scalar design objective ``f(xi)`` (e.g. ``sigma(r)`` or the Gaussian EIG through the
-differentiable map-based forecast) and its gradient w.r.t. the design vector ``xi``, the
-**active subspace** (Constantine 2015) is the dominant eigenspace of
+For an objective ``f(z)`` such as sigma(r), the active subspace is the dominant eigenspace
+of ``C = E_z[ grad f grad f^T ]`` over a sample of designs. A gap in its eigenvalues marks
+the effective dimension; the leading eigenvectors are the parameter combinations that
+change ``f`` most.
 
-    ``C = E_xi[ grad f(xi) grad f(xi)^T ]``
+Design parameters differ in units and scale, so ``C`` is formed in a dimensionless
+coordinate, by default ``z = log(xi / xi_fid)`` (:class:`DesignSpec`). When ``f`` is a
+Monte-Carlo estimate, gradient noise enters ``C`` quadratically and raises every
+eigenvalue; :func:`collect_gradients` averages over independent ensembles first. Measure
+the scatter with ``scripts/mapbased_grad_characterization.py``.
 
-evaluated over a sample of designs. Its eigenvalues are an *energy spectrum* -- a sharp gap
-after the first few says the design problem is effectively low-dimensional -- and the leading
-eigenvectors are interpretable **design directions** (which combinations of knobs move the QoI
-most). This module is the cheap, low-dimensional half of the HL-EIG capstone: the subspace is
-built from the cheap, validated Gaussian-EIG / ``sigma(r)`` gradient (see
-:func:`augr.optimize_mapbased.sigma_r_from_noise_design`, :func:`augr.eig.design_objective`),
-and the expensive non-Gaussian HL-EIG (:func:`augr.eig.hl_eig_from_external_cov`) is then
-*evaluated* only along the 1--3 surviving directions. The driver that composes them is
-study-specific (it fixes a band set, aperture and budget) and so lives outside this
-package, alongside the study it belongs to.
-
-**Standardization.** Design knobs are heterogeneous in scale (n_det ~ 100s, NET ~ 10s,
-beam_fwhm ~ arcmin, mission_years ~ few), so ``C`` must be formed in a dimensionless space or
-it is dominated by units. :class:`DesignSpec` provides a log-scale (multiplicative) standard
-coordinate ``z = log(xi / xi_fid)`` -- dimensionless, O(1) across knobs, keeps every sampled
-design physically positive, and (via the chain rule through ``unstandardize``) makes
-``jax.grad`` of ``loss(design_pytree(z), ctx)`` return the gradient already in ``z``-space.
-Build the objective on ``z`` with :func:`augr.design_opt.build_design_objectives`, then feed
-its value-and-grad to :func:`collect_gradients`.
-
-**MC noise.** When the objective routes through the cut-sky MC forward the gradient carries
-sample-covariance noise; un-averaged, that noise enters ``C`` quadratically and inflates the
-diagonal (fake high dimensionality). :func:`collect_gradients` averages the gradient over
-``n_crn`` disjoint CRN ensembles per design before forming ``C``; pair with the
-resultant-length / CoV pre-flight in ``scripts/mapbased_grad_characterization.py``.
-
-At design dimensionality (D ~ 13--37) ``C`` is a small dense matrix and ``np.linalg.eigh`` is
-the right eigensolve (full, exact). The HVP/Krylov machinery for D ~ millions (the
-likelihood-informed-subspace arc) is a separate, future concern.
+Order of use: :class:`DesignSpec`, :func:`augr.design_opt.build_design_objectives` on the
+loss in ``z``, :func:`sample_designs`, :func:`collect_gradients`, :func:`active_subspace`.
 """
 
 from __future__ import annotations
@@ -49,12 +27,11 @@ import numpy as np
 
 @dataclass(frozen=True)
 class DesignSpec:
-    """Fiducial design + standardization between a flat ``z`` vector and the loss's pytree.
+    """Fiducial design and the map between a flat ``z`` and the objective's design pytree.
 
-    ``unravel`` maps a flat ``(D,)`` raw-unit design back to the pytree the objective consumes
-    (build it with ``jax.flatten_util.ravel_pytree`` on the fiducial design pytree -- see
-    :meth:`from_pytree`). ``mode`` is ``"log"`` (multiplicative; the default, keeps designs
-    positive) or ``"affine"`` (``z = (xi - xi_fid) / scale``).
+    ``mode`` is ``"log"`` (``z = log(xi / xi_fid)``, which keeps designs positive) or
+    ``"affine"`` (``z = (xi - xi_fid) / scale``, which requires ``scale``). Build with
+    :meth:`from_pytree`.
     """
 
     xi_fid_flat: np.ndarray  # (D,) fiducial design, raw units
@@ -65,32 +42,33 @@ class DesignSpec:
 
     @property
     def n_dim(self) -> int:
+        """Number of design parameters ``D``."""
         return int(self.xi_fid_flat.size)
 
     def standardize(self, xi_flat) -> np.ndarray:
-        """Raw design ``(D,)`` -> standardized ``z``."""
+        """Raw design ``(D,)`` -> standardized ``z`` (numpy)."""
         xi = np.asarray(xi_flat)
         if self.mode == "log":
             return np.log(xi / self.xi_fid_flat)
         return (xi - self.xi_fid_flat) / self.scale
 
     def unstandardize(self, z):
-        """Standardized ``z`` -> raw design ``(D,)`` (jnp.exp -> works on arrays or tracers)."""
+        """Standardized ``z`` -> raw design ``(D,)``; traceable."""
         if self.mode == "log":
             return self.xi_fid_flat * jnp.exp(z)
         return self.xi_fid_flat + self.scale * z
 
     def design_pytree(self, z) -> Any:
-        """Standardized ``z`` -> the design pytree the objective consumes."""
+        """Standardized ``z`` -> the design pytree the objective consumes; traceable."""
         return self.unravel(self.unstandardize(z))
 
     @classmethod
     def from_pytree(cls, fiducial_pytree, knob_labels, *, mode="log", scale=None) -> DesignSpec:
-        """Build from a fiducial design pytree via ``jax.flatten_util.ravel_pytree``.
+        """Build from a fiducial design pytree.
 
-        ``knob_labels`` must list the flattened knobs in ``ravel_pytree`` traversal order
-        (so eigenvector components map back to named knobs). ``scale`` (affine mode only) is a
-        per-knob step in the same flat order.
+        ``knob_labels`` and ``scale`` (affine mode) follow the flattening order of
+        ``jax.flatten_util.ravel_pytree``. Raises ``ValueError`` if the number of labels differs
+        from the number of flattened parameters.
         """
         from jax.flatten_util import ravel_pytree
 
@@ -117,13 +95,11 @@ def sample_designs(
     seed: int = 0,
     n_sigma_lhs: float = 2.0,
 ) -> np.ndarray:
-    """``M`` standardized design points ``(M, D)`` around the fiducial ``z = 0``.
+    """``(n_designs, n_dim)`` standardized design points around the fiducial ``z = 0``.
 
-    ``method="gaussian"`` draws ``z ~ N(0, sigma^2 I)`` (Constantine's canonical Gaussian
-    input measure -- so ``C = E[grad grad^T]`` is w.r.t. that measure). ``method="lhs"``
-    Latin-hypercube fills ``[-n_sigma_lhs * sigma, +n_sigma_lhs * sigma]^D`` (better
-    space-filling at small ``M``; the default). ``sigma`` is in standardized units (dex, for
-    log mode). ``sigma`` may be a scalar or a ``(D,)`` per-knob vector.
+    ``method="lhs"`` fills ``[-n_sigma_lhs * sigma, +n_sigma_lhs * sigma]^D`` with a Latin
+    hypercube; ``method="gaussian"`` draws ``z ~ N(0, sigma^2 I)``. ``sigma`` is a scalar or a
+    ``(D,)`` vector in units of ``z`` (natural-log units in log mode: 0.15 is about 15%).
     """
     rng = np.random.default_rng(seed)
     sig = np.broadcast_to(np.asarray(sigma, dtype=float), (n_dim,))
@@ -139,7 +115,7 @@ def sample_designs(
 
 @dataclass(frozen=True)
 class GradientSample:
-    """Objective values + standardized-space gradients at the sampled designs."""
+    """Objective values and ``z``-space gradients at the sampled designs."""
 
     z: np.ndarray  # (M, D) standardized design points
     values: np.ndarray  # (M,) objective value (CRN-averaged)
@@ -156,17 +132,17 @@ def collect_gradients(
     crn_seed0: int = 0,
     on_sample: Callable[[int, float, np.ndarray], None] | None = None,
 ) -> GradientSample:
-    """Collect CRN-averaged objective gradients at each standardized design.
+    """Objective gradients at each design, averaged over ``n_crn`` simulation ensembles.
 
-    ``vg_fn(z, ctx) -> (value, grad)`` is the jitted value-and-grad of the z-space objective
-    (from :func:`augr.design_opt.build_design_objectives` on a loss that maps ``z`` through a
-    :class:`DesignSpec`); ``grad`` is a flat ``(D,)`` array in z-space. Each ``(design, crn)``
-    pair gets a unique index ``crn_seed0 + i * n_crn + j`` passed to ``make_ctx``, so every
-    design sees a *fresh, disjoint* CRN ensemble (the subspace cannot fit one ensemble's
-    sample-covariance noise) and the per-design gradient is averaged over ``n_crn`` redraws --
-    damping that noise *before* it enters ``C = grad grad^T`` (where it would otherwise bias
-    the trailing eigenvalues upward). ``make_ctx`` maps an index to an ensemble; for a
-    noise-free objective use ``n_crn=1`` and ``make_ctx`` may ignore the index.
+    Args:
+        vg_fn:     ``(z, ctx) -> (value, grad)``, with ``grad`` a flat ``(D,)`` array; from
+            :func:`augr.design_opt.build_design_objectives`.
+        z_samples: ``(M, D)`` design points.
+        make_ctx:  Index -> ensemble. Called with ``crn_seed0 + i * n_crn + j``, unique to each
+            (design, redraw) pair, and must return an independent ensemble for each index.
+        n_crn:     Ensembles per design; 1 for a noise-free objective.
+        crn_seed0: First index.
+        on_sample: Optional ``callback(i, value, grad)`` after each design.
     """
     z_samples = np.asarray(z_samples)
     m, d = z_samples.shape
@@ -192,7 +168,7 @@ def collect_gradients(
 
 @dataclass(frozen=True)
 class ActiveSubspace:
-    """The gradient-covariance ``C``, its eigendecomposition (descending), and the energy spectrum."""
+    """Gradient covariance ``C``, its eigendecomposition and normalized eigenvalues."""
 
     C: np.ndarray  # (D, D) symmetric PSD gradient covariance
     eigenvalues: np.ndarray  # (D,) descending
@@ -201,6 +177,7 @@ class ActiveSubspace:
 
     @property
     def cumulative_energy(self) -> np.ndarray:
+        """Cumulative sum of ``energy``, shape ``(D,)``."""
         return np.cumsum(self.energy)
 
     def n_active(self, threshold: float = 0.95) -> int:
@@ -209,11 +186,10 @@ class ActiveSubspace:
 
 
 def active_subspace(grads: np.ndarray, *, weights: np.ndarray | None = None) -> ActiveSubspace:
-    """``C = (1/M) sum_i w_i g_i g_i^T``, then descending eigendecomposition.
+    """Eigendecomposition (descending) of ``C = sum_i w_i g_i g_i^T / sum_i w_i``.
 
-    ``grads`` is ``(M, D)`` (the ``GradientSample.grads``); ``weights`` default uniform. ``C``
-    is symmetric PSD by construction, so ``np.linalg.eigh`` is exact -- the eigenvalues are the
-    energy spectrum (a gap reveals the active dimension), the eigenvectors the design directions.
+    ``grads`` is ``(M, D)``; ``weights`` is ``(M,)``, default uniform. Raises ``ValueError`` on
+    non-finite gradients.
     """
     g = np.asarray(grads)
     if not np.all(np.isfinite(g)):
@@ -225,23 +201,21 @@ def active_subspace(grads: np.ndarray, *, weights: np.ndarray | None = None) -> 
         )
     m = g.shape[0]
     w = np.ones(m) / m if weights is None else np.asarray(weights) / np.sum(weights)
-    c = (g * w[:, None]).T @ g  # (D, D) = sum_i w_i g_i g_i^T
+    c = (g * w[:, None]).T @ g  # (D, D)
     c = 0.5 * (c + c.T)
     vals, vecs = np.linalg.eigh(c)
     order = np.argsort(vals)[::-1]
     vals, vecs = vals[order], vecs[:, order]
-    vals = np.clip(vals, 0.0, None)  # tiny negatives are eigh round-off on a PSD matrix
+    vals = np.clip(vals, 0.0, None)  # C is PSD; negatives are round-off
     total = np.sum(vals)
     energy = vals / total if total > 0 else np.zeros_like(vals)
     return ActiveSubspace(C=c, eigenvalues=vals, eigenvectors=vecs, energy=energy)
 
 
 def activity_scores(subspace: ActiveSubspace, n_active: int = 1) -> np.ndarray:
-    """Per-knob activity ``a_k = sum_{j < n_active} lambda_j W[k, j]^2`` (Constantine & Diaz 2017).
+    """Per-parameter activity ``a_k = sum_{j < n_active} lambda_j W[k, j]^2``, summing to 1.
 
-    Returns the normalized ``(D,)`` scores (sum to 1): how much each raw knob loads on the
-    leading ``n_active`` active directions. Pair with ``DesignSpec.knob_labels`` to read off
-    which knobs drive the QoI.
+    Shape ``(D,)``, in the order of ``DesignSpec.knob_labels`` (Constantine & Diaz 2017).
     """
     lam = subspace.eigenvalues[:n_active]
     w = subspace.eigenvectors[:, :n_active]
@@ -253,13 +227,11 @@ def activity_scores(subspace: ActiveSubspace, n_active: int = 1) -> np.ndarray:
 def bootstrap_eiguncertainty(
     grads: np.ndarray, *, n_boot: int = 500, n_active: int = 3, seed: int = 0
 ) -> dict:
-    """Bootstrap eigenvalue bars + active-subspace stability over the ``M`` gradient samples.
+    """Bootstrap spread of the eigenvalues and of the leading subspace over the ``M`` designs.
 
-    Resamples designs with replacement, rebuilds ``C``, re-eigendecomposes, and reports
-    eigenvalue percentiles (16/50/84) and the Constantine subspace distance
-    ``||W_k W_k^T - W_k^boot W_k^boot^T||_2`` (``k = n_active``) vs the full-sample subspace.
-    A leading-eigenvalue interval that clears the bulk -- and a small subspace distance --
-    means the active dimension is robust to ``M`` and the MC gradient noise.
+    Returns a dict with the full-sample ``eigenvalues``, their bootstrap percentiles
+    ``eig_p16`` / ``eig_p50`` / ``eig_p84``, each ``(D,)``, and the median and 84th percentile of
+    the subspace distance ``||W_k W_k^T - W_k^boot W_k^boot^T||_2`` for ``k = n_active``.
     """
     g = np.asarray(grads)
     m, d = g.shape
@@ -289,7 +261,7 @@ def bootstrap_eiguncertainty(
 
 
 def subspace_alignment(u: np.ndarray, v: np.ndarray) -> float:
-    """``|cos|`` between two unit vectors (sign-agnostic) -- e.g. the sigma(r) vs EIG direction-1."""
+    """``|cos|`` of the angle between two vectors, whatever their signs and norms."""
     u = np.asarray(u).ravel()
     v = np.asarray(v).ravel()
     return float(abs(u @ v) / (np.linalg.norm(u) * np.linalg.norm(v)))

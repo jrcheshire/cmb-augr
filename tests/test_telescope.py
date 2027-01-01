@@ -54,13 +54,8 @@ class TestBeamFwhm:
         assert abs(fwhm_tapered / fwhm_airy - 1.40 / 1.22) < 0.01
 
     def test_pico_comparison(self):
-        """Compare with PICO: 6.2' at 155 GHz with 1.4 m aperture.
-
-        PICO's actual illumination is slightly larger than Airy 1.22;
-        our Airy prediction should be somewhat smaller.
-        """
+        """The Airy beam for 1.4 m at 155 GHz (~5.8') is below PICO's quoted 6.2'."""
         fwhm = beam_fwhm_arcmin(155.0, 1.4)
-        # PICO reports 6.2'; diffraction limit is ~5.5', so ours is smaller
         assert 5.0 < fwhm < 6.2
 
 
@@ -115,10 +110,10 @@ class TestCountPixels:
         assert n == 80
 
     def test_floor_rounding(self):
-        """floor() ensures conservative count."""
+        """Fractional pixels are rounded down."""
         n = count_pixels(fp_area=10.5e-4, cell_area=1e-4,
                          packing_efficiency=1.0)
-        assert n == 10  # floor(10.5)
+        assert n == 10
 
     def test_zero_for_large_horn(self):
         """Returns 0 if horn is larger than allocated area."""
@@ -143,17 +138,13 @@ class TestPhotonNoiseNet:
     """Photon-noise-limited NET calculation."""
 
     def test_150ghz_reasonable_range(self):
-        """At 150 GHz with PICO-like parameters, NET ~ 30–80 μK√s."""
+        """At 150 GHz with PICO-like parameters, NET is 20-100 μK√s."""
         net = photon_noise_net(150.0, T_telescope=4.0, emissivity=0.01,
                                eta_optical=0.35)
         assert 20.0 < net < 100.0, f"NET = {net:.1f} μK√s out of range"
 
     def test_pico_155ghz_comparison(self):
-        """Compare with PICO CBE NET of 27.5 μK√s at 155 GHz.
-
-        Our simplified model won't match exactly (different optical chain
-        details), but should be within a factor of ~2.
-        """
+        """NET at 155 GHz is 0.5-2.5x PICO's 27.5 μK√s (the optical chains differ)."""
         net = photon_noise_net(155.0, T_telescope=4.0, emissivity=0.01,
                                eta_optical=0.35)
         pico_net = 27.5
@@ -161,71 +152,65 @@ class TestPhotonNoiseNet:
         assert 0.5 < ratio < 2.5, f"NET = {net:.1f}, ratio to PICO = {ratio:.2f}"
 
     def test_low_freq_higher_net(self):
-        """NET at 30 GHz should be higher than at 150 GHz (RJ tail)."""
+        """NET is higher at 30 GHz than at 150 GHz (RJ tail)."""
         net_30 = photon_noise_net(30.0)
         net_150 = photon_noise_net(150.0)
         assert net_30 > net_150
 
     def test_high_freq_higher_net(self):
-        """NET at 500 GHz should be higher than at 150 GHz (tel emission)."""
+        """NET is higher at 500 GHz than at 150 GHz."""
         net_500 = photon_noise_net(500.0)
         net_150 = photon_noise_net(150.0)
         assert net_500 > net_150
 
     def test_zero_emissivity_floor(self):
-        """With no telescope emission, NET is the CMB photon noise floor."""
+        """Telescope emission raises the NET above the zero-emissivity value."""
         net_notel = photon_noise_net(150.0, emissivity=0.0)
         net_tel = photon_noise_net(150.0, emissivity=0.05)
-        # Adding telescope emission should increase NET
         assert net_tel > net_notel
 
     def test_emissivity_monotonic(self):
-        """Higher emissivity → higher NET (more loading)."""
+        """NET increases with emissivity."""
         nets = [photon_noise_net(150.0, emissivity=e)
                 for e in [0.0, 0.01, 0.05, 0.10]]
         for i in range(len(nets) - 1):
             assert nets[i + 1] > nets[i]
 
     def test_eta_optical_effect(self):
-        """Higher optical efficiency → lower NET (more signal per noise)."""
+        """NET decreases with optical efficiency."""
         net_low = photon_noise_net(150.0, eta_optical=0.20)
         net_high = photon_noise_net(150.0, eta_optical=0.50)
         assert net_high < net_low
 
     def test_bandwidth_effect(self):
-        """Wider bandwidth → lower NET (more photons collected)."""
+        """NET decreases with bandwidth."""
         net_narrow = photon_noise_net(150.0, fractional_bandwidth=0.10)
         net_wide = photon_noise_net(150.0, fractional_bandwidth=0.30)
         assert net_wide < net_narrow
 
     def test_positive(self):
-        """NET must be positive for any reasonable parameters."""
+        """NET is positive from 30 to 800 GHz."""
         for nu in [30.0, 90.0, 150.0, 220.0, 340.0, 500.0, 800.0]:
             net = photon_noise_net(nu)
             assert net > 0, f"NET at {nu} GHz = {net}"
 
     def test_extra_loading_none_is_baseline(self):
-        """``extra_loading=None`` reproduces the prior no-extra-loading result.
-
-        Regression-proof against accidentally short-circuiting the default
-        path through the new code branch.
-        """
+        """``extra_loading=None`` equals omitting the argument."""
         net_default = photon_noise_net(150.0)
         net_none = photon_noise_net(150.0, extra_loading=None)
         assert net_default == net_none
 
     def test_extra_loading_zero_callable_is_baseline(self):
-        """A callable that returns zero occupation matches the default."""
+        """A callable that returns zero occupation matches the default to 1e-12."""
         net_default = photon_noise_net(150.0)
         net_zero = photon_noise_net(
             150.0,
             extra_loading=lambda nu: np.zeros_like(nu),
         )
-        # Both go through the same arithmetic; result must be identical.
         assert abs(net_zero - net_default) < 1e-12
 
     def test_extra_loading_monotonic(self):
-        """Increasing the extra-loading occupation must increase NET."""
+        """NET increases with the extra-loading occupation."""
         nets = [
             photon_noise_net(
                 150.0,
@@ -239,19 +224,14 @@ class TestPhotonNoiseNet:
             )
 
     def test_extra_loading_per_band_independence(self):
-        """A loading function applied at one band is independent of others.
+        """Loading raises its own band's NET and leaves later calls unaffected.
 
-        Important for the per-band atmospheric-loading use case: feeding
-        a different ``extra_loading`` callable per BandSpec must not
-        couple bands through any shared state.
+        The loads are 25 K and 40 K blackbody occupation numbers.
         """
-        # Two different per-band loading functions
         def atm_at_90(nu):
-            # Effective T ≈ 25 K graybody, evaluated as occupation number
             return 1.0 / (np.exp(H_PLANCK * nu / (K_BOLTZMANN * 25.0)) - 1.0)
 
         def atm_at_150(nu):
-            # Hotter band → larger occupation
             return 1.0 / (np.exp(H_PLANCK * nu / (K_BOLTZMANN * 40.0)) - 1.0)
 
         net_90_with = photon_noise_net(90.0, extra_loading=atm_at_90)
@@ -259,11 +239,8 @@ class TestPhotonNoiseNet:
         net_150_with = photon_noise_net(150.0, extra_loading=atm_at_150)
         net_150_without = photon_noise_net(150.0)
 
-        # Each band increases its NET vs the no-loading baseline.
         assert net_90_with > net_90_without
         assert net_150_with > net_150_without
-        # Reusing the same band call without extra_loading still gives the
-        # baseline (no leakage between calls via mutable state).
         assert photon_noise_net(90.0) == net_90_without
 
     def test_extra_stages_empty_is_baseline(self):
@@ -304,7 +281,7 @@ class TestPhotonNoiseNet:
             assert got == pytest.approx(expect, rel=1e-12)
 
     def test_extra_stage_raises_net(self):
-        """Adding a cold stage can only add loading, so NET rises."""
+        """Adding a cold stage raises the NET."""
         base = photon_noise_net(150.0, T_telescope=17.0, emissivity=0.015)
         cold = photon_noise_net(150.0, T_telescope=17.0, emissivity=0.015,
                                 extra_stages=((4.5, 0.17),))
@@ -325,10 +302,8 @@ class TestDataStructures:
         assert b.extra_loading is None
 
     def test_bandspec_with_extra_loading(self):
-        """BandSpec accepts a callable extra_loading; to_instrument
-        threads it through to photon_noise_net so the resulting Channel
-        has a higher NET than a sibling band without loading."""
-        # Two-band probe with an extra-loading function on the 90 GHz band only
+        """to_instrument passes BandSpec.extra_loading on: the loaded 90 GHz design
+        has a higher channel NET than the same design without loading."""
         def atm(nu):
             return 0.05 * np.ones_like(nu)
         b_loaded = BandSpec(90.0, extra_loading=atm)
@@ -336,7 +311,6 @@ class TestDataStructures:
         assert b_loaded.extra_loading is atm
         assert b_clean.extra_loading is None
 
-        # Build matched single-band probes -- only difference is the loading
         design_loaded = TelescopeDesign(
             focal_plane=FocalPlaneSpec(aperture_m=1.5, f_number=2.0,
                                        fp_diameter_m=0.4),
@@ -379,7 +353,7 @@ class TestDataStructures:
             )
 
     def test_frozen(self):
-        """All dataclasses are immutable."""
+        """BandSpec and FocalPlaneSpec are immutable."""
         b = BandSpec(150.0)
         with pytest.raises(AttributeError):
             b.nu_ghz = 220.0
@@ -390,7 +364,7 @@ class TestDataStructures:
 
 
 # ---------------------------------------------------------------------------
-# to_instrument() integration tests
+# to_instrument()
 # ---------------------------------------------------------------------------
 
 class TestToInstrument:
@@ -470,7 +444,7 @@ class TestToInstrument:
         assert inst.channels[0].n_detectors == inst.channels[1].n_detectors
 
     def test_low_freq_fewer_detectors(self):
-        """Low-frequency horns are bigger, so fewer fit in the same area."""
+        """In equal areas the counts at 150 and 30 GHz differ by ~(150/30)² = 25."""
         design = TelescopeDesign(
             focal_plane=FocalPlaneSpec(1.5, 2.0, 0.4),
             thermal=ThermalSpec(),
@@ -483,7 +457,6 @@ class TestToInstrument:
         ch_30 = next(ch for ch in inst.channels if ch.nu_ghz == 30.0)
         ch_150 = next(ch for ch in inst.channels if ch.nu_ghz == 150.0)
         assert ch_30.n_detectors < ch_150.n_detectors
-        # Should scale roughly as (150/30)² = 25
         ratio = ch_150.n_detectors / ch_30.n_detectors
         assert 20.0 < ratio < 30.0
 
@@ -499,7 +472,7 @@ class TestToInstrument:
             ))
 
     def test_focal_plane_conservation(self):
-        """Total packed area should not exceed focal plane area."""
+        """The total packed area does not exceed the focal-plane area."""
         design = probe_design()
         fp = design.focal_plane
         a_fp = math.pi * (fp.fp_diameter_m / 2.0) ** 2
@@ -517,7 +490,7 @@ class TestToInstrument:
         assert total_packed <= a_fp
 
     def test_flagship_more_detectors_than_probe(self):
-        """Flagship (3m, 0.6m FP) should have more detectors at 150 GHz."""
+        """The flagship design has more 150 GHz detectors than the probe design."""
         probe_inst = to_instrument(probe_design())
         flagship_inst = to_instrument(flagship_design())
 
@@ -526,13 +499,12 @@ class TestToInstrument:
         assert flagship_150.n_detectors > probe_150.n_detectors
 
     def test_flagship_smaller_beams_than_probe(self):
-        """Flagship (3m) has smaller beams than probe (1.5m)."""
+        """The flagship (3 m) 150 GHz beam is half the probe (1.5 m) beam."""
         probe_inst = to_instrument(probe_design())
         flagship_inst = to_instrument(flagship_design())
 
         probe_150 = next(ch for ch in probe_inst.channels if ch.nu_ghz == 150.0)
         flagship_150 = next(ch for ch in flagship_inst.channels if ch.nu_ghz == 150.0)
         assert flagship_150.beam_fwhm_arcmin < probe_150.beam_fwhm_arcmin
-        # Should be exactly half for same illumination factor
         ratio = probe_150.beam_fwhm_arcmin / flagship_150.beam_fwhm_arcmin
         assert abs(ratio - 2.0) < 0.01

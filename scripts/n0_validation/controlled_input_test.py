@@ -1,101 +1,32 @@
-"""controlled_input_test.py - Constant-C, no-noise sanity check on augr's TT N_0.
+"""controlled_input_test.py - N_0^TT against a closed form, for a constant spectrum.
 
-Background
-----------
-``run_plancklens.py`` + ``compare.py`` show a residual ~2x discrepancy
-between augr's ``compute_n0_tt`` and ``plancklens.nhl.get_nhl(qe_key='ptt')``
-at LiteBIRD-PTEP that does NOT go away after ruling out the obvious
-causes (estimator family, lensed-vs-unlensed cls, joint-vs-diagonal TE
-filter). To localize whether the residual is in augr's TT formula or
-in plancklens conventions, this script feeds both codes a controlled
-input where the analytic answer is known.
+Sets C_TT(l) = C0, zero noise, equal lensed and unlensed spectra, and every other spectrum to
+zero. The TT response and weight are then, with l2 = L - l1,
 
-Setup
------
-We set ``C_TT(l) = C0`` (constant) for all l, ``N_l = 0``, and
-``cl_*_unl = cl_*_len`` (no lensing-induced shape difference). All
-other spectra are zero. The TT QE integrand simplifies because
-``L.l1 + L.l2 = L.(l1 + l2) = L.L = L^2`` for any (l1, l2) with
-``l2 = L - l1``:
+    f = C0 (L.l1) + C0 (L.l2) = C0 L^2,    F = f / (2 C0^2),    f F = L^4 / 2
 
-    f(L, l1, l2) = C0 (L.l1) + C0 (L.l2) = C0 L^2
-    denom         = 2 C0^2
-    F             = f / denom = L^2 / (2 C0)
-    f * F         = L^4 / 2     (independent of phi, l1, C0)
+and the sum over l1 with measure l1 dphi / (2 pi)^2 gives, on the flat sky,
 
-Augr's discrete-sum-over-l1 integration measure
-``contrib(l1) = sum_phi(f * F * w_phi) * l1 / (2 pi)^2`` then gives,
-with ``sum_phi w_phi = 2 pi``:
+    N_0^TT(L) = 4 pi / (L^4 S),    S = sum_{l=lmin}^{lmax} l.
 
-    total(L) = (L^4 / (4 pi)) * S,  S = sum_{l1=lmin}^{lmax} l1
+On the full sky L.l_i becomes [L(L+1) + l_i(l_i+1) - l_j(l_j+1)] / 2; the two sum to L(L+1),
+and Wigner-3j orthogonality gives
 
-so
+    N_0^TT(L) ~ 8 pi / [L^2 (L+1)^2 S'],    S' = (lmax+1)^2 - lmin^2
 
-    N_0^TT(L) = 4 pi / (L^4 * S)
+up to corrections of order L / lmax. The flat / full ratio is then (L+1)^2 / L^2 for large
+lmax, which is geometry. This tests the response, the factor 2 in the TT filter, the
+integration measure and the phi quadrature. EE, EB and TB have no such closed form, because
+their spin-2 factor depends on phi.
 
-and ``S = lmax(lmax+1)/2 - lmin(lmin-1)/2``.
+Exits with status 1 if the flat-sky result departs from the closed form by more than
+``--rtol``. ``--fullsky`` and ``--plancklens`` print those comparisons too; plancklens needs
+the environment described in README.md.
 
-What this tests
----------------
-- the ``L.l1 + L.l2`` response shape on the TT estimator;
-- the factor of 2 in the same-field denominator;
-- the ``l1 / (2 pi)^2`` integration measure;
-- the phi integral via Gauss-Legendre nodes weighted to sum to 2 pi.
-
-If augr matches this closed form, the TT QE formula is internally
-self-consistent and the ~2x discrepancy with plancklens lives in
-plancklens or in the conventions plumbing between them.
-
-Full-sky companion check
-------------------------
-Augr's ``_compute_n0_tt_fullsky`` uses Wigner-3j coupling with
-``alpha_i = [L(L+1) + l_i(l_i+1) - l_j(l_j+1)] / 2`` (full-sky analog
-of ``L.l_i``). Because ``alpha1 + alpha2 = L(L+1)``, constant C also
-gives a closed form on the full sky:
-
-    1/N_0^{TT,full}(L)
-        = (1/(2L+1)) sum_{l1, l2} f^2 / (2 C0^2)
-        ~ L^2 (L+1)^2 / (8 pi) * S',  S' = sum_{l1=lmin}^{lmax} (2 l1 + 1)
-                                          = (l_max+1)^2 - l_min^2
-
-(using the Wigner-3j orthogonality
-``sum_{l2} (2 l2 + 1) w_000(l1, l2, L)^2 = 1``, exact in the
-``l_max -> infinity`` limit). So
-
-    N_0^{TT,full}(L) ~ 8 pi / [L^2 (L+1)^2 * S'].
-
-The flat/full ratio is ``2 (L+1)^2 / L^2 * S / S' ~ (L+1)^2 / L^2``,
-which is geometric (not a bug): 2.25 at L=2, 1.21 at L=10, 1.02 at
-L=100. So **the flat vs full-sky split at low L is partly expected
-geometry, partly potentially-buggy**; the test asks how close augr's
-full-sky path gets to the closed form above.
-
-plancklens (--plancklens flag)
-------------------------------
-plancklens.nhl.get_nhl uses full-sky Wigner-3j coupling, so it should
-hit the same closed form ``N_0 ~ 8 pi / [L^2 (L+1)^2 * S']`` on the
-constant-C input. If it does, the LiteBIRD-PTEP discrepancy lives in
-the spectra-shape interaction (cls_ivfs construction, lensed-vs-
-unlensed cls in response, etc.); if it does NOT, plancklens has a
-formula bug under our calling conventions.
-
-The ``--plancklens`` flag requires plancklens to be importable, which
-the augr pixi env does not have. Run from the dedicated env:
-
-    conda run -n n0val python scripts/n0_validation/controlled_input_test.py --plancklens
-
-Why TT only (for now)
----------------------
-EE / EB / TB carry a ``cos(2 phi_12)`` or ``sin(2 phi_12)`` spin-2
-factor whose phi-average against the triangle geometry does NOT
-collapse to a constant when C is constant. A controlled-input test
-for those estimators needs a high-precision numerical reference, not
-a closed form, and is a separate exercise from this one.
-
-Usage
------
+Usage:
     pixi run python scripts/n0_validation/controlled_input_test.py
-    conda run -n n0val python scripts/n0_validation/controlled_input_test.py --plancklens
+    pixi run python scripts/n0_validation/controlled_input_test.py --fullsky --l-max 1000
+    python scripts/n0_validation/controlled_input_test.py --fullsky --plancklens
 """
 
 from __future__ import annotations
@@ -113,12 +44,9 @@ from augr.delensing import LensingSpectra, compute_n0_tt  # noqa: E402
 
 
 def make_constant_spectra(C0: float, ell_max: int) -> LensingSpectra:
-    """Build a stub LensingSpectra with C_TT = C0 (constant) and others zero.
+    """LensingSpectra with C_TT = C0 on l = 0..ell_max and zero elsewhere.
 
-    The TT array is non-zero from l=0 to l=ell_max so that the QE
-    integration's ``l2 = |L - l1|`` lookups never fall onto the
-    ``_interp_at`` zero-extrapolation region (which would silently
-    break the constant assumption at the integration boundary).
+    ``ell_max`` must cover every l2 = |L - l1|: spectra are read as zero beyond it.
     """
     ells = jnp.arange(ell_max + 1, dtype=float)
     cl_const = jnp.full(ell_max + 1, float(C0))
@@ -129,7 +57,7 @@ def make_constant_spectra(C0: float, ell_max: int) -> LensingSpectra:
         cl_ee_unl=zero,
         cl_bb_unl=zero,
         cl_te_unl=zero,
-        cl_tt_len=cl_const,  # match unlensed -> no lensed/unlensed split
+        cl_tt_len=cl_const,
         cl_ee_len=zero,
         cl_bb_len=zero,
         cl_te_len=zero,
@@ -138,24 +66,16 @@ def make_constant_spectra(C0: float, ell_max: int) -> LensingSpectra:
 
 
 def analytic_n0_tt_flatsky(L: np.ndarray, l_min: int, l_max: int) -> np.ndarray:
-    """Flat-sky closed-form N_0^TT under constant C, no noise.
-
-    N_0(L) = 4 pi / (L^4 * S),  S = sum_{l=l_min}^{l_max} l.
-    """
+    """Flat-sky closed form, N_0(L) = 4 pi / (L^4 S), S = sum_{l=l_min}^{l_max} l."""
     S = 0.5 * (l_max * (l_max + 1) - l_min * (l_min - 1))
     L = np.asarray(L, dtype=float)
     return 4.0 * np.pi / (L**4 * S)
 
 
 def analytic_n0_tt_fullsky(L: np.ndarray, l_min: int, l_max: int) -> np.ndarray:
-    """Full-sky closed-form N_0^TT under constant C, no noise.
+    """Full-sky closed form, N_0(L) ~ 8 pi / [L^2 (L+1)^2 S'], S' = (l_max+1)^2 - l_min^2.
 
-    N_0(L) ~ 8 pi / [L^2 (L+1)^2 * S'],  S' = (l_max+1)^2 - l_min^2.
-
-    Approximate to leading order in 1 / l_max via the Wigner-3j
-    orthogonality ``sum_{l2} (2 l2 + 1) w_000^2 = 1`` (exact only as
-    l_max -> infinity). Boundary effects from finite l_max enter at
-    O(L / l_max).
+    Accurate to O(L / l_max): the Wigner-3j orthogonality it uses needs an unbounded l2 sum.
     """
     Sp = (l_max + 1) ** 2 - l_min ** 2
     L = np.asarray(L, dtype=float)
@@ -164,19 +84,13 @@ def analytic_n0_tt_fullsky(L: np.ndarray, l_min: int, l_max: int) -> np.ndarray:
 
 def plancklens_n0_tt_constant(C0: float, l_min: int, l_max: int,
                               Ls: np.ndarray) -> np.ndarray:
-    """plancklens.nhl + qresp under constant C, no noise (TT-only).
+    """plancklens N_0^TT for the constant spectrum, in the conventions of run_plancklens.py.
 
-    Builds cls / fal dicts in the same plancklens conventions as
-    ``run_plancklens.py`` but with constant C in TT only and zeros
-    everywhere else. The TT entries are non-zero only on
-    ``[l_min, l_max]`` so the QE filter sums respect the same
-    integration range as augr.
+    The spectrum and filter are nonzero on ``[l_min, l_max]`` only, so that the sums cover the
+    same range as in augr.
     """
     from plancklens import nhl, qresp
 
-    # Length must reach at least l_max + max(L) for plancklens's internal
-    # 3j tables; the cls and fal arrays only need to be non-zero on
-    # [l_min, l_max] for the controlled input.
     lmax_ivf = int(l_max)
     n = lmax_ivf + 1
 
@@ -189,8 +103,7 @@ def plancklens_n0_tt_constant(C0: float, l_min: int, l_max: int,
            "ee": np.zeros(n),
            "bb": np.zeros(n),
            "te": np.zeros(n)}
-    # cls_ivfs = fal . dat . fal: for diagonal TT-only with no noise this is
-    # just (1/C0) * C0 * (1/C0) = 1/C0 on [l_min, l_max].
+    # cls_ivfs = fal . dat . fal = 1/C0 on [l_min, l_max].
     cls_ivfs = {"tt": fal_const.copy(),
                 "ee": np.zeros(n),
                 "bb": np.zeros(n),
@@ -239,13 +152,11 @@ def main() -> int:
     parser.add_argument("--plancklens", action="store_true",
                         help="Also call plancklens (nhl + qresp) with the "
                              "same controlled input. Requires plancklens "
-                             "(not in the augr pixi env; use the n0val "
-                             "conda env).")
+                             "(not in the augr pixi env; see "
+                             "README.md).")
     args = parser.parse_args()
 
-    # The cl arrays must be long enough that |l2| = |L - l1| stays inside
-    # the constant region for every (L, l1, phi) probed. Worst case is
-    # l1 = l_max, phi = pi: l2 = L + l_max. Pad to that.
+    # |l2| = |L - l1| reaches l_max + L; keep the spectrum constant up to there.
     pad_max = args.l_max + max(args.Ls) + 8
     spec = make_constant_spectra(args.C0, pad_max)
 
@@ -270,7 +181,6 @@ def main() -> int:
     rows = [n0_flat, n0_flat_ana, n0_flat / n0_flat_ana]
     headers = ["augr flat", "flat ana", "flat ratio"]
 
-    # Full-sky augr (optional, slow due to wigner3j).
     n0_full = None
     if args.fullsky:
         n0_full = np.asarray(compute_n0_tt(
@@ -309,7 +219,7 @@ def main() -> int:
         print(f"plancklens: max |pl/full_ana - 1| = {max_pl_full:.3e}")
         if max_pl_full > 0.05:
             print()
-            print("INTERESTING: plancklens disagrees with the constant-C closed form")
+            print("plancklens disagrees with the constant-C closed form")
             print("by more than 5%. Either (a) the closed-form approximation breaks")
             print("(check L/l_max), or (b) plancklens uses a different convention")
             print("under our calling pattern. Inspect L = ", Ls_np.tolist())

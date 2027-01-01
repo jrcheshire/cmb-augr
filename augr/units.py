@@ -41,19 +41,12 @@ def x_factor(nu_ghz: float) -> float:
 
 
 def rj_to_cmb(nu_ghz: float) -> float:
-    """Unit conversion factor: ΔT_RJ / ΔT_CMB = x² eˣ / (eˣ - 1)²
+    """ΔT_RJ / ΔT_CMB = x² eˣ / (eˣ - 1)², with x = hν/kT_CMB.
 
-    This is < 1 at typical CMB frequencies (e.g. ~0.576 at 150 GHz): a given
-    brightness fluctuation corresponds to a *larger* thermodynamic temperature
-    than Rayleigh-Jeans would imply, because the CMB spectrum curves away from
-    RJ at these frequencies.
-
-    Primary use: foreground SED unit conversions via the ratio
-        rj_to_cmb(ν_ref) / rj_to_cmb(ν)
-    which converts a SED from RJ-normalised brightness to CMB thermodynamic
-    units (normalised to 1 at ν_ref).
-
-    To convert a temperature map from RJ to CMB units, use cmb_to_rj instead.
+    Multiplying a *thermodynamic* temperature by this gives the RJ
+    temperature; to convert RJ to CMB units multiply by ``cmb_to_rj``. Less
+    than 1 at all frequencies (~0.577 at 150 GHz). Foreground SEDs use the
+    ratio rj_to_cmb(ν_ref) / rj_to_cmb(ν) to go from RJ to CMB units.
     """
     x = x_factor(nu_ghz)
     ex = jnp.exp(x)
@@ -61,7 +54,7 @@ def rj_to_cmb(nu_ghz: float) -> float:
 
 
 def cmb_to_rj(nu_ghz: float) -> float:
-    """Inverse of rj_to_cmb: CMB thermodynamic → Rayleigh-Jeans units."""
+    """ΔT_CMB / ΔT_RJ = 1 / rj_to_cmb; multiplies an RJ temperature to give CMB units."""
     return 1.0 / rj_to_cmb(nu_ghz)
 
 
@@ -70,18 +63,13 @@ def occupation_from_intensity(nu_hz: float, I_nu: float) -> float:
 
     n(ν) = I_ν · c² / (2 h ν³)
 
-    where I_ν is the total (both-polarization) specific intensity
-    [W m⁻² sr⁻¹ Hz⁻¹] filling a single spatial mode (throughput AΩ = λ²).
-    This is the exact inverse of the blackbody relation B_ν(T) = 2hν³/c² · n_BE,
-    so passing a Planck B_ν recovers the Bose-Einstein occupation
-    1/(exp(hν/kT) − 1) used for the CMB and telescope terms in
-    ``telescope.photon_noise_net``. Use it to convert a Galactic-foreground
-    (or atmospheric) sky brightness into the occupation the ``extra_loading``
-    hook expects.
+    I_ν sums both polarizations and fills a single spatial mode (AΩ = λ²).
+    Inverse of B_ν(T) = 2hν³/c² · n_BE, so a blackbody returns
+    1/(exp(hν/kT) − 1), the convention of the ``extra_loading`` hook in
+    ``telescope.photon_noise_net``.
 
     Args:
-        nu_hz: Frequency [Hz] (note: Hz, not GHz — pairs with SI I_ν and
-            matches the band grid handed to ``extra_loading``).
+        nu_hz: Frequency [Hz], not GHz.
         I_nu:  Total specific intensity [W m⁻² sr⁻¹ Hz⁻¹].
 
     Returns:
@@ -117,12 +105,10 @@ def dust_sed(nu_ghz: float, beta_d: float, T_d: float,
     nu_hz = nu_ghz * 1e9
     nu_ref_hz = nu_ref_ghz * 1e9
 
-    # Modified blackbody ratio (Planck function ratio in RJ regime generalization)
     mbb_ratio = (nu_ghz / nu_ref_ghz) ** (beta_d + 1.0)
     planck_ratio = (jnp.exp(H_PLANCK * nu_ref_hz / (K_BOLTZMANN * T_d)) - 1.0) / \
                    (jnp.exp(H_PLANCK * nu_hz   / (K_BOLTZMANN * T_d)) - 1.0)
 
-    # Unit conversion: SED was computed in RJ-like units, convert to CMB thermo
     unit_ratio = rj_to_cmb(nu_ref_ghz) / rj_to_cmb(nu_ghz)
 
     return mbb_ratio * planck_ratio * unit_ratio
@@ -155,7 +141,7 @@ def sync_sed_curved(nu_ghz: float, beta_s: float, c_s: float,
 
     f_s(ν) = (ν/ν_ref)^{β_s + c_s ln(ν/ν_ref)} × rj_to_cmb(ν_ref) / rj_to_cmb(ν)
 
-    Following PanEx Eq. (2) with ν_c = ν_ref. Reduces to sync_sed() when c_s = 0.
+    PanEx Eq. (2) with ν_c = ν_ref. Equals sync_sed() when c_s = 0.
 
     Args:
         nu_ghz:     Frequency [GHz]
@@ -176,11 +162,7 @@ def sync_sed_curved(nu_ghz: float, beta_s: float, c_s: float,
 
 def dust_sed_deriv_beta(nu_ghz: float,
                         nu_ref_ghz: float = NU_DUST_REF_GHZ) -> float:
-    """∂ ln f_dust / ∂ β_d = ln(ν / ν_ref).
-
-    Exact: β_d enters the MBB only through (ν/ν_ref)^(β_d+1).
-    Vanishes at ν = ν_ref.
-    """
+    """∂ ln f_dust / ∂ β_d = ln(ν / ν_ref)."""
     return jnp.log(nu_ghz / nu_ref_ghz)
 
 
@@ -203,19 +185,13 @@ def dust_sed_deriv_T(nu_ghz: float, T_d: float,
 
 def sync_sed_deriv_beta(nu_ghz: float,
                         nu_ref_ghz: float = NU_SYNC_REF_GHZ) -> float:
-    """∂ ln f_sync / ∂ β_s = ln(ν / ν_ref).
-
-    Same for both curved and uncurved SEDs. Vanishes at ν = ν_ref.
-    """
+    """∂ ln f_sync / ∂ β_s = ln(ν / ν_ref), with or without curvature."""
     return jnp.log(nu_ghz / nu_ref_ghz)
 
 
 def sync_sed_deriv_c(nu_ghz: float,
                      nu_ref_ghz: float = NU_SYNC_REF_GHZ) -> float:
-    """∂ ln f_sync / ∂ c_s = [ln(ν / ν_ref)]².
-
-    Curvature derivative of the curved power-law SED. Vanishes at ν = ν_ref.
-    """
+    """∂ ln f_sync / ∂ c_s = [ln(ν / ν_ref)]², for the curved SED."""
     ln_ratio = jnp.log(nu_ghz / nu_ref_ghz)
     return ln_ratio ** 2
 
@@ -228,33 +204,22 @@ def color_correct(sed_fn: Callable[..., jnp.ndarray], bandpass: Bandpass,
                   **sed_kwargs) -> jnp.ndarray:
     """Band-average a CMB-thermodynamic SED over an instrument bandpass.
 
-    Returns the effective per-band value of ``sed_fn`` (a μK_CMB SED such as
-    ``dust_sed`` / ``sync_sed`` or a moment SED ``f_X · ∂ln f_X``), integrated
-    over ``bandpass`` with the *same* weighting PySM applies when it builds the
-    bandpass-integrated sky:
-
         f_band = ∫ f(ν) g(ν) dν / ∫ g(ν) dν,    g(ν) = w(ν) · ν² · rj_to_cmb(ν)
 
-    Derivation of the kernel g (traced through PySM 3.4.2
-    ``utils.normalize_weights`` + ``utils.bandpass_unit_conversion`` +
-    ``Sky.get_emission``): PySM integrates the *RJ* emission with weights
-    ``∝ w·(uK_RJ→Jy/sr) ∝ w·ν²`` and then converts the result to μK_CMB by the
-    factor ``∫w·(uK_RJ→Jy/sr) / ∫w·(uK_CMB→Jy/sr)``. A μK_CMB SED ``f(ν)``
-    corresponds to RJ emission ``f(ν)·rj_to_cmb(ν)`` (μK_CMB→μK_RJ multiplies by
-    ``rj_to_cmb``); using ``(uK_CMB→Jy/sr) = rj_to_cmb·(uK_RJ→Jy/sr)`` the two
-    integrals collapse to the weighted average above with ``g = w·ν²·rj_to_cmb``.
-    The ``ν²`` proportionality of the RJ brightness factor is exact here and any
-    constant prefactor cancels in the ratio. The monochromatic limit then gives
-    ``f(ν)·rj_to_cmb·cmb_to_rj = f(ν)`` as it must. This identity is locked
-    numerically against PySM's own ``bandpass_unit_conversion`` in
-    ``tests/test_units.py`` (the ``cmb_to_rj`` form is a tempting but wrong
-    double-inversion — the cross-check exists to catch it).
+    This is the weighting PySM applies to a bandpass-integrated sky: PySM
+    averages RJ emission f·rj_to_cmb with weights w·ν² (RJ brightness to
+    Jy/sr) and converts to μK_CMB by ∫w·ν² / ∫w·ν²·rj_to_cmb. The factor is
+    ``rj_to_cmb``, not ``cmb_to_rj``.
 
-    Differentiable in ``bandpass.nu_center_ghz`` and (for ``smooth_tophat``)
-    ``fractional_bandwidth`` — see ``bandpass.Bandpass`` for the scope note.
+    Args:
+        sed_fn:   μK_CMB SED ``f(nu_ghz, **sed_kwargs)``, e.g. ``dust_sed``,
+                  ``sync_sed``, or a moment SED f·∂ln f.
+        bandpass: Band response. A single-point bandpass returns
+                  ``sed_fn(nu_center)`` exactly.
 
-    The monochromatic (single-point) limit returns ``sed_fn(nu_center)`` exactly,
-    matching the legacy band-center evaluation.
+    Returns:
+        Effective SED value for the band; differentiable in the band center
+        and, for ``Bandpass.smooth_tophat``, the fractional bandwidth.
     """
     if bandpass.is_monochromatic:
         return sed_fn(bandpass.nu_center_ghz, **sed_kwargs)

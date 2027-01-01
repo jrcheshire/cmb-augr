@@ -1,25 +1,19 @@
 #!/usr/bin/env python3
-"""Generate CMB power spectra templates using CAMB.
+"""Generate the CMB template spectra in augr/data/ with CAMB.
 
-Saves files in augr/data/, where the package loads them from:
-  camb_lens_nobb.dat      — lensed ΛCDM BB, no tensors (ℓ≤500)
-  camb_r1_nobb.dat        — unlensed tensor BB for r=1 (ℓ≤500)
-  camb_unlensed_cls.dat   — unlensed scalar TT, EE, BB, TE (ℓ≤5000)
-  camb_lensed_cls.dat     — lensed scalar TT, EE, BB, TE (ℓ≤5000)
-  camb_clpp.dat           — lensing potential C_L^{φφ} (L≤5000)
+  camb_lens_nobb.dat      lensed ΛCDM BB, no tensors (ℓ≤500)
+  camb_r1_nobb.dat        unlensed tensor BB for r=1, nt=0 (ℓ≤500)
+  camb_unlensed_cls.dat   unlensed scalar TT, EE, BB, TE (ℓ≤5000)
+  camb_lensed_cls.dat     lensed scalar TT, EE, BB, TE (ℓ≤5000)
+  camb_clpp.dat           lensing potential C_L^{φφ} (L≤5000)
 
-Columns: ell, C_ell [μK²] for CMB spectra; L, C_L^{φφ} [dimensionless] for φφ.
-All in C_ell convention (not D_ell).
-
-Cosmology: Planck 2018 best-fit (TT+TE+EE+lowE+lensing)
-  H0=67.4, ombh2=0.0224, omch2=0.120, tau=0.054
-  As=2.1e-9, ns=0.965
+Columns: ell, then C_ell [μK²]; C_L^{φφ} is dimensionless. All spectra are C_ell, not D_ell.
+Cosmology: Planck 2018 best fit (TT,TE,EE+lowE+lensing): H0=67.4, ombh2=0.0224,
+omch2=0.120, tau=0.054, As=2.1e-9, ns=0.965. Overwrites the packaged files. Needs the
+``camb`` extra.
 
 Usage:
     pixi run python scripts/generate_camb_templates.py
-
-Note: `camb` is included in the default pixi environment (via conda-forge);
-non-pixi users can install it via the `camb` extra: `pip install -e ".[camb]"`.
 """
 
 import os
@@ -33,7 +27,7 @@ ELL_MAX_DELENSING = 5000
 
 
 def generate_templates(outdir: str = OUTDIR, ell_max: int = ELL_MAX) -> None:
-    """Generate lensing and tensor BB templates and write to disk."""
+    """Write the lensed ΛCDM BB and r=1 tensor BB templates."""
     outdir = os.path.abspath(outdir)
     os.makedirs(outdir, exist_ok=True)
 
@@ -44,14 +38,13 @@ def generate_templates(outdir: str = OUTDIR, ell_max: int = ELL_MAX) -> None:
     pars.set_cosmology(H0=67.4, ombh2=0.0224, omch2=0.120, tau=0.054)
     pars.InitPower.set_params(As=2.1e-9, ns=0.965, r=0)
     pars.WantTensors = False
-    # Lensed BB at l <= 500 is sourced by E and phi modes far above 500: CAMB run
-    # with set_for_lmax(500) under-computes it by 8-10% at l <= 300. Use the
-    # delensing set's settings so the two lensed-BB spectra agree.
+    # Lensed BB at l <= 500 is sourced by E and phi modes far above 500, so a small
+    # set_for_lmax biases it low by 8-10% at l <= 300.
     pars.set_for_lmax(ELL_MAX_DELENSING, lens_potential_accuracy=2)
     pars.Want_CMB_lensing = True
 
     results = camb.get_results(pars)
-    # raw_cl=True returns C_ell (not D_ell); shape (lmax+1, 4): TT, EE, BB, TE
+    # raw_cl=True returns C_ell, shape (lmax+1, 4): TT, EE, BB, TE
     powers = results.get_lensed_scalar_cls(lmax=ell_max, CMB_unit='muK', raw_cl=True)
     ells = np.arange(powers.shape[0])
     cl_lens_bb = powers[:, 2]
@@ -91,11 +84,10 @@ def generate_templates(outdir: str = OUTDIR, ell_max: int = ELL_MAX) -> None:
 
 def generate_delensing_templates(outdir: str = OUTDIR,
                                   ell_max: int = ELL_MAX_DELENSING) -> None:
-    """Generate spectra needed for QE delensing: unlensed, lensed, and φφ."""
+    """Write the unlensed, lensed and φφ spectra used by QE delensing."""
     outdir = os.path.abspath(outdir)
     os.makedirs(outdir, exist_ok=True)
 
-    # Common cosmology
     pars = camb.CAMBparams()
     pars.set_cosmology(H0=67.4, ombh2=0.0224, omch2=0.120, tau=0.054)
     pars.InitPower.set_params(As=2.1e-9, ns=0.965, r=0)
@@ -108,7 +100,7 @@ def generate_delensing_templates(outdir: str = OUTDIR,
     # -------------------------------------------------------------------
     # Unlensed scalar C_ell: TT, EE, BB, TE
     # -------------------------------------------------------------------
-    # get_unlensed_scalar_cls: shape (lmax+1, 4) -> TT, EE, BB, TE
+    # shape (lmax+1, 4): TT, EE, BB, TE
     unlensed = results.get_unlensed_scalar_cls(
         lmax=ell_max, CMB_unit='muK', raw_cl=True
     )
@@ -139,8 +131,7 @@ def generate_delensing_templates(outdir: str = OUTDIR,
     # -------------------------------------------------------------------
     # Lensing potential C_L^{φφ}  (dimensionless)
     # -------------------------------------------------------------------
-    # get_lens_potential_cls returns [CL^{φφ}, CL^{φT}, CL^{φE}]
-    # shape (lmax+1, 3), in raw_cl mode these are C_L (not L(L+1)C_L/2pi)
+    # shape (lmax+1, 3): φφ, φT, φE; raw_cl=True returns C_L
     cl_phi = results.get_lens_potential_cls(lmax=ell_max, raw_cl=True)
     cl_phiphi = cl_phi[:, 0]
 

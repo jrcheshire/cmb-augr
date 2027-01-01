@@ -1,10 +1,8 @@
-"""Tests for augr.sbc — the simulation-based-calibration / coverage core.
+"""Tests of augr.sbc, the simulation-based calibration / coverage functions.
 
-The fast tests validate the core for an *exactly correct* likelihood with no MC pipeline:
-data drawn from N(mu, Sigma), Gaussian likelihood with that Sigma -> coverage must be
-nominal (and a deliberately too-narrow Sigma must under-cover, proving the test has power).
-This is the baseline that must hold before any MC verdict from the driver is trusted. The
-slow test is a tiny nside=16 end-to-end wiring smoke of the MC driver.
+With data from N(mu, Sigma) and a Gaussian likelihood of the same Sigma the coverage must be
+nominal, and with a too-narrow Sigma it must fall short. The slow test runs the MC driver
+``scripts/validate_hl_coverage_mc.py`` at nside=16.
 """
 
 from __future__ import annotations
@@ -27,11 +25,9 @@ _R_TRUE = 0.01
 
 
 def _gaussian_case(cov_scale_for_likelihood: float = 1.0):
-    """Single-field linear model + Gaussian draws; return (core, draws, r_grid, n_trials).
+    """Single-field linear model with Gaussian draws: (core, draws, r_grid, n_trials).
 
-    The likelihood covariance is ``cov_scale_for_likelihood * Sigma``; the draws always
-    use the true ``Sigma``. Scale 1.0 = correctly specified (nominal coverage); scale < 1
-    = too-narrow likelihood (under-coverage).
+    The draws use ``Sigma``, the likelihood ``cov_scale_for_likelihood * Sigma``.
     """
     ells = np.arange(2, 31, dtype=float)
     sm, _inst = build_cutsky_signal_model(
@@ -49,7 +45,7 @@ def _gaussian_case(cov_scale_for_likelihood: float = 1.0):
     gauss0 = GaussianLikelihood.from_external(sm, fid_vec, np.diag(cov_scale_for_likelihood * sigma_diag))
     hl0 = HLLikelihood.from_external(sm, fid_vec, c_total, np.diag(cov_scale_for_likelihood * sigma_diag))
 
-    floated: set[str] = set()  # conditional: isolate the likelihood-shape effect on r
+    floated: set[str] = set()  # r only
     prior_sig = {"A_lens": 0.25, "A_res": 0.3}
     nuis = sbc.NuisanceGrid.build(floated=floated, prior_sig=prior_sig, n_nuis_grid=21, n_sigma_nuis=5.0)
     base, t_r, t_l, t_res = sbc.linear_basis(sm, names)
@@ -74,7 +70,7 @@ def _coverage(rows, label, key):
 
 
 def test_synthetic_gaussian_coverage_is_nominal():
-    """Correctly-specified Gaussian: coverage matches the nominal level (the calibration baseline)."""
+    """With the correct covariance, coverage is nominal to 0.04 (68%) and 0.025 (95%)."""
     core, draws, r_grid, n_trials = _gaussian_case(cov_scale_for_likelihood=1.0)
     result = sbc.run_coverage(core, draws, r_true=_R_TRUE, r_grid=r_grid, n_trials=n_trials)
     rows = sbc.coverage_table(result)
@@ -86,11 +82,11 @@ def test_synthetic_gaussian_coverage_is_nominal():
 
 
 def test_too_narrow_cov_undercovers():
-    """A 4x-too-narrow likelihood covariance must under-cover (the test has power)."""
+    """A likelihood covariance 4x too small under-covers."""
     core, draws, r_grid, n_trials = _gaussian_case(cov_scale_for_likelihood=0.25)
     result = sbc.run_coverage(core, draws, r_true=_R_TRUE, r_grid=r_grid, n_trials=n_trials)
     rows = sbc.coverage_table(result)
-    assert _coverage(rows, "two-sided 0.68", "gauss") < 0.55  # nominal 0.68, clearly under
+    assert _coverage(rows, "two-sided 0.68", "gauss") < 0.55
 
 
 def test_nuisance_grid_conditional_is_singleton():
@@ -102,7 +98,7 @@ def test_nuisance_grid_conditional_is_singleton():
 
 @pytest.mark.slow
 def test_mc_coverage_smoke():
-    """End-to-end wiring smoke of the MC driver at nside=16 (fg=none, no network)."""
+    """The MC coverage driver runs at nside=16 without foregrounds and prints its verdicts."""
     pytest.importorskip("ducc0")
     script = Path(__file__).resolve().parents[1] / "scripts" / "validate_hl_coverage_mc.py"
     cmd = [
@@ -115,6 +111,6 @@ def test_mc_coverage_smoke():
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
     assert proc.returncode == 0, proc.stderr[-3000:]
     assert "MC-ensemble HL coverage" in proc.stdout
-    assert "self-debias (HEADLINE" in proc.stdout  # headline = the calibration measure
+    assert "self-debias (calibration)" in proc.stdout
     assert "cross-debias (diagnostic" in proc.stdout
     assert "KS verdict" in proc.stdout

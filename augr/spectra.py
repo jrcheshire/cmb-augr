@@ -1,10 +1,7 @@
-"""
-spectra.py — CMB BB power spectrum templates.
+"""spectra.py — CMB BB power spectrum templates.
 
-Loads precomputed C_ell^BB from CAMB data files and provides
-JAX-traceable interpolation for use in the Fisher forecast.
+Loads precomputed CAMB C_ell^BB and interpolates them (JAX-traceable):
 
-Convention:
     C_ell^{CMB,BB}(r, A_L) = r * C_ell^{tensor,r=1} + A_L * C_ell^{lensing}
 
 All spectra in μK² (C_ell, not D_ell).
@@ -17,7 +14,6 @@ import os
 import jax.numpy as jnp
 import numpy as np
 
-# Default data file locations (relative to this file)
 _DATA_DIR = os.path.join(os.path.dirname(__file__), "data")
 DEFAULT_LENS_FILE = os.path.join(_DATA_DIR, "camb_lens_nobb.dat")
 DEFAULT_TENSOR_FILE = os.path.join(_DATA_DIR, "camb_r1_nobb.dat")
@@ -26,13 +22,12 @@ DEFAULT_TENSOR_FILE = os.path.join(_DATA_DIR, "camb_r1_nobb.dat")
 class CMBSpectra:
     """CMB BB power spectrum templates for Fisher forecasting.
 
-    Holds precomputed lensing and tensor (r=1) C_ell^BB arrays and
-    interpolates to arbitrary ell grids. Both r and A_lens enter
-    linearly, so cl_bb() is JAX-differentiable in those parameters.
+    Both r and A_lens enter linearly. The spectra are zero outside each
+    template's ell range; the shipped templates end at ell = 500.
 
     Args:
-        lens_file:   Path to lensed-ΛCDM BB file (ell, C_ell columns).
-        tensor_file: Path to tensor r=1 BB file (ell, C_ell columns).
+        lens_file:   Path to lensed-ΛCDM BB file (ell, C_ell columns) [μK²].
+        tensor_file: Path to tensor r=1 BB file (ell, C_ell columns) [μK²].
     """
 
     def __init__(self,
@@ -50,15 +45,8 @@ class CMBSpectra:
         self.ell_min = max(int(self._ells_lens[0]), int(self._ells_tensor[0]))
         self.ell_max = min(int(self._ells_lens[-1]), int(self._ells_tensor[-1]))
 
-    # ------------------------------------------------------------------
-    # Public interface
-    # ------------------------------------------------------------------
-
     def cl_bb(self, ells: jnp.ndarray, r: float, A_lens: float = 1.0) -> jnp.ndarray:
         """Total CMB BB power: r * C_ell^tensor + A_lens * C_ell^lensing.
-
-        JAX-traceable in r and A_lens (both enter linearly).
-        Uses linear interpolation on the precomputed CAMB grids.
 
         Args:
             ells:   1-D array of multipole values to evaluate at.
@@ -73,27 +61,18 @@ class CMBSpectra:
         return r * cl_tensor_interp + A_lens * cl_lens_interp
 
     def cl_lensing(self, ells: jnp.ndarray) -> jnp.ndarray:
-        """Lensed ΛCDM BB spectrum (A_lens=1, r=0) at requested ells."""
+        """Lensed ΛCDM BB spectrum (A_lens=1, r=0) at requested ells [μK²]."""
         return self._interpolate(ells, self._ells_lens, self._cl_lens)
 
     def cl_tensor_r1(self, ells: jnp.ndarray) -> jnp.ndarray:
-        """Tensor BB spectrum for r=1 at requested ells."""
+        """Tensor BB spectrum for r=1 at requested ells [μK²]."""
         return self._interpolate(ells, self._ells_tensor, self._cl_tensor)
-
-    # ------------------------------------------------------------------
-    # Internal helpers
-    # ------------------------------------------------------------------
 
     @staticmethod
     def _interpolate(ells_out: jnp.ndarray,
                      ells_in: np.ndarray,
                      cl_in: jnp.ndarray) -> jnp.ndarray:
-        """Linear interpolation of cl_in from ells_in grid to ells_out.
-
-        Uses jnp.interp which is JAX-traceable (but not differentiable
-        w.r.t. ells_out — that's fine since ells are fixed integers).
-        Values outside [ells_in[0], ells_in[-1]] are set to zero.
-        """
+        """Linear interpolation from ells_in to ells_out; zero outside the input range."""
         return jnp.interp(ells_out, jnp.array(ells_in, dtype=float),
                           cl_in, left=0.0, right=0.0)
 
@@ -107,10 +86,12 @@ class CMBSpectra:
                            tau: float = 0.054,
                            As: float = 2.1e-9,
                            ns: float = 0.965) -> CMBSpectra:
-        """Generate templates using CAMB and write to output_dir.
+        """Generate templates with CAMB, write them to output_dir and load them.
 
-        Requires camb to be installed. For standard use, the precomputed
-        files shipped in augr/data/ are sufficient and CAMB is not needed at runtime.
+        Requires camb. The shipped templates come from
+        ``scripts/generate_camb_templates.py``, which runs the lensing
+        calculation to higher ell than ``ell_max``. This method does not, so
+        its lensing BB is low by 8-10% at ell <= 300 for the default ell_max.
         """
         import camb
 
@@ -123,7 +104,8 @@ class CMBSpectra:
         pars.set_cosmology(H0=H0, ombh2=ombh2, omch2=omch2, tau=tau)
         pars.InitPower.set_params(As=As, ns=ns, r=0)
         pars.WantTensors = False
-        pars.set_for_lmax(ell_max, lens_potential_accuracy=1)
+        # Lensed BB is sourced by modes far above ell_max.
+        pars.set_for_lmax(max(ell_max, 5000), lens_potential_accuracy=2)
         pars.Want_CMB_lensing = True
         results = camb.get_results(pars)
         powers = results.get_lensed_scalar_cls(lmax=ell_max, CMB_unit='muK', raw_cl=True)

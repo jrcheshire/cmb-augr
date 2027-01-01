@@ -66,12 +66,11 @@ class TestSkyPatch(unittest.TestCase):
             model.validate()
 
     def test_validate_noise_normalization(self):
-        """Noise weights must satisfy normalization."""
+        """validate raises when sum(f_sky * noise_weight) differs from the total f_sky."""
         model = SkyModel(patches=(
             SkyPatch("a", 0.3, 1.0, 1.0, noise_weight=2.0),
             SkyPatch("b", 0.2, 1.0, 1.0, noise_weight=1.0),
         ))
-        # sum(f_sky*w) = 0.6+0.2 = 0.8, total = 0.5 → fails
         with self.assertRaises(ValueError):
             model.validate()
 
@@ -79,29 +78,25 @@ class TestSkyPatch(unittest.TestCase):
 class TestScanStrategy(unittest.TestCase):
 
     def _depth_at_lat(self, ecl_lat_deg, spin=50.0, prec=45.0):
-        """Convenience wrapper: yearavg_depth_1d on ecliptic latitude (deg)."""
+        """yearavg_depth_1d at an ecliptic latitude in degrees."""
         theta_ecl = np.deg2rad(90.0 - np.atleast_1d(ecl_lat_deg))
         return float(np.array(yearavg_depth_1d(theta_ecl, spin, prec))[0])
 
     def test_poles_deeper_than_equator(self):
-        """Pixels near the ecliptic pole get more integration time than
-        the equator under the LiteBIRD-like default scan."""
+        """The default scan is deeper at ecliptic latitude 85 than at 5 deg."""
         self.assertGreater(self._depth_at_lat(85.0),
                            self._depth_at_lat(5.0))
 
     def test_symmetric(self):
-        """North and south ecliptic latitudes get equal depth (azimuthal
-        symmetry around the ecliptic pole)."""
+        """Ecliptic latitudes +80 and -80 deg get equal depth."""
         self.assertAlmostEqual(self._depth_at_lat(80.0),
                                self._depth_at_lat(-80.0), places=5)
 
     def test_zero_outside_range(self):
-        """Pixels outside the spherical-triangle support get zero depth.
+        """Latitudes the boresight never reaches get zero depth.
 
-        With spin=10, prec=20: spin axis colatitude in [70, 110]; for
-        ecl_lat=89 (theta_ecl=1) the triangle bound requires
-        9 <= theta_S <= 11, which has empty intersection with the
-        precession band -> density = 0 by construction.
+        With spin=10, prec=20 the spin axis stays within 20 deg of the ecliptic,
+        so the boresight reaches |latitude| <= 30 deg.
         """
         depth = self._depth_at_lat(89.0, spin=10.0, prec=20.0)
         self.assertEqual(depth, 0.0)
@@ -115,23 +110,18 @@ class TestLatBoundaries(unittest.TestCase):
         self.assertEqual(len(boundaries), 1)
         b_lo, b_hi = boundaries[0]
         self.assertAlmostEqual(b_hi, 90.0)
-        # f_sky = sin(90) - sin(b_lo) = 1 - sin(b_lo) = 0.5
-        # sin(b_lo) = 0.5, b_lo = 30°
+        # f_sky = 1 - sin(b_lo) = 0.5
         self.assertAlmostEqual(b_lo, 30.0, places=1)
 
     def test_two_patches_cover_correctly(self):
+        """Bands are contiguous from |b| = 90 deg down, each with the patch's f_sky."""
         patches = (
             SkyPatch("hi", 0.12, 1.0, 1.0),
             SkyPatch("lo", 0.20, 1.0, 1.0),
         )
         boundaries = _infer_lat_boundaries(patches)
-        # First patch: [b_lo1, 90], sin(90)-sin(b_lo1)=0.12
-        # → sin(b_lo1) = 0.88, b_lo1 ≈ 61.6°
-        # Second: [b_lo2, 61.6], sin(61.6)-sin(b_lo2) = 0.20
-        # → sin(b_lo2) = 0.68, b_lo2 ≈ 42.8°
         self.assertAlmostEqual(boundaries[0][1], 90.0)
         self.assertAlmostEqual(boundaries[0][0], boundaries[1][1], places=5)
-        # Check f_sky is recovered
         for i, p in enumerate(patches):
             b_lo, b_hi = boundaries[i]
             f_sky_recovered = math.sin(math.radians(b_hi)) - math.sin(
@@ -142,7 +132,7 @@ class TestLatBoundaries(unittest.TestCase):
 class TestPatchNoiseWeights(unittest.TestCase):
 
     def test_normalization(self):
-        """Weights should satisfy normalization constraint."""
+        """sum(f_sky * weight) equals the total f_sky."""
         patches = (
             SkyPatch("a", 0.15, 1.0, 1.0),
             SkyPatch("b", 0.20, 1.0, 1.0),
@@ -181,7 +171,7 @@ class TestDefaultModels(unittest.TestCase):
         self.assertEqual(len(model.patches), 1)
 
     def test_3patch_no_scan(self):
-        """Without scan, all noise_weights should be 1.0."""
+        """include_scan=False gives noise_weight = 1 everywhere."""
         model = default_3patch_model(include_scan=False)
         for p in model.patches:
             self.assertEqual(p.noise_weight, 1.0)
@@ -200,7 +190,7 @@ class TestInstrumentForPatch(unittest.TestCase):
         self.assertEqual(inst_p.f_sky, 0.1)
 
     def test_net_scaling(self):
-        """NET should scale by sqrt(f_sky_total / (f_sky_p * w_p))."""
+        """NET scales by sqrt(f_sky_total / (f_sky_p * w_p))."""
         inst = simple_probe()
         patch = SkyPatch("test", 0.1, 1.0, 1.0, noise_weight=1.5)
         inst_p = instrument_for_patch(inst, patch, 0.7)
@@ -244,13 +234,12 @@ class TestFiducialForPatch(unittest.TestCase):
         self.assertEqual(fid["A_lens"], FIDUCIAL_BK15["A_lens"])
 
     def test_moment_params_stay_global(self):
-        """Per Chluba+ 2017 Eq. 8 (arXiv:1701.00274), omega_{ij} =
-        <[p_i(r) - p_i_bar][p_j(r) - p_j_bar]> is a pure central moment
-        of spectral parameters across the sky, not bundled with the
-        amplitude.  So omega_d_* and omega_s_* stay global across
-        patches -- dustier patches don't automatically have larger
-        spectral-index variance."""
-        # Use non-zero omegas so any scaling would be visible
+        """omega_d_* and omega_s_* are not rescaled per patch.
+
+        omega_ij = <[p_i(r) - p_i_bar][p_j(r) - p_j_bar]> is a central moment of
+        the spectral parameters, independent of amplitude (Chluba+ 2017,
+        arXiv:1701.00274, Eq. 8).
+        """
         base = {**FIDUCIAL_MOMENT,
                 "omega_d_beta": 0.1, "omega_d_T": 0.05, "omega_d_betaT": 0.02,
                 "omega_s_beta": 0.08, "omega_s_c": 0.04, "omega_s_betac": 0.01}
@@ -281,26 +270,20 @@ class TestParameterSharing(unittest.TestCase):
         self.assertFalse(_is_per_patch("beta_dust"))
 
     def test_moment_omega_is_global(self):
-        """Moment-expansion omega_* params are sky-level variances of
-        spectral parameters (Chluba+ 2017 Eq. 8), not amplitudes -- so
-        they stay global across patches."""
+        """The omega_* parameters are global (Chluba+ 2017 Eq. 8)."""
         for name in ("omega_d_beta", "omega_d_T", "omega_d_betaT",
                      "omega_s_beta", "omega_s_c", "omega_s_betac"):
             self.assertFalse(_is_per_patch(name),
                              f"{name} should be global per Chluba+ 2017")
 
     def test_decorrelation_and_curvature_are_global(self):
-        """Delta_dust, Delta_sync (decorrelation) and c_sync (spectral
-        curvature) are SED-shape parameters, not amplitudes, so they
-        stay global and are not scaled per patch."""
+        """Delta_dust, Delta_sync and c_sync are SED-shape parameters, so global."""
         self.assertFalse(_is_per_patch("Delta_dust"))
         self.assertFalse(_is_per_patch("Delta_sync"))
         self.assertFalse(_is_per_patch("c_sync"))
 
     def test_fiducial_for_patch_does_not_scale_decorrelation(self):
-        """fiducial_for_patch must leave Delta_dust, Delta_sync, c_sync
-        unchanged -- scaling them by A_dust_scale / A_sync_scale could
-        push them out of their physical range."""
+        """fiducial_for_patch scales the amplitudes and leaves Delta_* and c_sync alone."""
         base = {
             "A_dust": 4.7, "A_sync": 1.5,
             "Delta_dust": 0.3, "Delta_sync": 0.2, "c_sync": -0.05,
@@ -319,11 +302,10 @@ class TestParameterSharing(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class TestMultiPatchFisher(unittest.TestCase):
-    """Integration tests for MultiPatchFisher."""
+    """MultiPatchFisher with the Gaussian foreground model."""
 
     @classmethod
     def setUpClass(cls):
-        """Build shared objects (expensive — do once)."""
         cls.cmb = CMBSpectra()
         cls.inst = simple_probe()
         cls.fg_gauss = GaussianForegroundModel()
@@ -333,10 +315,9 @@ class TestMultiPatchFisher(unittest.TestCase):
         cls.signal_kwargs = {"ell_max": 300, "delta_ell": 35}
 
     def test_single_patch_recovery(self):
-        """Single-patch MultiPatchFisher must match FisherForecast."""
+        """One patch gives the FisherForecast sigma(r), to 6 decimal places."""
         sky = single_patch_model(self.inst.f_sky)
 
-        # Single-patch via MultiPatchFisher
         mpf = MultiPatchFisher(
             self.inst, self.fg_gauss, self.cmb, sky,
             self.fid_gauss,
@@ -347,7 +328,6 @@ class TestMultiPatchFisher(unittest.TestCase):
         mpf.compute()
         sr_multi = mpf.sigma("r")
 
-        # Direct FisherForecast
         sig = SignalModel(self.inst, self.fg_gauss, self.cmb,
                           **self.signal_kwargs)
         ff = FisherForecast(sig, self.inst, self.fid_gauss,
@@ -401,9 +381,31 @@ class TestMultiPatchFisher(unittest.TestCase):
         self.assertTrue(np.isfinite(sr), f"sigma(r) = {sr}")
         self.assertGreater(sr, 0)
 
+    def test_prior_on_a_shared_parameter_counts_once(self):
+        """A prior adds 1/sigma^2 once for a shared parameter, in the joint fit and in every
+        subset of patches, and once per patch for an amplitude."""
+        def fit(priors):
+            mpf = MultiPatchFisher(
+                self.inst, self.fg_gauss, self.cmb, default_3patch_model(), self.fid_gauss,
+                priors=priors, fixed_params=self.fixed_gauss, signal_kwargs=self.signal_kwargs)
+            mpf.compute()
+            return mpf
+
+        # Powers of two far below the data's information, so the difference is exact enough.
+        with_prior, without = fit({"beta_dust": 2.0**-10, "A_dust": 2.0**-4}), fit({})
+        names = with_prior.combined_parameter_names
+        for patches in ([0], [0, 2], [0, 1, 2]):
+            added = np.diag(np.asarray(with_prior._combine(patches) - without._combine(patches)))
+            want = np.zeros(added.size)
+            want[names.index("beta_dust")] = 2.0**20
+            n_global = with_prior._n_global
+            i_dust = with_prior._per_patch_free.index("A_dust")
+            want[[n_global + b * with_prior._n_per_patch + i_dust
+                  for b in range(len(patches))]] = 2.0**8
+            np.testing.assert_allclose(added, want, rtol=1e-6, atol=1e-3)
+
     def test_dusty_patch_hurts(self):
-        """Adding a very dusty patch should not improve sigma(r)
-        vs clean patches alone (for this simple instrument)."""
+        """sigma(r) stays finite when a patch with 50x the dust is added."""
         clean_only = SkyModel(patches=(
             SkyPatch("clean", 0.12, 1.0, 1.0),
         ))
@@ -431,10 +433,6 @@ class TestMultiPatchFisher(unittest.TestCase):
         mpf_dusty.compute()
         sr_dusty = mpf_dusty.sigma("r")
 
-        # Adding a dusty patch might help or hurt depending on mode count
-        # vs foreground penalty. But with A_dust_scale=50x and simple probe,
-        # the foreground penalty should dominate. At minimum, sigma(r) should
-        # be finite.
         self.assertTrue(np.isfinite(sr_dusty))
 
     def test_sigma_vs_fsky_curve(self):
@@ -449,10 +447,8 @@ class TestMultiPatchFisher(unittest.TestCase):
         mpf.compute()
         curve = mpf.sigma_vs_fsky_curve()
         self.assertEqual(len(curve), 3)
-        # f_sky should be monotonically increasing
         for i in range(len(curve) - 1):
             self.assertLess(curve[i]["f_sky"], curve[i + 1]["f_sky"])
-        # All sigma_r should be finite
         for entry in curve:
             self.assertTrue(np.isfinite(entry["sigma_r"]),
                             f"sigma_r = {entry['sigma_r']} for "
@@ -472,8 +468,7 @@ class TestMultiPatchFisher(unittest.TestCase):
         self.assertIn("best_sigma_r", result)
         self.assertTrue(np.isfinite(result["best_sigma_r"]))
         self.assertGreater(len(result["best_patches"]), 0)
-        # Should have 2^3 - 1 = 7 subsets
-        self.assertEqual(len(result["all_subsets"]), 7)
+        self.assertEqual(len(result["all_subsets"]), 7)  # 2^3 - 1
 
     def test_summary_runs(self):
         sky = default_3patch_model(include_scan=False)
@@ -492,7 +487,7 @@ class TestMultiPatchFisher(unittest.TestCase):
 
 
 class TestMultiPatchMoment(unittest.TestCase):
-    """Test with moment expansion foreground model."""
+    """MultiPatchFisher with the moment-expansion foreground model."""
 
     @classmethod
     def setUpClass(cls):
@@ -505,7 +500,7 @@ class TestMultiPatchMoment(unittest.TestCase):
         cls.signal_kwargs = {"ell_max": 300, "delta_ell": 35}
 
     def test_moment_single_patch_recovery(self):
-        """Moment expansion also recovers single-patch result."""
+        """One patch gives the FisherForecast sigma(r), to 6 decimal places."""
         sky = single_patch_model(self.inst.f_sky)
         mpf = MultiPatchFisher(
             self.inst, self.fg, self.cmb, sky, self.fid,
@@ -525,26 +520,19 @@ class TestMultiPatchMoment(unittest.TestCase):
         self.assertAlmostEqual(sr_multi, sr_single, places=6)
 
     def test_moment_per_patch_params_counted(self):
-        """Both Gaussian and Moment models have the same per-patch params
-        (just A_dust + A_sync): the moment omega_* are sky-level
-        variances per Chluba+ 2017, so they stay global.  The moment
-        model has more *global* params than Gaussian, not more per-patch.
-        """
+        """Only A_dust and A_sync are per-patch in the moment model."""
         sky = default_3patch_model(include_scan=False)
         mpf = MultiPatchFisher(
             self.inst, self.fg, self.cmb, sky, self.fid,
             priors=self.priors, fixed_params=self.fixed,
             signal_kwargs=self.signal_kwargs,
         )
-        # A_dust, A_sync scale per patch; everything else is global.
         self.assertEqual(mpf._n_per_patch, 2)
 
 
 class TestMultiPatchDelensedAndResidualModes(unittest.TestCase):
-    """MultiPatchFisher must derive its parameter list from an actual
-    SignalModel so that delensed mode (no A_lens) and residual-template
-    mode (adds A_res) are handled correctly. Pre-fix, multipatch.py
-    hard-coded an ["r", "A_lens"] prefix and missed both cases."""
+    """The parameter list follows the SignalModel: delensed mode has no A_lens, and a
+    residual template adds a global A_res."""
 
     @classmethod
     def setUpClass(cls):
@@ -583,8 +571,6 @@ class TestMultiPatchDelensedAndResidualModes(unittest.TestCase):
         template = jnp.full(n_ells, 1e-6)
         template_ells = jnp.arange(n_ells, dtype=float)
         signal_kwargs = {"ell_max": ell_max, "delta_ell": 35}
-        # A_res lives in the foreground model now: compose the residual
-        # template on top of the parametric Gaussian model.
         fg = CompositeForegroundModel(
             [GaussianForegroundModel(),
              ResidualTemplateForegroundModel(template, template_ells)])

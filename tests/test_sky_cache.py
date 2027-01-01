@@ -1,9 +1,9 @@
 """Tests for the foreground-sky cache (save_sky_cache / load_sky_cache + bypass).
 
-The cache lets a pysm3-less env (the aarch64 GPU) rebuild a cut-sky MC context from a
-precomputed sky ensemble. These tests use a CMB-only ctx (fg_model=None) so they need no
-pysm3 and run no forward (var_pix_ref supplied -> the setup clean is skipped): they cover
-the serialization roundtrip, the make_cutsky_mc_context bypass, and its validation.
+The cache lets an environment without pysm3 rebuild a cut-sky MC context from a
+precomputed sky ensemble. Covered: the serialization roundtrip, the
+make_cutsky_mc_context bypass and its validation. The contexts are CMB-only
+(``fg_model=None``) with ``var_pix_ref`` supplied, so no pysm3 and no setup clean is needed.
 """
 
 from __future__ import annotations
@@ -106,8 +106,7 @@ def test_sky_cache_roundtrip(tmp_path):
     assert np.array_equal(np.asarray(cache.noise_keys), np.asarray(ctx.noise_keys))
     assert cache.harmonic_skies.fg_eb_alm is None  # CMB-only ctx
 
-    # A MASTER ctx carries no var_pix_ref at all; the absence must survive the
-    # round trip as None rather than resurfacing as 0.0 or NaN.
+    # A MASTER ctx carries no var_pix_ref; it must come back as None, not 0.0 or NaN.
     ctx_none = _build_ctx(n_sims=3, base_seed=7, var_pix_ref=None, estimator="master")
     assert ctx_none.var_pix_ref is None
     p_none = str(tmp_path / "cache_no_vpr.npz")
@@ -122,8 +121,7 @@ def test_make_ctx_from_cache_bypasses_generation(tmp_path):
     save_sky_cache(p, ctx_a, fg_model="none")
     cache = load_sky_cache(p)
 
-    # n_sims=999 / base_seed=0 here are deliberately wrong -- they must be ignored in favor
-    # of the cached ensemble (proving generation is bypassed).
+    # n_sims=999 / base_seed=0 are deliberately wrong: the cached ensemble must win.
     ctx_b = _build_ctx(
         harmonic_skies=cache.harmonic_skies,
         noise_keys=cache.noise_keys,
@@ -141,7 +139,7 @@ def test_make_ctx_from_cache_bypasses_generation(tmp_path):
 
 
 def test_fg_alm_roundtrip(tmp_path):
-    """The foreground alm (has_fg=True, the headline path) round-trip -- no pysm3 needed."""
+    """The foreground alm (``has_fg=True``) round-trips; a synthetic ensemble stands in for PySM."""
     ctx = _build_ctx(
         n_sims=2
     )  # CMB-only; inject a synthetic FG ensemble to exercise has_fg
@@ -172,7 +170,7 @@ def test_cache_bypass_validation():
             harmonic_skies=hs, noise_keys=ctx.noise_keys, var_pix_ref=None,
             estimator="wiener",
         )
-    # ...and MASTER builds happily without one, since it never reads inv_noise.
+    # MASTER never reads inv_noise, so it builds without one.
     master = _build_ctx(
         harmonic_skies=hs, noise_keys=ctx.noise_keys, var_pix_ref=None,
         estimator="master",
@@ -182,11 +180,9 @@ def test_cache_bypass_validation():
 
 
 def test_sky_cache_carries_the_lensing_split(tmp_path):
-    """A split ensemble survives the round trip, and rebuilds into a delens-capable ctx.
+    """A split ensemble survives the round trip and rebuilds into a delensing-capable context.
 
-    The production EIG runs load their skies from this cache on pysm3-less nodes, so
-    a cache that dropped ``cmb_b_lens_alm`` would strand them at A_lens = 1 -- the
-    exact bias the delensing seam exists to remove.
+    A cache without ``cmb_b_lens_alm`` would fix the rebuilt context at A_lens = 1.
     """
     ctx = _build_ctx(n_sims=3, base_seed=11, split_lensing=True)
     p = str(tmp_path / "split.npz")
@@ -208,8 +204,7 @@ def test_sky_cache_carries_the_lensing_split(tmp_path):
 
 
 def test_unsplit_cache_refuses_a_delensing_context(tmp_path):
-    """Asking for split_lensing against a cache without it raises, rather than
-    silently rebuilding an ensemble that cannot delens."""
+    """split_lensing=True against a cache without the split raises ValueError."""
     ctx = _build_ctx(n_sims=3, base_seed=12)
     p = str(tmp_path / "plain.npz")
     save_sky_cache(p, ctx, fg_model="none", base_seed=12)
@@ -238,9 +233,9 @@ def _fake_fg():
 def fake_pysm(monkeypatch):
     """Replace PySM generation with a call-counting fake; ``static`` sets the preset type.
 
-    Patches the per-band generator in ``compsep_sims`` (reached by both the per-sim
-    ``harmonic_sky`` path and the real ``static_fg_eb_alm``), so the count is the
-    number of PySM runs whichever path builds the ensemble.
+    Patches the per-band generator in ``compsep_sims``, which both the per-sim
+    ``harmonic_sky`` path and ``static_fg_eb_alm`` reach, so the count is the number of
+    PySM runs on either path.
     """
     import augr.compsep_sims as cs
     import augr.spectrum_stages as ss
@@ -269,9 +264,8 @@ def _assert_same_ensemble(a, b):
 def test_static_fg_is_generated_once_and_matches_per_sim_generation(fake_pysm):
     """A static preset runs PySM once, not n_sims times, and builds the same ensemble.
 
-    The stochastic leg is the anti-vacuity half: it must still generate per sim, or a
-    builder that always shared would pass the first leg while replacing a genuinely
-    varying foreground with one realization.
+    A stochastic preset must still generate per sim; this leg fails for a builder that
+    always shares one realization.
     """
     n_sims = 4
     fake_pysm["static"] = False

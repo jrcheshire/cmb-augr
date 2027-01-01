@@ -19,7 +19,6 @@ class TestYearAvgHK1D(unittest.TestCase):
         self.assertEqual(out.dtype, jnp.complex128)
 
     def test_scalar_input_works(self):
-        # JAX 0-d arrays should work; check shape is preserved.
         out = yearavg_h_k_1d(jnp.array(np.radians(60.0)), k=2)
         self.assertEqual(out.shape, ())
 
@@ -29,12 +28,7 @@ class TestYearAvgHK1D(unittest.TestCase):
         self.assertEqual(out.shape, (17,))
 
     def test_amplitude_bound(self):
-        """|h_k| <= 1 on the observed sky (it's an average of unit complex).
-
-        Sample the bulk of the LiteBIRD-config support and check
-        magnitudes are in [0, 1] up to a small numerical slack from
-        the Chebyshev quadrature.
-        """
+        """|h_k| <= 1 in the bulk of the default scan, with 1e-3 quadrature slack."""
         thetas = jnp.linspace(np.radians(15.0), np.radians(165.0), 25)
         for k in (1, 2, 4):
             h = yearavg_h_k_1d(thetas, k=k)
@@ -45,7 +39,6 @@ class TestYearAvgHK1D(unittest.TestCase):
         thetas = jnp.linspace(np.radians(15.0), np.radians(165.0), 25)
         for k in (2, 4):
             h = yearavg_h_k_1d(thetas, k=k)
-            # Imag should be exactly 0 mod floating-point noise.
             np.testing.assert_allclose(jnp.imag(h), 0.0, atol=1e-12)
 
     def test_odd_k_real_near_zero(self):
@@ -56,30 +49,22 @@ class TestYearAvgHK1D(unittest.TestCase):
             np.testing.assert_allclose(jnp.real(h), 0.0, atol=1e-12)
 
     def test_litebird_reference_values(self):
-        """Spot-check against the Falcons-validated LiteBIRD numbers.
+        """h_1, h_2, h_4 at three colatitudes for the default spin 50, precession 45 deg.
 
-        Values come from the validation pipeline at
-        scripts/falcons_validation/, which agreed with Falcons.jl to
-        ~0.001 absolute. Tolerance here is 0.005 to allow for
-        Chebyshev convergence with n_quad=200.
+        References from scripts/falcons_validation/compare_yearavg.py
+        (scipy.integrate.quad), which agree with Falcons.jl to ~0.001 absolute.
+        Tolerance 0.005 covers the quadrature at the default n_quad=200.
         """
         theta = jnp.array([np.radians(33.0), np.radians(60.0), np.radians(90.0)])
-        # spin=50, prec=45 are the augr defaults (LiteBIRD config).
         h_1 = yearavg_h_k_1d(theta, k=1)
         h_2 = yearavg_h_k_1d(theta, k=2)
         h_4 = yearavg_h_k_1d(theta, k=4)
-        # Reference values from compare_yearavg.py at n_quad=4001 (scipy.quad).
         np.testing.assert_allclose(jnp.imag(h_1), [-0.2410, -0.1898, 0.0], atol=0.005)
         np.testing.assert_allclose(jnp.real(h_2), [0.3841, 0.2649, -0.0466], atol=0.005)
         np.testing.assert_allclose(jnp.real(h_4), [0.1814, -0.0263, -0.2896], atol=0.005)
 
     def test_north_south_symmetry(self):
-        """h_k under theta_ecl -> pi - theta_ecl: even k same, odd k flips sign.
-
-        Year-averaged map is symmetric across the ecliptic equator
-        (both hemispheres see the scan equally). For even k the real
-        h_k is symmetric; for odd k the imaginary h_k is antisymmetric.
-        """
+        """Under theta_ecl -> pi - theta_ecl, h_k is even for even k and odd for odd k."""
         thetas = jnp.array([np.radians(t) for t in (20, 30, 50, 70)])
         thetas_mirror = jnp.pi - thetas
         for k in (1, 2, 4):
@@ -91,11 +76,10 @@ class TestYearAvgHK1D(unittest.TestCase):
                 np.testing.assert_allclose(jnp.imag(h), -jnp.imag(h_mirror), atol=1e-3)
 
     def test_unsupported_input_returns_nan(self):
-        """theta_ecl outside the precession+spin support gives NaN.
+        """theta_ecl that the scan does not reach gives NaN.
 
-        With spin=20, prec=10, the support [|prec - spin|, prec + spin]
-        is theta_ecl in [10 deg, 30 deg] ish; theta_ecl = 60 deg is well
-        outside.
+        The scan covers |90 - theta_ecl| < prec + spin = 30 deg, so 60 deg is
+        on the edge of the support.
         """
         out = yearavg_h_k_1d(
             jnp.array([np.radians(60.0)]),
@@ -111,12 +95,7 @@ class TestYearAvgHK1D(unittest.TestCase):
                 yearavg_h_k_1d(jnp.array([np.radians(60.0)]), k=bad_k)
 
     def test_jax_grad_runs(self):
-        """jax.grad with respect to spin_angle_deg returns a finite number.
-
-        Differentiability is the design goal of the Chebyshev
-        substitution; this just sanity-checks that nothing in the
-        chain breaks under autodiff.
-        """
+        """jax.grad with respect to spin_angle_deg is finite."""
         def g(spin_deg):
             return jnp.real(
                 yearavg_h_k_1d(
@@ -137,25 +116,18 @@ class TestHKMap(unittest.TestCase):
         self.assertEqual(m.dtype, jnp.complex128)
 
     def test_ecliptic_frame_consistency(self):
-        """coord='E' map equals yearavg_h_k_1d at each pixel's colatitude.
-
-        No rotation in the ecliptic-frame path; map is literally the
-        analytic 1-D function evaluated on the HEALPix grid.
-        """
+        """coord='E' map equals yearavg_h_k_1d at each pixel's colatitude (atol 1e-12)."""
         nside = 16
         m = h_k_map(nside=nside, coord="E", k=2)
         npix = hp.nside2npix(nside)
         theta, _ = hp.pix2ang(nside, np.arange(npix))
         expected = yearavg_h_k_1d(jnp.asarray(theta), k=2)
-        # Comparing complex arrays; allow tiny numerical noise.
         np.testing.assert_allclose(np.asarray(m), np.asarray(expected), atol=1e-12)
 
     def test_galactic_rotation_changes_map(self):
-        """coord='G' is not the same as coord='E' for non-trivial colatitudes."""
+        """The coord='G' map differs from the coord='E' map."""
         m_e = np.asarray(h_k_map(nside=16, coord="E", k=2))
         m_g = np.asarray(h_k_map(nside=16, coord="G", k=2))
-        # They must differ in at least some pixels (they describe the
-        # same h_k field viewed in different frames).
         self.assertFalse(np.allclose(m_e, m_g, equal_nan=True))
 
     def test_coord_invalid_raises(self):
@@ -163,18 +135,13 @@ class TestHKMap(unittest.TestCase):
             h_k_map(nside=8, coord="X")
 
     def test_extreme_planck_config_runs(self):
-        """spin=85, prec=7.5 (Planck-extreme) runs without numerical failure.
+        """spin=85, prec=7.5 deg (Planck-like) gives finite h_k near the ecliptic.
 
-        Reaches close to the singular limit where prec is small and
-        the Chebyshev support is tight; we only verify it runs and
-        the bulk of the sky has finite values, not the absolute
-        accuracy (the validation pipeline shows pole regions deviate
-        from Falcons under this config because of non-ergodicity).
+        Accuracy is not checked: the precession band is narrow here, and near
+        the poles the ergodic form differs from Falcons.jl.
         """
         m = h_k_map(nside=16, spin_angle_deg=85.0, precession_angle_deg=7.5,
                     k=2, coord="E")
-        # The observed band is theta_ecl in [|prec-spin|, prec+spin] = [77.5, 92.5];
-        # equator colatitude theta=90 should yield finite h_k.
         npix = hp.nside2npix(16)
         theta, _ = hp.pix2ang(16, np.arange(npix))
         eq_band = (theta > np.radians(85)) & (theta < np.radians(95))
@@ -206,7 +173,6 @@ class TestPackCosSin(unittest.TestCase):
         """Splitting an h_k_map output and packing back gives the original."""
         m = h_k_map(nside=8, coord="E", k=2)
         m_np = np.asarray(m)
-        # Drop NaN pixels for the round-trip check.
         finite = np.isfinite(np.real(m_np))
         cos_map = np.real(m_np)[finite]
         sin_map = -np.imag(m_np)[finite]

@@ -1,46 +1,21 @@
-"""spectrum_stages.py — cut-sky masked-Wiener Monte-Carlo spectrum stage.
+"""spectrum_stages.py — Monte-Carlo covariance of cut-sky B-mode bandpowers after cleaning.
 
-The full-sky in-house path (:func:`augr.nilc_forecast.nilc_spectra`) forms cleaned
-B-mode spectra with ``alm2cl`` and a scalar ``1/f_sky`` correction — it does not model
-realistic sky coverage, where the spin-2 E/B split is ambiguous and the leaked-E
-*cosmic variance* inflates the B error bars by a mask-dependent factor. This module is
-the cut-sky replacement: a Monte-Carlo ensemble that, per sim,
+For each simulation: build the band maps (CMB E+B, foregrounds, noise), clean them with a
+:class:`augr.cleaning.Cleaner`, estimate binned ``C_ℓ^{BB}`` on the masked sky, debias, and
+take the sample covariance for ``FisherForecast(external_covariance=...)``.
 
-1. builds a per-band sky (CMB E+B + optional PySM FG) + noise,
-2. runs a **spin-2 Q/U cleaner** (``clean_e=True``) → cleaned Q/U map at the common
-   resolution ``B_c``,
-3. estimates the cut-sky ``C_ℓ^{BB}`` with the masked-Wiener filter
-   (:func:`augr.masking.masked_wiener_bb`) and bins it,
-4. debiases (multiplicative transfer ``F_b`` + additive E→B leakage),
+* :func:`mc_cutsky_bandpowers`: eager, process-pool ensemble; masked-Wiener estimator.
+* :func:`make_cutsky_mc_context` + :func:`mc_cutsky_cov_traced`: differentiable in the band
+  noise, beams, mask and delensing residual; MASTER or masked-Wiener estimator.
 
-and returns the per-sim debiased bandpowers plus their Monte-Carlo covariance
-(:func:`augr.covariance.mc_bandpower_covariance`) for
-``FisherForecast(external_covariance=...)``.
+The masked-Wiener transfer ``F_b`` and E→B leakage are measured by projecting each sim's CMB
+through that sim's own cleaner weights. Do not clean B-only or E-only sims separately: ILC
+weights depend on the data, so that would calibrate a different filter. The debias rescales
+the covariance, ``diag(1/F) Cov(C_rec) diag(1/F)``, onto beam-free bandpowers.
 
-Transfer / leakage via projection (not re-cleaning)
----------------------------------------------------
-The multiplicative transfer ``F_b`` (filter suppression of true B) and the additive
-E→B leakage template come from **projecting the CMB component of each sim through that
-sim's own cleaner weights**, not from separately re-cleaning B-only / E-only sims. For
-a *blind* ILC the weights are realization-dependent (derived from the full data), so
-re-cleaning a foreground-free B-only sim would solve a different (noise-only)
-covariance and measure the transfer of a differently-weighted map. Projecting the CMB
-component through the matched full-sim weights — exactly the decomposition
-:func:`augr.nilc_forecast.nilc_spectra` already uses for ``nl_post`` / ``cl_residual_fg``
-— is self-consistent and keeps ``F_b`` / leakage free of noise and FG-residual
-contamination. On the full sky a pure-E map carries no B and vice versa, so
-``result.project`` (B) and ``result.project_e`` (E) cleanly separate the cleaned CMB-B
-(transfer) from the cleaned CMB-E (leakage) out of the single ``cmb_qu`` band set.
-
-Because the leakage enters the debias as a per-bin *additive constant* and the transfer
-as a per-bin *multiplicative rescale*, neither shifts the **covariance** beyond the
-deterministic ``Cov_debiased = diag(1/F) · Cov(C_rec) · diag(1/F)`` — they set the data
-vector, while the σ(r) width is carried by ``Cov(C_rec)`` rescaled onto the true,
-beam-free bandpower scale (matching the Fisher Jacobian).
-
-Conventions follow :mod:`augr.masking`: galactic-frame maps, sharp ``|b|``-cut mask
-folded into ``inv_noise``, signal priors fixed at r=0 (lensed EE / lensing BB) and
-beamed by ``B_c`` so the transfer absorbs ``B_c²`` on debias.
+Conventions follow :mod:`augr.masking`: Galactic-frame RING maps in μK, and priors at r = 0
+beamed by the common resolution ``B_c``, so that ``F_b`` absorbs ``B_c²``.
+See ``docs/cut_sky.md``.
 """
 
 from __future__ import annotations
@@ -77,43 +52,32 @@ from .spectra import CMBSpectra
 
 @dataclass(frozen=True)
 class CutskyMC:
-    """Output of :func:`mc_cutsky_bandpowers`: debiased bandpowers + MC covariance.
+    """Output of :func:`mc_cutsky_bandpowers`: debiased bandpowers and their MC covariance.
 
     Attributes
     ----------
     debiased_bandpowers
-        Per-sim debiased binned ``C_b^{BB}`` (beam-free, true scale), ``(n_sims,
-        n_bins)`` — the ensemble whose sample covariance is :attr:`covariance` and
-        whose mean is :attr:`mean_bandpower`.
+        Per-sim debiased binned ``C_b^{BB}`` (beam-free), ``(n_sims, n_bins)``.
     covariance
-        Hartlap-corrected MC covariance ``(n_bins, n_bins)`` for
+        Their Hartlap-corrected sample covariance ``(n_bins, n_bins)``, for
         ``FisherForecast(external_covariance=...)``.
     transfer, leakage
-        The debias pieces: multiplicative transfer ``F_b`` (from the cleaned CMB-B
-        through the masked-Wiener filter) and additive E→B leakage template ``leak_b``
-        (from the cleaned CMB-E), each ``(n_bins,)``.
+        Transfer ``F_b`` (from the cleaned CMB B) and additive E→B leakage (from the cleaned
+        CMB E), each ``(n_bins,)``.
     mean_bandpower
-        Ensemble-mean debiased bandpower ``(n_bins,)`` (the data vector; not used by
-        the σ(r) width, which depends only on the Jacobian and covariance).
+        Ensemble mean of ``debiased_bandpowers``, ``(n_bins,)``.
     f_sky
-        Realized sky fraction ``⟨mask⟩``.
+        Mean of the mask.
     n_sims, var_pix_ref
-        Ensemble size and the per-pixel noise variance used in the Wiener filter's
-        ``inv_noise`` (a filter knob; a mismatch only de-tunes the filter, absorbed by
-        ``F_b``).
+        Ensemble size, and the per-pixel noise variance [μK²] of the Wiener filter.
     rec_full
-        The RAW (pre-debias) per-sim bandpowers ``(n_sims, n_bins)``, before the
-        ``F_b`` / ``leak_b`` correction is applied. Optional (``None`` by default);
-        populated by :func:`mc_cutsky_bandpowers`. Lets a caller cross-debias one
-        ensemble's raw recs with another ensemble's frozen ``transfer`` / ``leakage``
-        (e.g. an SBC train/test split — see ``augr.sbc``).
+        Raw (pre-debias) per-sim bandpowers ``(n_sims, n_bins)``, e.g. to debias one ensemble
+        with another's ``transfer`` / ``leakage``.
     rec_transfer
-        The per-sim RAW transfer-leg bandpowers ``(n_sims, n_bins)`` (cleaned CMB-B
-        through the filter) whose mean over ``true_bb_binned`` is :attr:`transfer`;
-        gives the transfer's MC error. Populated by :func:`mc_cutsky_bandpowers`.
+        Raw per-sim transfer-leg bandpowers ``(n_sims, n_bins)``. Their mean over the binned
+        truth is ``transfer``, so their scatter gives its MC error.
     wiener_max_rel_residual, wiener_max_n_iter
-        Worst final CG relative residual and largest iteration count over every
-        masked-Wiener solve in the ensemble (see :func:`mc_cutsky_bandpowers`).
+        Largest final CG relative residual and iteration count over all solves.
     """
 
     debiased_bandpowers: np.ndarray
@@ -131,11 +95,9 @@ class CutskyMC:
 
 
 def beamed_prior(cl: jax.Array, common_fwhm_arcmin: float, lmax: int) -> jax.Array:
-    """Beam a beam-free signal prior by the common-resolution beam ``B_c²``.
+    """Signal prior ``cl · beam_bl(ℓ, B_c)²`` on ℓ = 0..lmax, clipped at 0.
 
-    The masked-Wiener priors describe the *data* (beamed) covariance, so the lensed-EE
-    / lensing-BB priors are multiplied by ``beam_bl(ℓ, B_c)²``; the transfer ``F_b``
-    then absorbs the ``B_c²`` and debias recovers the beam-free ``C_ℓ``.
+    The masked-Wiener priors describe the beamed data. ``cl`` is beam-free [μK²].
     """
     bl = beam_bl(jnp.arange(int(lmax) + 1, dtype=float), float(common_fwhm_arcmin))
     return jnp.clip(jnp.asarray(cl)[: int(lmax) + 1], 0.0, None) * bl**2
@@ -156,14 +118,10 @@ def cutsky_bb_bandpower(
     precond=None,
     return_info: bool = False,
 ):
-    """Raw binned ``C_b^{BB}`` of one cleaned Q/U map via the masked-Wiener estimator.
+    """Raw binned ``C_b^{BB}`` ``(n_bins,)`` of one cleaned Q/U map, masked-Wiener estimator.
 
-    Thin compose of :func:`augr.masking.masked_wiener_bb` (filter-suppressed,
-    leakage-contaminated per-ℓ B power) and :func:`augr.masking.bin_spectrum`. The
-    debias (:func:`augr.masking.debias_bandpower`) is applied at the ensemble level by
-    :func:`mc_cutsky_bandpowers`. ``precond`` / ``return_info`` pass through to
-    :func:`augr.masking.masked_wiener_eb_alm`; ``return_info`` gives ``(binned,
-    SolveInfo)``.
+    Not debiased. Arguments as in :func:`augr.masking.masked_wiener_bb` and
+    :func:`augr.masking.bin_spectrum`; ``return_info`` gives ``(binned, SolveInfo)``.
     """
     out = mk.masked_wiener_bb(
         cleaned_qu,
@@ -197,8 +155,8 @@ def cutsky_bb_bandpower_dense(
     """Raw binned ``C_b^{BB}`` of a stack of cleaned Q/U maps ``(n, 2, npix)`` → ``(n, n_bins)``.
 
     :func:`cutsky_bb_bandpower` with the direct solve
-    (:func:`augr.masking.masked_wiener_bb_dense`): every map in one pair of triangular
-    solves. ``return_info`` gives ``(binned, SolveInfo)`` with per-map residuals.
+    (:func:`augr.masking.masked_wiener_bb_dense`). ``return_info`` gives ``(binned,
+    SolveInfo)`` with per-map residuals.
     """
     out = mk.masked_wiener_bb_dense(
         cleaned_qu_legs, inv_noise, factor, nside=int(nside), lmax=int(lmax),
@@ -213,8 +171,8 @@ _WIENER_LEGS = ("data", "transfer (CMB B)", "leakage (CMB E)", "fg_residual")
 
 
 def _wiener_unconverged(n_iter, rel_residual, max_iter: int, tol: float):
-    """True where a CG solve stopped at ``max_iter`` with its residual still above ``tol``."""
-    return (n_iter >= max_iter) & (rel_residual > tol)
+    """True where a CG solve stopped at ``max_iter`` above ``tol``, or its residual is NaN."""
+    return ((n_iter >= max_iter) & (rel_residual > tol)) | (rel_residual != rel_residual)
 
 
 def _build_wiener_precond(inv_noise, cl_ee_prior, cl_bb_prior, *, nside, lmax, enabled, ell_split):
@@ -270,7 +228,7 @@ def _build_sim(
     alpha_knee,
     bandpasses=None,
 ):
-    """One sim's beamed sky + total band maps. Returns ``(sky, total)``."""
+    """One sim's beamed component maps and total band maps: ``(sky, total)``."""
     hsky = harmonic_sky(
         tuple(freqs_ghz),
         spectra=spectra,
@@ -295,12 +253,10 @@ def _build_sim(
 
 
 def _one_sim(bundle: dict, seed: int):
-    """One MC realization: build sim → clean → the three masked-Wiener legs.
+    """One realization: simulate, clean, and filter the data, CMB-B and CMB-E legs.
 
-    Module-level (not a closure) so it is picklable under the spawn pool; the per-sim
-    invariant inputs travel in ``bundle`` (see :func:`mc_cutsky_bandpowers`), bound via
-    ``functools.partial`` so the bundle is pickled once per chunk, not per sim. The serial
-    path calls it identically, so results are bit-identical to the worker count.
+    Returns ``(rec_full, rec_b, rec_e, n_iter, rel_residual)``, the last two per leg.
+    Module-level so that it pickles under the spawn pool.
     """
     sky, total = _build_sim(seed, **bundle["sim_kw"])
     cleaner = bundle["cleaner"]
@@ -351,69 +307,56 @@ def mc_cutsky_bandpowers(
     wiener_precond: bool = True,
     wiener_ell_split: int | None = 32,
 ) -> CutskyMC:
-    """Run the cut-sky masked-Wiener MC ensemble → debiased bandpowers + covariance.
+    """Masked-Wiener MC ensemble → debiased bandpowers and their covariance (not differentiable).
 
-    The ``cleaner`` MUST be a spin-2 Q/U cleaner (built with ``clean_e=True``, e.g.
-    ``nilc_cleaner(clean_e=True)``); each sim is cleaned once and the data / transfer /
-    leakage legs are projected from that single result (see module docstring).
+    Each sim is cleaned once; the transfer and leakage legs are projected through the same
+    weights. Raises ``RuntimeError`` if any CG solve is unconverged, because a truncated
+    filter depends on the data and biases the debias.
 
     Parameters
     ----------
     cleaner
-        A spin-2 :class:`augr.cleaning.Cleaner` (``clean_e=True``).
+        A spin-2 :class:`augr.cleaning.Cleaner`, built with ``clean_e=True``.
     freqs_ghz, beam_fwhm_arcmin, w_inv
-        Per-band centers [GHz], beams [arcmin], white-noise power [μK²·sr].
+        Per-band centres [GHz], beams [arcmin], white-noise power [μK²·sr].
     nside, lmax
         HEALPix resolution and band limit.
     mask
-        Binary/weight mask ``(npix,)`` (folded into ``inv_noise``).
+        Binary mask ``(npix,)``, folded into the filter's inverse noise.
     cl_ee
-        Lensed EE on ℓ=0..lmax — the source of the CMB E realization AND (beamed by
-        ``B_c``) the masked-Wiener EE prior. Use
+        Beam-free lensed EE [μK²] on ℓ = 0..lmax: the sims' E spectrum and the EE prior. Use
         ``delensing.load_lensing_spectra().cl_ee_len``.
     cl_bb_prior_unbeamed
-        Lensing BB on ℓ=0..lmax — the masked-Wiener BB prior at r=0 (beamed by ``B_c``).
+        Beam-free lensing BB [μK²] on ℓ = 0..lmax, the BB prior.
     bin_matrix, ell_min
-        Binning from the forecast ``SignalModel`` (so the MC bins match the Fisher bins
-        exactly). ``bin_matrix`` is ``(n_bins, n_ells)`` over ``[ell_min, ell_max]``.
+        Binning of the forecast ``SignalModel``, ``(n_bins, n_ells)`` from ``ell_min``.
     true_bb_binned
-        Binned input ``C_b^{BB}`` (beam-free) at ``r_in`` — the transfer denominator.
+        Binned beam-free input ``C_b^{BB}`` at ``r_in``, the transfer's denominator.
     n_sims, base_seed
-        Ensemble size and the first CRN seed (sims use ``base_seed .. base_seed +
-        n_sims - 1``; the ``var_pix_ref`` setup clean uses ``base_seed + n_sims``).
+        Ensemble size and first seed. Sims use ``base_seed .. base_seed + n_sims - 1``; the
+        setup clean for ``var_pix_ref`` uses ``base_seed + n_sims``. The Hartlap correction
+        needs ``n_sims > n_bins + 2``.
     fg_model, r_in
-        PySM preset (``None`` = CMB-only) and the input tensor ratio of the sims.
+        PySM preset (``None`` = CMB only) and the input tensor-to-scalar ratio.
     hit_map
         Relative exposure ``(npix,)``; ``None`` → uniform.
     var_pix_ref
-        Wiener-filter per-pixel noise variance [μK²]. ``None`` → estimated from a
-        representative cleaned-noise map (recommended). A filter knob only: a mismatch
-        de-tunes the filter (absorbed by ``F_b``), it does not bias the result.
+        Filter noise variance per pixel [μK²]; ``None`` → estimated from one cleaned noise
+        map. A mismatch makes the filter suboptimal but is absorbed by ``F_b``.
     knee_ell, alpha_knee
         Optional 1/f noise (``None`` → white).
-    workers
-        Process-pool workers for the ensemble (``1`` → serial). ``>1`` runs the per-sim
-        loop over a spawn pool and requires a **picklable** ``cleaner``:
-        :func:`augr.cleaning.nilc_cleaner` qualifies (it returns a ``functools.partial`` of
-        the module-level ``nilc_clean``); ``cmilc_cleaner`` does not yet, so use serial with
-        cMILC. Results are bit-identical to the worker count (per-sim CRN seeds). BLAS is
-        pinned to 1 thread in workers, so ducc threads follow ``DUCC0_NUM_THREADS`` /
-        ``OMP_NUM_THREADS`` — keep ``workers × ducc-threads ≈ cpu_count`` to avoid
-        oversubscription (see ``reference_ducc_omp_threading``).
-    spectra
-        ``CMBSpectra`` provider (default: a fresh ``CMBSpectra()``).
-    bandpasses
-        Optional per-band ``Bandpass`` to bandpass-integrate the foreground sims
-        (match the cleaner's color-corrected SEDs); ``None`` → monochromatic.
     max_iter, tol
-        Masked-Wiener CG budget and relative-residual tolerance. Any solve that ends
-        at ``max_iter`` above ``tol`` raises ``RuntimeError``: an unconverged filter
-        depends on the data and biases the debias.
+        CG iteration budget and relative-residual tolerance.
+    workers
+        Process-pool size (1 → serial). Results do not depend on it. ``workers > 1`` needs a
+        picklable cleaner: ``nilc_cleaner`` is, ``cmilc_cleaner`` is not. Keep ``workers`` times
+        the SHT threads (``DUCC0_NUM_THREADS`` / ``OMP_NUM_THREADS``) near the CPU count.
+    spectra
+        ``CMBSpectra`` of the sims; ``None`` → the default templates.
+    bandpasses
+        Per-band ``Bandpass`` for the foreground sims; ``None`` → band centres.
     wiener_precond, wiener_ell_split
-        Build :func:`augr.masking.wiener_preconditioner` once (exact block on
-        ``ℓ ≤ wiener_ell_split``; ``None`` = diagonal only) and use it in every solve.
-        It changes iteration counts, not the solution; the block costs
-        ``2((ell_split+1)² − 4)`` operator applications (~3 min at nside 128).
+        Use :func:`augr.masking.wiener_preconditioner` with this ``ell_split``, built once.
     """
     spectra = CMBSpectra() if spectra is None else spectra
     freqs_ghz = tuple(float(f) for f in freqs_ghz)
@@ -440,8 +383,7 @@ def mc_cutsky_bandpowers(
         bandpasses=bandpasses,
     )
 
-    # var_pix_ref: the cleaned-map noise variance at the maximum-exposure pixel (filter
-    # knob, inv_noise_map's convention), from one setup clean's cleaned-noise map.
+    # Cleaned-map noise variance at the maximum-exposure pixel, from one setup clean.
     if var_pix_ref is None:
         sky0, total0 = _build_sim(base_seed + n_sims, **sim_kw)
         res0 = cleaner(total0, beam_fwhm_arcmin, lmax=lmax, nside=nside)
@@ -477,8 +419,6 @@ def mc_cutsky_bandpowers(
         "bp_kw": bp_kw,
     }
     seeds = list(range(int(base_seed), int(base_seed) + int(n_sims)))
-    # workers > 1 needs a picklable `cleaner` (nilc_cleaner is picklable; cmilc_cleaner is
-    # not yet) — the bundle rides on the partial, pickled ~once per chunk.
     chunksize = max(1, len(seeds) // (workers * 2)) if workers > 1 else 1
     out = parallel_map(
         functools.partial(_one_sim, bundle), seeds, workers=workers, chunksize=chunksize
@@ -520,73 +460,39 @@ def mc_cutsky_bandpowers(
 
 
 # ---------------------------------------------------------------------------
-# differentiable (jax.grad-in-w_inv) cut-sky MC
+# differentiable cut-sky MC
 # ---------------------------------------------------------------------------
 #
-# :func:`mc_cutsky_bandpowers` above is the forward path: a process-pool ensemble
-# returning numpy arrays, right for large-nsims forecasts but NOT differentiable
-# (parallel_map + np.asarray break the JAX trace, and each sim rebuilds the PySM /
-# synalm sky inside the loop, which is not traceable either).
-#
-# The pair below is the differentiable sibling for end-to-end instrument
-# optimization. It splits the work at the traceability boundary:
-#
-#   * :func:`make_cutsky_mc_context` (EAGER) does the non-traceable, design-
-#     independent work ONCE: the per-sim **unbeamed** HarmonicSky ensemble (PySM
-#     emission + synalm draws) and the frozen Wiener-filter ``inv_noise`` (a fiducial
-#     ``var_pix_ref``). Beaming is deferred to the traced forward.
-#   * :func:`mc_cutsky_cov_traced` (TRACED) beams the sky in-trace, then runs noise ->
-#     clean -> masked-Wiener -> bandpowers -> debias -> sample covariance, all
-#     ``jnp``, as a function of the per-band noise amplitude ``w_inv`` AND the per-band
-#     beams (FWHM + shape ``p``). Compose it with
-#     ``optimize.sigma_r_from_external_cov`` for a ``jax.grad``-able map-based σ(r).
-#
-# The differentiable levers here are ``w_inv`` (set by NET / n_det / efficiency /
-# mission_years / f_sky) and the per-band **beams** (``beam_fwhm`` / ``beam_p``,
-# default to the frozen reference for the noise-only path). The cleaner's discrete
-# needlet-channel mask is handled by a jnp + ``stop_gradient`` mask (exact forward,
-# frozen jump), so the beams flow the gradient. ``var_pix_ref`` and the Wiener prior
-# are frozen at the reference design (filter knobs; a mismatch only de-tunes the
-# filter and is absorbed by the transfer ``F_b``, not a bias) — the standard CRN
-# treatment, here also covering the beam dependence of the filter.
+# :func:`make_cutsky_mc_context` runs eagerly, once: the per-sim unbeamed skies (PySM and
+# synalm are not traceable) and the Wiener filter at a fixed reference ``var_pix_ref``.
+# :func:`mc_cutsky_cov_traced` beams the skies, adds noise, cleans, and forms the bandpower
+# covariance, all traced. Noise and sky draws are common random numbers across designs.
 
 
 class CutskyMCContext(eqx.Module):
-    """Eager, design-independent precompute for :func:`mc_cutsky_cov_traced`.
+    """Inputs of :func:`mc_cutsky_cov_traced` that are fixed across designs.
 
-    Holds the non-traceable, ``w_inv``-independent pieces of the cut-sky MC so the
-    traced forward only carries the noise -> clean -> spectrum path. Built by
-    :func:`make_cutsky_mc_context`; passed (un-differentiated) to
-    :func:`mc_cutsky_cov_traced`.
+    Built by :func:`make_cutsky_mc_context`. A pytree: array fields are traced leaves; binning,
+    resolution and solver settings are static. Pass it to a jitted function as an argument,
+    because a closed-over ``wiener_factor`` would be compiled in as a constant.
 
-    An ``eqx.Module`` (pytree): the array fields + the batched ``harmonic_skies`` /
-    ``noise_keys`` are traced leaves, the binning / resolution / loop config are
-    ``static`` (in the treedef). So the whole context can be passed as a traced
-    argument to a jitted ``mc_cutsky_cov_traced`` -- different CRN ensembles share
-    one compiled executable -- and the ``harmonic_skies`` leaves carry the leading
-    sim axis that :func:`mc_cutsky_cov_traced`'s ``lax.map`` iterates.
-
-    The ensemble is stored **unbeamed** (per-sim :class:`HarmonicSky` E/B alm) so
-    the per-band beaming runs *inside* the traced forward — that is what makes the
-    beams (FWHM + shape ``p``) differentiable design knobs alongside ``w_inv``.
-    ``beam_fwhm_arcmin`` / ``beam_shape_p`` are the concrete *reference* beams (used
-    for the frozen ``var_pix_ref`` filter on the Wiener path, and as the default
-    when a beam design is not supplied to :func:`mc_cutsky_cov_traced`).
+    The skies are stored unbeamed so that the beams can be design parameters.
+    ``beam_fwhm_arcmin`` / ``beam_shape_p`` are the reference beams: they set the Wiener filter
+    and are the default when the traced forward is given none.
     """
 
     harmonic_skies: (
-        HarmonicSky  # batched HarmonicSky (unbeamed; leaves carry a sim axis)
+        HarmonicSky  # batched and unbeamed; per-sim leaves carry a leading sim axis
     )
     noise_keys: (
         jax.Array
-    )  # (n_sims, 2) stacked PRNGKeys (CRN; fixed across the gradient)
+    )  # (n_sims, 2) stacked PRNGKeys, fixed across designs
     beam_fwhm_arcmin: tuple = eqx.field(
         static=True
-    )  # concrete reference per-band beams
-    # concrete reference shape exponents (None = Gaussian)
+    )  # reference beams [arcmin]
+    # reference beam shape exponents (None = Gaussian)
     beam_shape_p: tuple | None = eqx.field(static=True)
-    # ``None`` on a MASTER context: the inverse-noise filter exists only for the
-    # masked-Wiener estimator, which is the only branch that reads it.
+    # Wiener filter N⁻¹ (npix,) [μK⁻²], mask folded in; None on a MASTER context
     inv_noise: jax.Array | None
     cl_ee_prior: jax.Array
     cl_bb_prior: jax.Array
@@ -601,51 +507,38 @@ class CutskyMCContext(eqx.Module):
     max_iter: int = eqx.field(static=True)
     tol: float = eqx.field(static=True)
     n_sims: int = eqx.field(static=True)
-    # ``None`` on a MASTER context: it exists only to build ``inv_noise``.
+    # noise level of inv_noise [μK²]; None on a MASTER context
     var_pix_ref: float | None = eqx.field(static=True)
     f_sky: float = eqx.field(static=True)
-    # --- MASTER estimator path (default: the masked-Wiener path, unchanged) ---
-    # ``mask`` is a TRACED leaf, unlike ``f_sky``: it is the sky-coverage design
-    # coordinate. The Wiener path never reads it (its mask is already folded into
-    # ``inv_noise``), so carrying it costs nothing there.
+    # Analysis mask (npix,), a traced leaf. MASTER uses it directly; the Wiener path reads it only
+    # for cleaner_cov="mask", since its filter mask is in inv_noise.
     mask: jax.Array | None = None
-    # Lensing BB of the realization (ell = 0..lmax), stored when the sky ensemble
-    # was drawn with a lensing/tensor split. It is the DENOMINATOR of the delensing
-    # rescale in mc_cutsky_cov_traced(cl_bb_res=...): the sims carry full lensing B,
-    # and sqrt(C_res / C_lens) turns that into the design's residual in-trace.
+    # Beam-free lensing BB of the sims on ell = 0..lmax, the denominator of the delensing rescale
+    # (cl_bb_res=); None unless the skies carry a lensing/tensor split.
     cl_bb_lens_ref: jax.Array | None = None
-    # ``jht.WienerPreconditioner`` for the masked-Wiener solves (built once for
-    # ``inv_noise`` and the priors); ``None`` on MASTER, when disabled, or under the
-    # dense solver.
+    # jht.WienerPreconditioner of the CG solver; None on MASTER, if disabled, or under dense
     wiener_precond: tuple | None = None
-    # ``masking.WienerFactor`` of the filter when ``wiener_solver == "dense"`` (``n_dof²``
-    # floats: 44 GB at lmax 192). Pass the context to a jitted caller as an argument,
-    # never close over it: a closed-over array is compiled in as a constant.
+    # Cholesky factor for wiener_solver="dense" (8 n_dof² bytes: 44 GB at lmax 192)
     wiener_factor: mk.WienerFactor | None = None
     wiener_solver: str = eqx.field(static=True, default="cg")
     estimator: str = eqx.field(static=True, default="master")
     lmax_mask: int | None = eqx.field(static=True, default=None)
-    # Derived eagerly from bin_matrix (a traced leaf, so it cannot be read
-    # in-trace) and therefore static. Guarantees the MASTER bins are the Fisher
-    # bins rather than a parallel definition that can drift.
+    # Inclusive (lo, hi) edges read from bin_matrix. Static: a traced leaf has no values in-trace.
     master_bin_edges: tuple | None = eqx.field(static=True, default=None)
-    # Which pixels the cleaner's empirical covariance is fitted on: "full" (every
-    # pixel, the cleaner default) or "mask" (the analysis mask, passed as the
-    # cleaner's ``cov_weight``). Global-weight cleaners only.
+    # Pixels the cleaner's covariance is fitted on: "full", or "mask" (passed as its cov_weight)
     cleaner_cov: str = eqx.field(static=True, default="full")
-    # Per-sim, per-band calibration gains ``g`` (n_sims, n_band), or ``None``. The MASTER
-    # branch scales each band's sky (CMB + FG) by ``1 + g`` before noise is added.
+    # Calibration gains g (n_sims, n_band) or None; the sky (CMB + FG) is scaled by 1 + g before
+    # noise is added. MASTER only.
     band_gains: jax.Array | None = None
 
 
 class CutskyMCTraced(eqx.Module):
-    """Output of :func:`mc_cutsky_cov_traced` — the differentiable analogue of
-    :class:`CutskyMC`, with all fields as traced ``jnp`` arrays (no ``np.asarray``).
+    """Output of :func:`mc_cutsky_cov_traced`: :class:`CutskyMC` as traced arrays, plus residuals.
 
-    An ``eqx.Module`` (pytree) so ``mc_cutsky_cov_traced`` can be ``jax.jit``-ed
-    (its output must be a pytree). Feed :attr:`covariance` to
-    ``optimize.sigma_r_from_external_cov`` (or ``FisherForecast(external_covariance=...)``
-    for the forward value).
+    Feed ``covariance`` to ``optimize.sigma_r_from_external_cov`` or
+    ``FisherForecast(external_covariance=...)``. All bandpowers are beam-free and debiased unless
+    noted. ``f_sky`` is the mean of the context's mask; a ``mask=`` override does not change it.
+    Optional fields are ``None`` when not computed.
     """
 
     covariance: jax.Array
@@ -655,38 +548,28 @@ class CutskyMCTraced(eqx.Module):
     mean_bandpower: jax.Array
     f_sky: float = eqx.field(static=True)
     n_sims: int = eqx.field(static=True)
-    # MC-mean BB bandpowers of the cleaner's residual FOREGROUND, i.e. the
-    # cleaner's own weights applied to the foreground-only maps, on the debiased
-    # scale of mean_bandpower. This is the unmodelled component the fit does not
-    # describe, so it is the Delta-D that drives the r-bias
-    # (eig.delta_r_from_residual). None unless the traced forward was called with
-    # fg_residual=True.
+    # Mean residual-foreground bandpowers (n_bins,): the cleaner's weights applied to the
+    # foreground-only maps. This is the ΔD of eig.delta_r_from_residual. Needs fg_residual=True.
     fg_residual_bandpower: jax.Array | None = None
-    # Worst final CG relative residual / largest iteration count over every
-    # masked-Wiener solve in the ensemble. None on the MASTER branch.
+    # Largest relative residual / iteration count over all Wiener solves; None on MASTER
     wiener_max_rel_residual: jax.Array | None = None
     wiener_max_n_iter: jax.Array | None = None
-    # Per-sim raw transfer-leg bandpowers (n_sims, n_bins), whose mean over the truth
-    # is `transfer` (its MC error). None on the MASTER branch.
+    # Raw per-sim transfer leg (n_sims, n_bins), for the MC error of `transfer`; Wiener only
     rec_transfer: jax.Array | None = None
-    # Per-sim residual-foreground bandpowers (n_sims, n_bins) on the same debiased
-    # scale; their mean is fg_residual_bandpower. Masked-Wiener branch, fg_residual.
+    # Per-sim residual-foreground bandpowers (n_sims, n_bins); Wiener only
     fg_residual_per_sim: jax.Array | None = None
-    # The residual split by PySM component when the context carries fg_comp_eb_alm:
-    # mean (n_comp, n_bins) and per-sim (n_sims, n_comp, n_bins), debiased scale. For
-    # two components the cross is (total - first - second) / 2.
+    # Residual per PySM component when the context carries fg_comp_eb_alm: mean (n_comp, n_bins)
+    # and per-sim (n_sims, n_comp, n_bins). For two components the cross term is
+    # (total - first - second) / 2.
     fg_residual_components: jax.Array | None = None
     fg_residual_components_per_sim: jax.Array | None = None
-    # MASTER branch, residual="unmodelled": the MC-mean bandpower the fit does not model,
-    # C_full - C(cmb) - C(noise) through the cleaner's own weights, i.e. the foreground
-    # residual plus every chance-correlation cross term (cmb x noise, cmb x fg,
-    # noise x fg); and that cross-term part alone, unmodelled - fg_residual_bandpower.
+    # MASTER with residual="unmodelled": the mean of C_full - C(cmb) - C(noise) through the
+    # cleaner's weights, i.e. the foreground residual plus the chance-correlation cross terms;
+    # and the cross terms alone.
     unmodelled_bandpower: jax.Array | None = None
     chance_bandpower: jax.Array | None = None
-    # MASTER branch, residual="unmodelled", with band gains: the MC-mean change in the
-    # cleaned CMB from the gains, C(project((1+g) cmb)) - C(project(cmb)) through the same
-    # weights. The analysis models the CMB at unit response, so this is unmodelled too; it
-    # is not part of unmodelled_bandpower (which treats the gained CMB as modelled).
+    # As above with band gains: the mean of C(project((1+g) cmb)) - C(project(cmb)), the gains'
+    # change to the cleaned CMB. Not included in unmodelled_bandpower.
     response_bandpower: jax.Array | None = None
 
 
@@ -734,127 +617,68 @@ def make_cutsky_mc_context(
     cleaner_cov: str = "full",
     gain_rms=None,
 ) -> CutskyMCContext:
-    """Eager precompute for the differentiable cut-sky MC.
+    """Precompute the simulated skies and the filter for :func:`mc_cutsky_cov_traced`.
 
-    Builds, once, the per-sim **unbeamed** :class:`HarmonicSky` ensemble (the
-    non-traceable PySM emission + ``synalm`` draws) and packs the binning / prior
-    statics. For ``estimator="wiener"`` it also builds the Wiener filter
-    ``inv_noise`` at a frozen ``var_pix_ref``, derived from one setup clean;
-    ``estimator="master"`` (the default) never reads ``inv_noise`` and so skips
-    that clean, leaving both fields ``None``.
-    The per-band beaming is deferred to the *traced* forward
-    (:func:`mc_cutsky_cov_traced`) so the beams (FWHM + shape ``p``) are
-    differentiable design knobs in addition to ``w_inv``; ``beam_fwhm_arcmin`` /
-    ``beam_shape_p`` here are the concrete *reference* beams (the frozen filter +
-    the default when no beam design is supplied to the traced forward).
+    Parameters not listed are those of :func:`mc_cutsky_bandpowers`, and ``w_inv`` and the beams
+    are the reference design: they set ``var_pix_ref`` and the default beams. The CMB, noise and
+    setup-clean seeds are the same too.
 
-    Parameters mirror :func:`mc_cutsky_bandpowers`; ``w_inv`` here is the *fiducial*
-    per-band noise power used to set ``var_pix_ref`` (the traced forward varies
-    ``w_inv`` around it). ``var_pix_ref`` may be supplied to skip the setup clean.
-
-    ``harmonic_skies`` / ``noise_keys`` (optional): a precomputed sky ensemble, e.g.
-    from :func:`load_sky_cache` on a pysm3-less env (the aarch64 GPU). When supplied,
-    the PySM foreground generation is skipped entirely (``noise_keys`` must accompany
-    it, and ``var_pix_ref`` too on the Wiener path, which would otherwise need a
-    freshly generated sky; ``n_sims`` is taken from the cached ensemble).
-    The remaining pieces (inv_noise, priors, binning) are rebuilt locally -- they need
-    no pysm3. Generate the cache once with :func:`save_sky_cache` on a pysm3-capable
-    machine; this decouples the slow FG sim from the GPU forward and pins the FG
-    realizations.
-
-    ``split_lensing`` (default False) draws each sim's CMB B as separate lensing +
-    tensor components and records the lensing BB spectrum on the context, which is
-    the precondition for the **delensing design knob**:
-    :func:`mc_cutsky_cov_traced` ``cl_bb_res=`` then rescales the sims' lensing B to
-    the design's residual in-trace. Without it the Monte-Carlo covariance is stuck at
-    ``A_lens = 1`` no matter what the design does. Costs one extra ``synalm`` per sim
-    and one ``(lmax+1)`` array; at ``r_in = 0`` the realizations are unchanged.
-
-    ``share_fg`` (default True) collapses the foreground ensemble to the single
-    sky it already is for the deterministic PySM presets -- see
-    :func:`share_constant_fg` for the sizes, which reach 610 GB -> 0.79 GB at
-    nside=1024. Applied to a cached ensemble too, so an existing cache gets the
-    saving on load. A genuinely varying ensemble (the stochastic ``d10s6`` /
-    ``s6`` presets) is **kept per-sim** rather than raising: that is the correct
-    representation for those models, not an error. Pass ``share_fg=False`` to keep
-    the per-sim ensemble unconditionally.
-
-    When generating (no ``harmonic_skies``), a static preset's foreground is built
-    **once** and attached to the stacked CMB ensemble, so PySM runs once rather than
-    ``n_sims`` times; a stochastic preset, or ``share_fg=False``, keeps the per-sim
-    generation.
-
-    ``fg_eb_alm`` (optional, ``(n_band, 2, n_alm)``): a precomputed shared foreground,
-    e.g. from :func:`load_fg_cache` on a pysm3-less env. The CMB E/B and noise keys are
-    still drawn from ``base_seed``, so the ensemble matches a generated one exactly.
-    ``fg_model`` is not read when it is supplied; the caller checks the cache's
-    ``fg_model``. Exclusive with ``harmonic_skies``.
-
-    ``wiener_precond`` / ``wiener_ell_split`` (Wiener path only): build
-    :func:`augr.masking.wiener_preconditioner` once for ``inv_noise`` and the priors
-    (exact block on ``ℓ ≤ wiener_ell_split``; ``None`` = diagonal only). It changes
-    iteration counts, not the solution; the block costs ``2((ell_split+1)² − 4)``
-    operator applications (~3 min at nside 128), paid per context and so per cleaner
-    (``inv_noise`` carries the cleaner's ``var_pix_ref``). ``max_iter`` / ``tol`` are
-    the CG budget; :func:`mc_cutsky_cov_traced` raises on any unconverged solve.
-
-    ``fg_comp_eb_alm`` (optional): the foreground split by PySM component, from
-    :func:`augr.compsep_sims.fg_eb_alm_components`. Either one shared stack
-    ``(n_comp, n_band, 2, n_alm)`` (a static preset) or a per-sim one
-    ``(n_sims + 1, n_comp, n_band, 2, n_alm)`` whose last entry is the setup-clean
-    sim's (``base_seed + n_sims``). The sims' total foreground is its component sum,
-    and ``mc_cutsky_cov_traced(fg_residual=True)`` then reports one residual per
-    component. ``fg_model`` is not read. Exclusive with ``fg_eb_alm`` and
-    ``harmonic_skies``.
-
-    ``fg_seed_offset`` (optional, generated foregrounds only): draw each sim's
-    foreground at ``fg_seed = seed + fg_seed_offset`` instead of the CMB seed. The CMB
-    draws reseed numpy's global RNG with ``seed``, ``seed + 1`` and ``seed + 2``, which
-    are the very seeds a preset's first stochastic component gets at offset 0 (see
-    :func:`augr.compsep_sims._component_seeds`) -- so without an offset, ``d11``'s
-    small scales replay the CMB's random draws. ``None`` (default) keeps that legacy
-    seeding, so earlier ``s6`` / ``d10s6`` ensembles reproduce.
-
-    ``wiener_solver`` (Wiener path only): ``"cg"`` (default) solves every map with jht's
-    preconditioned CG; ``"dense"`` factors the filter once (:func:`augr.masking.wiener_factor`)
-    and solves each sim's legs with two triangular solves -- the same filter to the CG
-    tolerance, ~100x faster per sim at nside 128, and batchable / shardable over sims.
-    It needs ``wiener_normal``: the **unit-noise** :func:`augr.masking.wiener_normal_matrix`
-    for this mask and hit map (``inv_noise_map(hit_map, 1.0, mask=mask)``), as an array
-    or a ``.npy`` path. A path is loaded and factored in place; an array is copied, so
-    peak memory is two ``A``-sized arrays. Before factoring, ``A`` is probed against the
-    matrix-free operator (:func:`augr.masking.normal_matrix_mismatch`, must be below
-    ``tol``) so a matrix for another mask or hit map is refused. The factor is built on
-    the host on every backend and copied to the default device, where the solves run;
-    ``wiener_factor_on_device=True`` factors on the device instead, which is wrong on
-    GB200 at lmax 192 (see :func:`augr.masking.wiener_factor`). The
-    preconditioner is not built under ``"dense"``.
-
-    ``cleaner_cov`` selects the sky the cleaner's weights are fitted on: ``"full"``
-    (default; every pixel, the cleaner's own behaviour, byte-identical to before) or
-    ``"mask"`` (the analysis mask, passed to the cleaner as ``cov_weight`` in the setup
-    clean and in every sim of :func:`mc_cutsky_cov_traced`, where a ``mask=`` override
-    on the MASTER branch is used instead). Full-sky weights are tuned to the Galactic
-    plane, which the analysis then discards; at a 10-band 10-1000 GHz design they put
-    the noise in the masked region ~6x above mask-fit weights at l ~ 100. ``"mask"``
-    needs a global-weight cleaner (localized NILC/cMILC raise).
-
-    ``gain_rms`` (optional, ``(n_band,)``): per-band calibration-gain rms. Each sim draws
-    ``g ~ N(0, gain_rms)`` per band from its noise key (``fold_in(key, GAIN_STREAM)``, so a
-    sim's gains do not depend on ``n_sims``), and the MASTER branch observes
-    ``(1 + g) (CMB + FG) + noise``; the foreground and CMB projections use the gain-scaled
-    maps. MASTER only.
+    Parameters
+    ----------
+    estimator
+        ``"master"`` (default; unbiased mode decoupling, takes an apodized mask, and any cleaner)
+        or ``"wiener"`` (binary mask, spin-2 cleaner). MASTER builds no filter: ``inv_noise`` and
+        ``var_pix_ref`` stay ``None`` and there is no setup clean.
+    lmax_mask
+        Band limit of the MASTER mask spectrum; ``None`` → ``3 nside − 1``.
+    harmonic_skies, noise_keys
+        Precomputed sky ensemble and its keys (:func:`load_sky_cache`), so that PySM is not
+        needed. ``n_sims`` is taken from it, and the Wiener path then also needs ``var_pix_ref``.
+    fg_eb_alm
+        One precomputed unbeamed foreground ``(n_band, 2, n_alm)`` for all sims
+        (:func:`load_fg_cache`). ``fg_model`` is then not read, so check it against the cache.
+    fg_comp_eb_alm
+        Foreground split by PySM component (:func:`augr.compsep_sims.fg_eb_alm_components`), for
+        per-component residuals: shared ``(n_comp, n_band, 2, n_alm)``, or per-sim ``(n_sims + 1,
+        n_comp, n_band, 2, n_alm)`` whose last entry is the setup clean's. Exclusive with
+        ``fg_eb_alm`` and ``harmonic_skies``, which also exclude each other.
+    share_fg
+        Store one foreground when all sims have the same one (presets without a PySM
+        ``*Realization`` component, e.g. ``d1s1``, ``d10s5``), and run PySM once for them.
+        Stochastic presets keep one per sim.
+    fg_seed_offset
+        Generated foregrounds: draw them at ``seed + fg_seed_offset``, to pair the same CMB with
+        other foreground realizations. ``None`` uses the sim's own seed. The foreground is
+        independent of the CMB either way.
+    beam_shape_p
+        Reference per-band beam shape exponents; ``None`` → Gaussian.
+    split_lensing
+        Draw lensing and tensor B separately, which ``cl_bb_res=`` in
+        :func:`mc_cutsky_cov_traced` requires.
+    wiener_solver
+        ``"cg"``, or ``"dense"``: factor the filter once (:func:`augr.masking.wiener_factor`) and
+        solve directly, which also allows ``sim_batch > 1``. Memory grows as ``lmax⁴``.
+    wiener_normal
+        For ``"dense"``: :func:`augr.masking.wiener_normal_matrix` at **unit** noise,
+        ``inv_noise_map(hit_map, 1.0, mask=mask)``, as an array (copied) or a ``.npy`` path
+        (factored in place). Refused if it does not match the matrix-free operator to ``tol``.
+    wiener_factor_on_device
+        Factor on the JAX device; see the warning in :func:`augr.masking.wiener_factor`.
+    cleaner_cov
+        Pixels the cleaner's weights are fitted on: ``"full"``, or ``"mask"`` (weighted by the
+        analysis mask; global-weight cleaners only). Full-sky weights are tuned to the Galactic
+        plane, which the analysis then discards.
+    gain_rms
+        Per-band calibration-gain rms ``(n_band,)``, MASTER only. Each sim draws
+        ``g ~ N(0, gain_rms)`` and observes ``(1 + g)(CMB + FG) + noise``.
     """
     if cleaner_cov not in ("full", "mask"):
         raise ValueError(f"cleaner_cov must be 'full' or 'mask', got {cleaner_cov!r}")
     if cleaner_cov == "mask" and mask is None:
         raise ValueError("cleaner_cov='mask' needs a mask")
     cov_kw = {"cov_weight": jnp.asarray(mask)} if cleaner_cov == "mask" else {}
-    # The inverse-noise filter -- and hence var_pix_ref and the setup clean that
-    # derives it -- exists only for the masked-Wiener estimator. MASTER never
-    # reads inv_noise, so on that path the setup clean is dead work; skipping it
-    # is also what lets a clean_e=False cleaner build a context at all, since the
-    # clean's noise leg calls project_e().
+    # MASTER reads no inv_noise. Skipping its setup clean also lets a clean_e=False cleaner
+    # build a context, since that clean calls project_e().
     needs_inv_noise = str(estimator) != "master"
     if wiener_solver not in ("cg", "dense"):
         raise ValueError(f"wiener_solver must be 'cg' or 'dense', got {wiener_solver!r}")
@@ -945,10 +769,7 @@ def make_cutsky_mc_context(
 
     if harmonic_skies is None:
         seeds = list(range(int(base_seed), int(base_seed) + int(n_sims)))
-        # Stack the per-sim ensemble into ONE batched (unbeamed) HarmonicSky (the alm
-        # leaves get a leading sim axis; the static fields are shared) + stacked keys, so
-        # the traced forward can lax.map over the sim axis instead of Python-unrolling the
-        # cleaner n_sims times (O(1) compile, scan-accumulated memory -> higher n_sims).
+        # One batched sky (leading sim axis), so the traced forward maps over sims in one trace.
         _hsky_tuple = tuple(_hsky(s, attach_fg=False) for s in seeds)
         harmonic_skies = jax.tree.map(lambda *xs: jnp.stack(xs, axis=0), *_hsky_tuple)
         if shared_fg is not None:
@@ -962,10 +783,6 @@ def make_cutsky_mc_context(
             )
         noise_keys = jnp.stack([jax.random.PRNGKey(int(s)) for s in seeds], axis=0)
     else:
-        # Precomputed FG sky ensemble -- e.g. loaded from a sky cache (save_sky_cache /
-        # load_sky_cache) on a pysm3-less env (the aarch64 GPU). No PySM is touched here.
-        # noise_keys + var_pix_ref must accompany it (the setup clean below would otherwise
-        # need a freshly generated sky); n_sims is taken from the cached ensemble.
         if noise_keys is None:
             raise ValueError(
                 "noise_keys must be supplied when harmonic_skies is precomputed."
@@ -988,13 +805,10 @@ def make_cutsky_mc_context(
                 f"noise_keys has {int(noise_keys.shape[0])} sims but harmonic_skies has {n_sims}."
             )
 
-    # Applied to a generated AND a cached ensemble: a cache written before this
-    # existed still carries n_sims copies, and gets collapsed on load here.
     if share_fg:
         harmonic_skies = share_constant_fg(harmonic_skies, strict=False)
 
-    # var_pix_ref: frozen filter knob from one setup clean at the fiducial w_inv +
-    # reference beams (matches mc_cutsky_bandpowers; uses the base_seed + n_sims sim).
+    # Same setup clean as mc_cutsky_bandpowers (sim base_seed + n_sims).
     if needs_inv_noise and var_pix_ref is None:
         sky0 = beam_harmonic_sky(
             _hsky(base_seed + n_sims), beam_fwhm_arcmin, beam_shape_p
@@ -1077,11 +891,14 @@ def make_cutsky_mc_context(
     )
 
 
-GAIN_STREAM = 0x6A17  # fold_in tag: calibration gains drawn from each sim's noise key
+GAIN_STREAM = 0x6A17  # fold_in tag for the gain draws from each sim's noise key
 
 
 def _band_gains(gain_rms, noise_keys, n_band: int, estimator: str):
-    """``(n_sims, n_band)`` gains ``g ~ N(0, gain_rms)`` from the sims' noise keys, or None."""
+    """``(n_sims, n_band)`` gains ``g ~ N(0, gain_rms)`` from the sims' noise keys, or None.
+
+    Folded from each sim's own key, so a sim's gains do not depend on ``n_sims``.
+    """
     if gain_rms is None:
         return None
     if str(estimator) != "master":
@@ -1097,22 +914,15 @@ def _band_gains(gain_rms, noise_keys, n_band: int, estimator: str):
 
 @dataclass(frozen=True)
 class SkyCache:
-    """A serialized foreground-sky ensemble for a pysm3-less env (the aarch64 GPU).
+    """A saved sky ensemble (:func:`save_sky_cache`), for building a context without PySM.
 
-    Holds the PySM-dependent pieces of a :class:`CutskyMCContext` -- the per-sim
-    ``HarmonicSky`` ensemble (CMB + foreground alm), the noise CRN keys, and the
-    filter-normalization ``var_pix_ref`` (``None`` for a MASTER context, which
-    builds no filter) -- plus the config metadata used to validate
-    that the GPU-side build matches the generation. Produced by :func:`save_sky_cache`
-    on a pysm3-capable machine; consumed via ``make_cutsky_mc_context(
-    harmonic_skies=cache.harmonic_skies, noise_keys=cache.noise_keys,
-    var_pix_ref=cache.var_pix_ref, ...)``.
+    Pass ``harmonic_skies``, ``noise_keys`` and ``var_pix_ref`` to
+    :func:`make_cutsky_mc_context`. The other fields are metadata to check against the run.
     """
 
     harmonic_skies: HarmonicSky
     noise_keys: jax.Array
-    # ``None`` when the context was built for estimator='master', which skips the
-    # setup clean entirely. Feed it straight back to make_cutsky_mc_context.
+    # None for a MASTER context
     var_pix_ref: float | None
     freqs_ghz: tuple[float, ...]
     beam_fwhm_arcmin: tuple[float, ...]
@@ -1125,16 +935,10 @@ class SkyCache:
 
 
 def save_sky_cache(path, ctx: CutskyMCContext, *, fg_model, base_seed: int = 0) -> None:
-    """Serialize the PySM-dependent sky ensemble of a built ``ctx`` to ``path`` (.npz).
+    """Save the sky ensemble, noise keys and ``var_pix_ref`` of ``ctx`` to ``path`` (.npz).
 
-    The only pysm3-requiring pieces of :func:`make_cutsky_mc_context` are the foreground
-    ``HarmonicSky`` ensemble and the setup-clean ``var_pix_ref``. Build the context once
-    on a pysm3-capable machine, save it here, scp the file, then rebuild on a pysm3-less
-    env via :func:`load_sky_cache` + ``make_cutsky_mc_context(harmonic_skies=...,
-    noise_keys=..., var_pix_ref=...)``. ``fg_model`` / ``base_seed`` are recorded as
-    metadata (not otherwise recoverable from ``ctx``). The full per-sim ensemble is
-    stored (so stochastic small-scale models like d10/d12 are captured, not just one
-    deterministic d1s1 template).
+    ``fg_model`` and ``base_seed`` are recorded as metadata; ``ctx`` does not carry them.
+    Contexts with per-component foregrounds raise ``NotImplementedError``.
     """
     hs = ctx.harmonic_skies
     if hs.fg_comp_eb_alm is not None:
@@ -1157,13 +961,7 @@ def save_sky_cache(path, ctx: CutskyMCContext, *, fg_model, base_seed: int = 0) 
         fg_model=np.asarray(str(fg_model)),
         has_fg=np.asarray(hs.fg_eb_alm is not None),
         has_cmb_e=np.asarray(hs.cmb_e_alm is not None),
-        # The lensing/tensor split must survive the cache: the production EIG runs
-        # load their skies here (pysm3-less nodes), and a cache that dropped it
-        # would strand them at A_lens = 1.
         has_cmb_b_lens=np.asarray(hs.cmb_b_lens_alm is not None),
-        # Absent on a MASTER context. Written as a presence flag + optional key
-        # (the has_fg / has_cmb_e idiom) rather than a NaN sentinel, so an older
-        # augr reading a newer cache fails loudly instead of filtering a NaN.
         has_var_pix_ref=np.asarray(ctx.var_pix_ref is not None),
     )
     if ctx.var_pix_ref is not None:
@@ -1178,18 +976,16 @@ def save_sky_cache(path, ctx: CutskyMCContext, *, fg_model, base_seed: int = 0) 
 
 
 def load_sky_cache(path) -> SkyCache:
-    """Load a :class:`SkyCache` written by :func:`save_sky_cache` (no pysm3 required)."""
+    """Load a :class:`SkyCache` written by :func:`save_sky_cache`. Does not need pysm3."""
     z = np.load(path, allow_pickle=False)
     fg = jnp.asarray(z["fg_eb_alm"]) if bool(z["has_fg"]) else None
     cmb_e = jnp.asarray(z["cmb_e_alm"]) if bool(z["has_cmb_e"]) else None
-    # Absent key (not just False) on caches written before the split existed.
+    # Files may lack the two optional flags: no split, and a stored var_pix_ref.
     b_lens = (
         jnp.asarray(z["cmb_b_lens_alm"])
         if bool(z.get("has_cmb_b_lens", np.asarray(False)))
         else None
     )
-    # Default True: caches written before MASTER could skip the setup clean have
-    # no flag and always carry a var_pix_ref, so they load exactly as before.
     var_pix_ref = (
         float(z["var_pix_ref"])
         if bool(z.get("has_var_pix_ref", np.asarray(True)))
@@ -1223,13 +1019,11 @@ def load_sky_cache(path) -> SkyCache:
 
 @dataclass(frozen=True)
 class FgCache:
-    """One static foreground sky, shared by every sim and every seed block.
+    """One static foreground sky, usable with any ``n_sims`` and seeds.
 
     ``fg_eb_alm`` is ``(n_band, 2, n_alm)``, unbeamed; pass it to
-    ``make_cutsky_mc_context(fg_eb_alm=...)``, which draws the CMB and noise from
-    ``base_seed`` as usual. Unlike :class:`SkyCache` it carries no per-sim data, so
-    one file serves any ``n_sims`` and any ensemble. The caller checks the metadata
-    against its run (bands, nside, lmax, fg_model); bandpasses are not recorded.
+    ``make_cutsky_mc_context(fg_eb_alm=...)``. Check the metadata against the run; the bandpasses
+    are not recorded.
     """
 
     fg_eb_alm: jax.Array
@@ -1240,7 +1034,10 @@ class FgCache:
 
 
 def save_fg_cache(path, fg_eb_alm, *, fg_model: str, freqs_ghz, nside: int, lmax: int) -> None:
-    """Write a static foreground (e.g. from ``compsep_sims.static_fg_eb_alm``) to ``path`` (.npz)."""
+    """Save a static foreground (``compsep_sims.static_fg_eb_alm``) to ``path`` (.npz).
+
+    ``fg_eb_alm`` is ``(n_band, 2, n_alm)``, unbeamed.
+    """
     fg = np.asarray(fg_eb_alm)
     freqs = np.asarray(tuple(float(f) for f in freqs_ghz), dtype=float)
     expected = (freqs.size, 2, alm_size(int(lmax)))
@@ -1257,7 +1054,7 @@ def save_fg_cache(path, fg_eb_alm, *, fg_model: str, freqs_ghz, nside: int, lmax
 
 
 def load_fg_cache(path) -> FgCache:
-    """Load an :class:`FgCache` written by :func:`save_fg_cache` (no pysm3 required)."""
+    """Load an :class:`FgCache` written by :func:`save_fg_cache`. Does not need pysm3."""
     z = np.load(path, allow_pickle=False)
     return FgCache(
         fg_eb_alm=jnp.asarray(z["fg_eb_alm"]),
@@ -1269,12 +1066,9 @@ def load_fg_cache(path) -> FgCache:
 
 
 def _edges_from_bin_matrix(bin_matrix, ell_min: int) -> tuple[tuple[int, int], ...]:
-    """Inclusive ``(lo, hi)`` edges implied by a SignalModel bin matrix.
+    """Inclusive ``(lo, hi)`` bin edges from the nonzero support of each ``bin_matrix`` row.
 
-    Read off the nonzero support of each row rather than taken as a separate
-    argument, so the MASTER bins cannot drift from the Fisher bins they must
-    match. Raises on a non-contiguous row -- a gappy bin would silently mean
-    something different to the two estimators.
+    Keeps the MASTER bins equal to the Fisher bins. Raises on an empty or non-contiguous row.
     """
     bm = np.asarray(bin_matrix)
     edges = []
@@ -1292,19 +1086,11 @@ def _edges_from_bin_matrix(bin_matrix, ell_min: int) -> tuple[tuple[int, int], .
 
 
 def _lens_scale(ctx: CutskyMCContext, cl_bb_res, cl_bb_res_ells):
-    """Per-ell factor turning the sims' full lensing B into the design's residual.
+    """Per-ℓ factor ``sqrt(C_res / C_lens)`` on ℓ = 0..lmax that delenses the sims' lensing B.
 
-    ``sqrt(C_res / C_lens)`` on ``ell = 0..lmax``, with ``C_res`` interpolated onto
-    that grid. Traced in ``cl_bb_res``, so a design-dependent residual (from
-    :class:`augr.optimize.DelensCoupling`) carries its gradient into the Monte-Carlo
-    covariance. Returns ``None`` when no residual is supplied (delensing off).
-
-    Guarded for **gradients**, not just values: ``sqrt`` has an infinite derivative
-    at zero, and both ``C_lens`` (at ell < 2) and ``C_res`` (under perfect delensing)
-    legitimately hit zero, so a plain ``sqrt(clip(res, 0) / lens)`` returns a correct
-    value with a NaN gradient. The double-``where`` keeps the traced branch away from
-    the singular point in both the forward and backward pass; the factor is defined
-    as zero wherever there is no lensing power to rescale.
+    ``C_res`` is interpolated linearly and held constant outside ``cl_bb_res_ells``. ``None`` if
+    ``cl_bb_res`` is ``None``. Where ``C_lens`` or ``C_res`` is 0 the factor is 0; the double
+    ``where`` keeps ``sqrt`` off its infinite derivative there, which would give a NaN gradient.
     """
     if cl_bb_res is None:
         return None
@@ -1320,8 +1106,6 @@ def _lens_scale(ctx: CutskyMCContext, cl_bb_res, cl_bb_res_ells):
         ells, jnp.asarray(cl_bb_res_ells, dtype=float), jnp.asarray(cl_bb_res)
     )
     lens = jnp.asarray(ctx.cl_bb_lens_ref)
-    # Double-where: the inner where keeps the *backward* pass off the singular
-    # branch too (a plain where still differentiates the dead branch).
     ok = lens > 0.0
     ratio = jnp.where(ok, jnp.clip(res, 0.0, None) / jnp.where(ok, lens, 1.0), 0.0)
     pos = ratio > 0.0
@@ -1329,30 +1113,15 @@ def _lens_scale(ctx: CutskyMCContext, cl_bb_res, cl_bb_res_ells):
 
 
 def share_constant_fg(hsky: HarmonicSky, *, strict: bool = True) -> HarmonicSky:
-    """Collapse a per-sim foreground ensemble to the single sky they all are.
+    """Collapse a per-sim foreground ensemble to one sky when all sims have the same one.
 
-    PySM's fixed-template components (``d1``/``d10``/``s1``/``s5``, i.e. the
-    ``d1s1`` and ``d10s5`` presets) ignore ``fg_seed`` entirely, so every sim in a
-    batched :class:`HarmonicSky` carries a **bit-identical** ``fg_eb_alm`` --
-    verified on a production cache and by regenerating at two seeds. Storing
-    ``n_sims`` copies of it is the largest resident array in the cut-sky MC:
-    ``(n_sims, n_band, 2, n_alm)`` complex128 reaches 610 GB at nside=1024 and
-    4.9 TB at nside=2048, against 0.8 GB / 3.2 GB for the one sky.
+    PySM presets without a ``*Realization`` component ignore the seed, so their per-sim copies
+    ``(n_sims, n_band, 2, n_alm)`` are identical. Returns a sky whose ``fg_eb_alm`` has no sim
+    axis; its rank (3) is what marks it shared. Equality is exact, since any difference means
+    the model draws per sim.
 
-    Returns a sky whose ``fg_eb_alm`` has lost its leading sim axis (rank 3 rather
-    than 4). Rank is what marks it shared -- unambiguous, unlike a leading-axis
-    length that could coincide with ``n_band``.
-
-    The check is exact equality, not a tolerance: the deterministic case is
-    bit-identical, so any departure at all means the model genuinely draws per sim
-    and sharing would silently replace an ensemble with its first realization.
-
-    ``strict=True`` (default) **raises** on a varying ensemble -- use it when you
-    believe the model is deterministic and want to be told if it is not.
-    ``strict=False`` returns the ensemble untouched instead, which is what
-    :func:`make_cutsky_mc_context` wants: the stochastic ``*Realization`` presets
-    (``d10s6``, ``s6``) genuinely vary, and keeping them per-sim is correct rather
-    than exceptional.
+    If the ensemble varies, ``strict=True`` raises ``ValueError`` and ``strict=False`` returns it
+    unchanged.
     """
     fg = hsky.fg_eb_alm
     if fg is None:
@@ -1378,8 +1147,7 @@ def share_constant_fg(hsky: HarmonicSky, *, strict: bool = True) -> HarmonicSky:
     out = dataclasses.replace(hsky, fg_eb_alm=fg[0])
     comp = hsky.fg_comp_eb_alm
     if comp is not None and jnp.asarray(comp).ndim == 5:
-        # The components of a constant total are constant too (they are drawn from
-        # the same seeds); collapse them alongside, and refuse if they are not.
+        # The components of a constant total are constant too.
         comp = jnp.asarray(comp)
         if float(jnp.max(jnp.abs(comp - comp[0:1]))) != 0.0:
             raise ValueError(
@@ -1391,8 +1159,7 @@ def share_constant_fg(hsky: HarmonicSky, *, strict: bool = True) -> HarmonicSky:
 
 
 def _split_shared_fg_comp(hsky: HarmonicSky) -> tuple[HarmonicSky, jax.Array | None]:
-    """:func:`_split_shared_fg` for ``fg_comp_eb_alm``: peel off a shared (rank-4)
-    component stack; a per-sim (rank-5) one stays in the mapped pytree."""
+    """:func:`_split_shared_fg` for ``fg_comp_eb_alm``: shared is rank 4, per-sim is rank 5."""
     comp = hsky.fg_comp_eb_alm
     if comp is None or jnp.asarray(comp).ndim == 5:
         return hsky, None
@@ -1400,12 +1167,10 @@ def _split_shared_fg_comp(hsky: HarmonicSky) -> tuple[HarmonicSky, jax.Array | N
 
 
 def _split_shared_fg(hsky: HarmonicSky) -> tuple[HarmonicSky, jax.Array | None]:
-    """Peel a shared (rank-3) ``fg_eb_alm`` off, so every remaining leaf is per-sim.
+    """Split a shared (rank-3) ``fg_eb_alm`` off: ``(sky_without_fg, shared_fg or None)``.
 
-    ``_sim_map`` requires every leaf of ``xs`` to carry the sim axis, so a shared
-    foreground cannot travel in the mapped pytree; it goes through ``consts``.
-    Returns ``(sky_without_fg, shared_fg_or_None)``; a per-sim (rank-4) ensemble is
-    returned untouched with ``None``.
+    Every leaf that :func:`_sim_map` maps must carry the sim axis, so a shared foreground goes
+    through ``consts``. A per-sim (rank-4) foreground stays in the sky.
     """
     fg = hsky.fg_eb_alm
     if fg is None or jnp.asarray(fg).ndim == 4:
@@ -1417,11 +1182,10 @@ _SIM_NO_SHARD_ENV = "AUGR_SIM_NO_SHARD"
 
 
 def _sim_shard_devices() -> int:
-    """Devices a ``shard=True`` per-sim map splits over (1 = no sharding).
+    """Number of devices a ``shard=True`` per-sim map splits over (1 = no sharding).
 
-    ``jax.device_count()``: the visible GPUs, or ``JAX_NUM_CPU_DEVICES`` logical
-    devices on CPU. JAX fixes it at import, so it is baked in at trace time.
-    ``AUGR_SIM_NO_SHARD=1`` forces 1.
+    ``jax.device_count()``: the visible GPUs, or ``JAX_NUM_CPU_DEVICES`` logical devices on CPU
+    (read by JAX at import). ``AUGR_SIM_NO_SHARD=1`` forces 1. Read at trace time.
     """
     if os.environ.get(_SIM_NO_SHARD_ENV, "") not in ("", "0"):
         return 1
@@ -1430,57 +1194,36 @@ def _sim_shard_devices() -> int:
 
 @functools.lru_cache(maxsize=4)
 def _sim_mesh(n_dev: int):
-    """Cached 1-D mesh over the sim axis; ``AxisType.Auto`` for the reason in
-    :func:`augr.delensing_fullsky_jax._l_mesh`."""
+    """Cached 1-D device mesh over the sim axis.
+
+    ``AxisType.Auto`` for the reason in :func:`augr.delensing_fullsky_jax._l_mesh`.
+    """
     return jax.make_mesh((n_dev,), ("sims",), axis_types=(jax.sharding.AxisType.Auto,))
 
 
 def _sim_map(
     body, xs, *, remat: bool, sim_batch: int = 1, consts: tuple = (), shard: bool = False
 ):
-    """``lax.map`` over ``body(sim, *consts)``, optionally checkpointed, batched and sharded.
+    """``lax.map`` of ``body(sim, *consts)`` over sims, optionally checkpointed, batched, sharded.
 
-    Sibling of :func:`augr.delensing_fullsky_jax._map`, for the per-sim compsep
-    body rather than the per-L QE body. ``xs`` is a pytree (the batched
-    ``HarmonicSky`` and the noise keys), every leaf carrying the sim axis first.
-
-    ``consts`` are passed to every step *unmapped* -- values that are the same for
-    every sim, e.g. a foreground shared across the ensemble. They are arguments
-    rather than closures for the reason the delensing sibling documents: a value
-    carrying a mesh sharding cannot be closed over inside a later ``shard_map``,
-    so a body that closes over one cannot be sharded later. Note ``jax.vmap`` maps
-    over *every* positional argument by default, so ``consts`` are bound into the
-    step before the vmap rather than passed through it.
-
-    ``remat=True`` stores only the per-sim inputs and recomputes the body on the
-    backward pass. Reverse mode otherwise retains *every* sim's residuals, and the
-    body's largest are the ``(J, n_band, npix)`` needlet coefficient arrays, so the
-    tape is ``n_sims`` times a per-sim cost growing as ``npix``. Measured on the
-    design gradient: peak memory is linear in ``n_sims`` at 0.069 GB/sim
-    (nside=64) and 0.267 GB/sim (nside=128), an exponent of 1.95 against npix's 2.
-    Since ``n_bins`` grows with lmax and Hartlap refuses ``n_sims <= n_bins + 2``,
-    the sim count cannot be held fixed as resolution rises, and the product
-    reaches terabytes by nside=1024. No ``policy=``: the large candidates are
-    precisely what must not be retained.
-
-    ``sim_batch > 1`` vmaps that many sims into each sequential step, trading
-    memory back for larger kernels. It reassociates reductions, so agreement with
-    ``sim_batch=1`` is **measured, not exact**. It is also not safe to raise
-    blindly on the masked-Wiener branch, whose body runs a ``while_loop`` CG
-    (``jht.wiener``): under ``vmap`` that loop runs until every lane has
-    converged, so the batch costs the max over its members. Default 1.
-
-    ``shard=True`` splits the sim axis across :func:`_sim_shard_devices` devices
-    with ``shard_map``; each device runs the same sequential (or batched) map over
-    its slice. Padding goes to a multiple of ``sim_batch * n_dev`` and a padded slot
-    costs a full sim. Anything the body needs that could carry a mesh sharding --
-    i.e. descends from the caller's traced inputs -- must come through ``consts``.
-
-    ``sim_batch == 1`` on one device is an early return to a plain ``lax.map``, so
-    with ``remat=False`` the trace is exactly the pre-checkpoint one.
-
-    ``remat`` is read at **trace time** and must be a Python ``bool``, never a
-    traced value.
+    Parameters
+    ----------
+    xs
+        Pytree whose every leaf carries the sim axis first.
+    remat
+        Checkpoint the body, so reverse mode stores only the per-sim inputs. Without it the tape
+        grows as ``n_sims · npix``. A Python bool, read at trace time.
+    sim_batch
+        Sims vmapped per step: more memory, larger kernels, and results equal only to rounding.
+        Keep 1 for a body with a CG ``while_loop``, which under ``vmap`` runs until its slowest
+        lane converges.
+    consts
+        Values common to all sims, passed unmapped. Anything that depends on the caller's traced
+        inputs must come through here: ``shard_map`` cannot close over a value that carries a
+        mesh sharding.
+    shard
+        Split the sim axis over :func:`_sim_shard_devices` devices. The sims are padded to a
+        multiple of ``sim_batch · n_dev``, and a padded slot costs a full sim.
     """
     if isinstance(sim_batch, bool) or not isinstance(sim_batch, int) or sim_batch < 1:
         raise ValueError(f"sim_batch must be a Python int >= 1, got {sim_batch!r}")
@@ -1492,8 +1235,7 @@ def _sim_map(
         raise ValueError("xs carries no arrays to map over.")
     n = leaves[0].shape[0]
 
-    # Stored jht tables scoped by the caller (sht.legendre_tables) enter the body as one
-    # more const and are re-scoped inside it, so a sharded body never closes over them.
+    # Caller-scoped jht tables enter as one more const: a sharded body cannot close over them.
     scoped = sht.scoped_tables()
     if scoped:
         n_c = len(consts)
@@ -1504,8 +1246,6 @@ def _sim_map(
             with sht.legendre_tables(cs[n_c]):
                 return body_unscoped(v, *cs[:n_c])
 
-    # Bind consts here, so neither lax.map nor vmap ever sees them as a mapped
-    # argument (vmap's in_axes default would map them along axis 0).
     def bound(v):
         return body(v, *consts)
 
@@ -1521,8 +1261,8 @@ def _sim_map(
         def one(v):
             return body(v, *cs)
 
-        # vmap FIRST, checkpoint SECOND: one batch is one recompute unit. The
-        # consts are closed over here, so the vmap never maps them.
+        # Checkpoint outside vmap, so one batch is one recompute unit. The consts are closed over,
+        # so vmap does not map them.
         step = jax.vmap(one) if sim_batch > 1 else one
         if remat:
             step = jax.checkpoint(step, prevent_cse=False)
@@ -1535,20 +1275,16 @@ def _sim_map(
     multiple = sim_batch * n_dev
     n_pad = -(-n // multiple) * multiple
     if n_pad != n:
-        # A padded slot costs a full slot; repeat the last sim and trim the
-        # output below. Every sim costs the same, so which row is repeated
-        # affects only the wasted work, not the result.
+        # Pad with copies of the last sim; the output is trimmed below.
         xs = jax.tree.map(
             lambda a: jnp.concatenate([a, jnp.repeat(a[-1:], n_pad - n, axis=0)]), xs
         )
     if n_dev == 1:
         out = local_map(xs, *consts)
     else:
-        # check_vma=False: with it on, every per-device value is typed "varying over
-        # sims", and kernels that build a value from constants -- jht's recursion
-        # scan carries, ducc's pure_callback VJP outputs -- come out untyped and
-        # are rejected. The body has no collectives and the output is concatenated
-        # over sims, so there is no replication promise for the check to guard.
+        # check_vma=False: the check rejects kernels that build values from constants (jht's
+        # recursion carries, ducc's pure_callback VJP outputs). It is safe to skip because the
+        # body has no collectives.
         sharded = jax.shard_map(
             local_map,
             mesh=_sim_mesh(n_dev),
@@ -1556,8 +1292,7 @@ def _sim_map(
             out_specs=jax.P("sims"),
             check_vma=False,
         )
-        # jit: JAX cannot evaluate the body's checkpoint / custom_vjp calls eagerly
-        # inside a shard_map. Under an outer jit this is an inlined call.
+        # JAX cannot evaluate checkpoint / custom_vjp calls eagerly inside a shard_map.
         out = jax.jit(sharded)(xs, *consts)
     return jax.tree.map(lambda a: a[:n], out)
 
@@ -1568,54 +1303,14 @@ def _mc_cutsky_cov_master(
 ) -> CutskyMCTraced:
     """MASTER branch of :func:`mc_cutsky_cov_traced`.
 
-    Structurally simpler than the masked-Wiener branch, in a way that is the
-    point rather than a detail:
+    MASTER is unbiased, so the transfer is 1, the leakage is 0, and each sim needs one spectrum.
+    The common-resolution beam goes into the coupling matrix. ``sim_batch > 1`` is safe here:
+    the forward has no ``while_loop``.
 
-    * **One leg per sim, not three.** MASTER is unbiased by construction, so the
-      transfer ``F_b`` and the E->B leakage template have nothing to calibrate --
-      they are exactly 1 and 0. The B-only and E-only projections exist solely to
-      measure them, so they are not run.
-    * **The mask is used directly**, not folded into ``inv_noise``. MASTER is a
-      mode deconvolution, not an inverse-variance filter, so it takes no noise
-      weighting and no signal prior at all.
-    * **The beam is explicit.** With no ``F_b`` to absorb ``B_c^2`` it goes into
-      the coupling matrix, at the common resolution the cleaner delivers.
-    * **``sim_batch > 1`` is structurally safe here**, unlike on the masked-Wiener
-      branch. The caution in :func:`_sim_map` is about vmapping a ``while_loop``
-      CG, which makes a batch cost its slowest lane; this branch's forward traces
-      to **zero** ``while`` primitives (pinned by a test), so batching only trades
-      memory for larger kernels. It still reassociates reductions, so agreement
-      with ``sim_batch=1`` is measured rather than exact.
-
-    It consumes the cleaned **B alm**, not ``cleaned_qu()``. That is not a
-    micro-optimization: the full cleaned Q/U carries the cleaned *E* as well, and
-    lensing EE is ~100x BB, so masking leaks a large real E power into pseudo-BB.
-    The 2x2 decoupling removes that in the mean but not in variance. Measured at
-    nside=16/lmax=24 with 40 sims, feeding cleaned_qu() inflates the lowest-bin
-    fractional scatter from 0.21 to 0.94 and sigma(r) from 6.4e-3 to 8.7e-2 --
-    against 5.6e-3 for the masked-Wiener reference. Taking the B alm restores
-    the pure-B-by-construction property the cleaner already provides (E is
-    discarded at ``common_resolution_b_alm``), and is what the NaMaster workflow
-    does via ``MasterBB.field_from_b_alm``. No BB information is lost: the
-    cleaned E carries none.
-
-    The estimator is built once, outside the per-sim loop: the coupling matrix
-    depends on the mask and beams, not on the realization.
-
-    **This branch never reads the cleaner's E solution**, only ``cleaned_b_alm`` and,
-    under ``fg_residual``, ``project()`` -- which applies the stored *B* weights.
-    Those come from ``_global_weights`` on the B needlet array alone, so the B
-    solution is bit-identical with or without ``clean_e`` (gated in
-    ``tests/test_nilc.py``), while ``clean_e=True`` costs a second full
-    ``(J, n_band, npix)`` needlet array and its recomposition on every sim.
-
-    That saving **is** available: :func:`make_cutsky_mc_context` skips its
-    ``var_pix_ref`` setup clean entirely for ``estimator="master"`` (leaving
-    ``ctx.var_pix_ref`` and ``ctx.inv_noise`` as ``None``), so a ``clean_e=False``
-    cleaner builds a context on this path. The setup clean was dead work here --
-    ``var_pix_ref`` exists only to build ``inv_noise``, which the masked-Wiener
-    branch consumes and this one does not -- and skipping it also drops one extra
-    sky generation and one full cleaner solve per context build.
+    The estimator takes the cleaned B alm, not ``cleaned_qu()``. The cleaned Q/U also carries E,
+    whose power is ~100x the lensing B; masking mixes it into B, and decoupling removes it in the
+    mean but not in the variance. The cleaner's E solution is never read, so ``clean_e=False``
+    works and saves a needlet transform per sim.
     """
     m = ctx.mask if mask is None else jnp.asarray(mask)
     if m is None:
@@ -1640,14 +1335,9 @@ def _mc_cutsky_cov_master(
         beam_bl=beam_bl(ells, common_fwhm),
     )
 
-    # A shared (rank-3) foreground cannot ride in the mapped pytree -- every leaf
-    # there must carry the sim axis -- so it travels as a scan constant and is
-    # re-attached inside the body. Per-sim compute is therefore unchanged; what
-    # changes is that one sky is stored instead of n_sims copies of it.
     mapped_skies, shared_fg_alm = _split_shared_fg(ctx.harmonic_skies)
     fg_consts = () if shared_fg_alm is None else (shared_fg_alm,)
-    # Weights fitted on the analysis mask (the same `m` MASTER uses, override included),
-    # or on every pixel. Closed over like `master`, which is built from `m` too.
+    # The same mask that MASTER uses, including a mask= override.
     cov_kw = {"cov_weight": m} if ctx.cleaner_cov == "mask" else {}
 
     def _one(hsky, key, gain, w_inv, lens_scale, *shared_fg):
@@ -1656,8 +1346,8 @@ def _mc_cutsky_cov_master(
         band_sky = beam_harmonic_sky(
             hsky, bf, bp, beam_fwhm_ref=ctx.beam_fwhm_arcmin, lens_scale=lens_scale
         )
-        cmb_qu0 = band_sky.cmb_qu  # the CMB at unit response, for the response leg
-        if gain is not None:  # calibration gains act on the sky, not on the noise
+        cmb_qu0 = band_sky.cmb_qu  # unit response
+        if gain is not None:  # gains scale the sky, not the noise
             scale = (1.0 + gain)[:, None, None]
             band_sky = dataclasses.replace(
                 band_sky, cmb_qu=band_sky.cmb_qu * scale, fg_qu=band_sky.fg_qu * scale
@@ -1669,32 +1359,25 @@ def _mc_cutsky_cov_master(
         result = cleaner(total, bf, bp, lmax=ctx.lmax, nside=ctx.nside, **cov_kw)
         full = master.bb_from_b_alm(result.cleaned_b_alm)
         if not fg_residual:
-            return full, full  # second slot unused; keeps one lax.map signature
-        # The cleaner's OWN weights applied to the foreground-only maps: what
-        # survives cleaning, in the same estimator and bins as the data vector.
-        # No second cleaner solve -- project() reuses the stored weights.
+            return full, full  # second slot unused
+        # project() applies this sim's stored weights to the foreground-only maps.
         b_fg = result.project(band_sky.fg_qu)
         c_fg = master.bb_from_b_alm(b_fg)
         if residual == "fg":
             return full, c_fg
-        # C_full is bilinear in the band maps, so subtracting the two pieces the
-        # analysis models -- the CMB and the noise, each through the same weights --
-        # leaves the foreground residual plus every chance-correlation cross term.
-        # With the weights fixed, project() is linear and cleaned_b_alm is
-        # project(total), so the noise-only projection (noise = total - cmb - fg) is
-        # cleaned_b_alm - b_cmb - b_fg: no third projection.
+        # Subtract the two pieces the analysis models, the CMB and the noise. project() is linear
+        # at fixed weights and cleaned_b_alm = project(total), so the cleaned noise is
+        # cleaned_b_alm - b_cmb - b_fg.
         b_cmb = result.project(band_sky.cmb_qu)
         c_cmb = master.bb_from_b_alm(b_cmb)
         c_noise = master.bb_from_b_alm(result.cleaned_b_alm - b_cmb - b_fg)
         if gain is None:
             return full, jnp.stack([c_fg, full - c_cmb - c_noise])
-        # The gains' effect on the CMB through the same weights (one more projection).
         c_cmb0 = master.bb_from_b_alm(result.project(cmb_qu0))
         return full, jnp.stack([c_fg, full - c_cmb - c_noise, c_cmb - c_cmb0])
 
-    # Sharded across every visible device. w_inv and lens_scale ride as consts,
-    # not closures: lens_scale can come out of a CPU-sharded delensing solve, and
-    # shard_map refuses to close over a value that carries a mesh sharding.
+    # w_inv and lens_scale go through consts: lens_scale can carry a mesh sharding from the
+    # delensing solve, and shard_map cannot close over that.
     gains = ctx.band_gains
     rec, rec_fg = _sim_map(
         lambda bk, *cs: _one(bk[0], bk[1], None if gains is None else bk[2], *cs),
@@ -1745,107 +1428,58 @@ def mc_cutsky_cov_traced(
     wiener_check: bool = True,
     residual: str = "fg",
 ) -> CutskyMCTraced:
-    """Differentiable cut-sky MC bandpower covariance as a function of ``w_inv`` (and beams).
+    """Differentiable MC bandpower covariance of a design, at fixed random numbers.
 
-    The ``jax.grad``-able sibling of :func:`mc_cutsky_bandpowers`: with the per-sim
-    **unbeamed** ``HarmonicSky`` ensemble + ``inv_noise`` precomputed in ``ctx``
-    (``var_pix_ref`` frozen), this beams the sky in-trace, then runs noise -> clean ->
-    masked-Wiener -> bandpowers -> debias -> sample covariance entirely in ``jnp``,
-    differentiable in the per-band noise amplitude ``w_inv`` under common random
-    numbers (the ``ctx.noise_keys`` are fixed). Compose with
-    ``optimize.sigma_r_from_external_cov(result.covariance, opt_ctx)`` for a
-    ``jax.grad``-able map-based σ(r). Select the on-device jht SHT backend
-    (``with sht.sht_backend("jht"): ...``) to run the whole thing on a GPU.
+    Beams the context's skies, adds noise, cleans, estimates the bandpowers and takes their
+    Hartlap-corrected sample covariance. Pass ``result.covariance`` to
+    ``optimize.sigma_r_from_external_cov`` for a map-based σ(r). The gradient carries MC noise:
+    check its scatter against ``n_sims`` before using it in a descent. For a GPU run, select the
+    jht transform with ``sht.sht_backend("jht")``.
 
-    ``beam_fwhm`` / ``beam_p`` (per-band FWHM [arcmin] / shape exponent) are the
-    optional **beam design knobs**: leave them ``None`` (default) to use the frozen
-    reference beams in ``ctx`` (the noise-only gradient path — the sky is beamed
-    in-trace at the reference, numerically the previously-precomputed sky), or pass
-    them as traced arrays for ``jax.grad`` of σ(r) w.r.t. the beams (via
-    :func:`augr.optimize_mapbased.sigma_r_from_beam_design`). The cleaner's discrete
-    needlet-channel mask is jnp + ``stop_gradient``, so the beam gradient is exact
-    within a mask configuration and frozen across mask-membership jumps.
+    Parameters
+    ----------
+    w_inv
+        Per-band white-noise power ``(n_band,)`` [μK²·sr].
+    ctx
+        :func:`make_cutsky_mc_context`. Under ``jit``, pass it as an argument.
+    cleaner
+        The :class:`augr.cleaning.Cleaner`, normally the one ``ctx`` was built with. The
+        masked-Wiener branch needs ``clean_e=True``.
+    beam_fwhm, beam_p
+        Per-band beams [arcmin] and shape exponents; ``None`` → the reference beams in ``ctx``.
+        The cleaner's choice of channels per needlet band is held fixed in the gradient.
+    mask
+        MASTER only: replaces ``ctx.mask``, differentiable.
+    cl_bb_res, cl_bb_res_ells
+        Residual lensing ``C_ℓ^{BB}`` [μK²] of the design (e.g. ``optimize.DelensCoupling``), to
+        which the sims' lensing B is rescaled. Needs ``split_lensing=True`` in the context. Give
+        the ``SignalModel`` the same residual as ``delensed_bb``. ``None`` leaves full lensing,
+        so the design gets no credit for delensing. On the Wiener branch ``ctx.true_bb_binned``
+        must be the binned ``spectra.cl_bb(ell, r_in)`` of the context's spectra.
+    fg_residual
+        Also report the residual-foreground bandpowers, from the foreground-only maps through
+        each sim's weights. On MASTER this is the foreground B. On the Wiener branch it includes
+        the foreground's E→B leakage, which the debias does not remove, and is divided by ``F_b``.
+    residual
+        Read with ``fg_residual``. ``"unmodelled"`` (MASTER only) also reports
+        ``unmodelled_bandpower = ⟨C_full − C(cmb) − C(noise)⟩``, which adds the chance
+        correlations an ILC makes by fitting its weights to the data it cleans, about
+        ``(n_band − 1) / n_modes`` per needlet band; ``chance_bandpower`` is that part alone. With
+        band gains it reports ``response_bandpower`` as well.
+    remat, sim_batch
+        See :func:`_sim_map`. Keep ``sim_batch = 1`` with the Wiener CG solver.
+    wiener_check
+        Raise, also under ``jit`` and ``grad``, if a forward Wiener solve ends with a residual
+        above ``ctx.tol``; ``False`` only records it. The backward pass's solves are never
+        checked and can need more iterations, so keep ``ctx.max_iter`` well above
+        ``wiener_max_n_iter``.
 
-    ``cl_bb_res`` / ``cl_bb_res_ells`` (optional) are the **delensing design knob**:
-    a residual lensing ``C_ell^BB`` (e.g.
-    ``augr.optimize.DelensCoupling.residual(...)`` evaluated at this design) that the
-    sims' lensing B is rescaled to, by ``sqrt(C_res / C_lens)`` per multipole. It
-    requires a context built with ``split_lensing=True``. Leave both ``None``
-    (default) and the sims stay at full lensing, i.e. ``A_lens = 1`` — which is a
-    *choice about the sky*, not a neutral default: a design that delenses gets no
-    credit for it in ``Sigma_hat``, so an aperture trade run this way is biased
-    against aperture. The companion half of the coupling is the ``SignalModel``'s
-    ``delensed_bb`` (:func:`augr.likelihood.from_cutsky.build_cutsky_signal_model`),
-    which must be given the *same* residual so model and sims agree. On the
-    masked-Wiener branch the transfer ``F_b`` is calibrated against the rescaled
-    truth, ``true_bb_binned`` with its lensing part replaced by the residual; that
-    assumes ``true_bb_binned`` is the binned ``spectra.cl_bb(ell, r_in)`` of the
-    context's own spectra.
-
-    ``fg_residual`` (default False) adds one extra leg per sim: the cleaner's own
-    weights applied to the **foreground-only** maps, giving the MC-mean residual-FG
-    bandpower on :attr:`CutskyMCTraced.fg_residual_bandpower`. That is the
-    unmodelled component the fit does not describe, i.e. the ``Delta D`` that drives
-    the r-bias -- see :func:`augr.eig.delta_r_from_residual`. It costs no second
-    cleaner solve (``project`` reuses the stored weights), only one more spectrum --
-    on the masked-Wiener branch, one more CG solve. The leg matches what each branch's
-    data vector reads: MASTER takes the cleaned B alm, so its residual is the
-    foreground B alone; the masked-Wiener data leg takes the cleaned E *and* B, so
-    its residual includes the foreground E->B leakage the filter lets through (the
-    leakage template removes only the CMB's), and is divided by the transfer ``F_b``
-    so it sits on the debiased scale of ``mean_bandpower``.
-
-    ``residual`` (default ``"fg"``, read only under ``fg_residual``) selects what counts
-    as unmodelled. ``"unmodelled"`` (MASTER branch only) adds the CMB-only map through
-    the same weights (one more projection per sim; the noise-only projection follows by
-    linearity as the cleaned B alm minus the CMB and foreground projections) and reports
-    ``unmodelled_bandpower = mean(C_full - C(cmb) - C(noise))``: the foreground residual
-    plus the chance-correlation cross terms a blind ILC creates by fitting its weights to
-    the data it cleans. That loss runs ~(n_band - 1) / n_modes per needlet band, so it is
-    largest at the reionization bump and is paid in full by a near-empty band.
-    ``chance_bandpower`` is the cross-term part alone. The convention is that the
-    analysis models the CMB and the noise power through the weights exactly; everything
-    else is bias. ``fg_residual_bandpower`` keeps its meaning. With band gains
-    (``ctx.band_gains``) it also reports ``response_bandpower``, the mean of
-    ``C(project((1+g) cmb)) - C(project(cmb))``: the gains' change to the cleaned CMB, which
-    an analysis assuming calibrated bands does not model (one more projection per sim).
-
-    The per-sim loop runs through :func:`_sim_map` over the batched
-    ``ctx.harmonic_skies`` -- the cleaner body is traced once, so compile is O(1) in
-    ``n_sims`` and the scan accumulates outputs instead of holding an
-    ``n_sims``-deep unroll live.
-
-    ``remat`` (default True) checkpoints that body: without it reverse mode retains
-    every sim's residuals, and the tape is ``n_sims`` times a per-sim cost growing
-    as ``npix`` -- terabytes by nside=1024. Values are bit-identical either way;
-    see :func:`_sim_map`. ``sim_batch`` vmaps sims into each step and defaults to 1;
-    on the masked-Wiener branch raising it batches a ``while_loop`` CG, so read
-    :func:`_sim_map` before doing so. On the MASTER branch the sim axis is split
-    across every visible device (the GPUs, or ``JAX_NUM_CPU_DEVICES`` on CPU);
-    ``AUGR_SIM_NO_SHARD=1`` opts out. The masked-Wiener branch is safe to batch only under
-    ``ctx.wiener_solver == "dense"``, and is then sharded across accelerators (not logical
-    CPU devices).
-
-    On the masked-Wiener branch every CG solve uses ``ctx.wiener_precond`` and reports
-    its convergence: :attr:`CutskyMCTraced.wiener_max_rel_residual` /
-    ``wiener_max_n_iter``. With ``wiener_check=True`` (default) a solve that ends at
-    ``ctx.max_iter`` above ``ctx.tol`` raises (``eqx.error_if``; works under ``jit``
-    and ``grad``, and fires at the first offending sim). ``wiener_check=False`` only
-    records. The backward pass's transpose solves run with the same preconditioner and
-    budget but report nothing. Under the dense solver the check is the re-evaluated
-    residual of each direct solve (see :func:`_mc_cutsky_cov_wiener_dense`).
-
-    The straight-through gradient flows through a *sample* covariance, so it carries
-    Monte-Carlo noise -- characterise grad std vs ``n_sims`` before trusting a
-    descent step.
+    The sim axis is split over all visible devices on MASTER, and over accelerators with the
+    dense Wiener solver. ``AUGR_SIM_NO_SHARD=1`` turns this off.
     """
     w_inv = jnp.asarray(w_inv)
-    # Beam design knobs: default to the frozen reference (the noise-only path, which
-    # then beams in-trace at the reference beams — numerically the precomputed sky).
-    # Supplying beam_fwhm / beam_p makes the beams traced (the beam-design gradient).
     bf = ctx.beam_fwhm_arcmin if beam_fwhm is None else beam_fwhm
     bp = ctx.beam_shape_p if beam_p is None else beam_p
-    # Delensing design knob: rescale the sims' lensing B to this design's residual.
     lens_scale = _lens_scale(ctx, cl_bb_res, cl_bb_res_ells)
     if residual not in ("fg", "unmodelled"):
         raise ValueError(f"residual must be 'fg' or 'unmodelled', got {residual!r}")
@@ -1902,7 +1536,6 @@ def mc_cutsky_cov_traced(
         return_info=True,
     )
 
-    # Same shared-foreground handling as the MASTER branch; see the comment there.
     mapped_skies, shared_fg_alm = _split_shared_fg(ctx.harmonic_skies)
     mapped_skies, shared_comp_alm = _split_shared_fg_comp(mapped_skies)
     has_comp = ctx.harmonic_skies.fg_comp_eb_alm is not None
@@ -1936,15 +1569,6 @@ def mc_cutsky_cov_traced(
             )
         return (*recs, jnp.max(rel), jnp.max(n_iter))
 
-    # Sequential scan over the sim axis: the cleaner body is traced ONCE and reused
-    # per sim -- O(1) compile in n_sims, scan-accumulated outputs (no live
-    # n_sims-deep unroll). ctx.harmonic_skies is a batched (unbeamed) HarmonicSky
-    # (leading sim axis on its alm leaves); the map slices it back to a per-sim
-    # HarmonicSky that `_one` beams in-trace. Scan rather than vmap is the default
-    # here for a reason specific to THIS branch: `cutsky_bb_bandpower` runs a
-    # `while_loop` CG (jht.wiener, run to convergence) three times per sim (four under
-    # fg_residual), and vmapping a while_loop runs it until every lane converges --
-    # so `sim_batch > 1` makes each batch cost its slowest member. Raise it only with a measurement.
     *recs, rel_max, n_iter_max = _sim_map(
         lambda bk, *cs: _one(bk[0], bk[1], *cs),
         (mapped_skies, ctx.noise_keys),
@@ -1958,11 +1582,11 @@ def mc_cutsky_cov_traced(
 
 def _wiener_legs(ctx, cleaner, bf, bp, lens_scale, fg_residual, has_comp, hsky, key, w_inv,
                  comp):
-    """One sim's cleaned Q/U legs for the masked-Wiener estimator: data, CMB-B, CMB-E, and
-    under ``fg_residual`` the foreground (and per-component) footprints."""
-    # Beam the (frozen, unbeamed) per-sim harmonic sky in-trace, so the beams flow
-    # the gradient. The BandSky static beam field carries the concrete reference
-    # (metadata only; assemble_band_maps reads only cmb_qu / fg_qu).
+    """One sim's cleaned Q/U legs for the masked-Wiener estimator.
+
+    ``[data, CMB B, CMB E]``, then under ``fg_residual`` the total foreground and, if
+    ``has_comp``, each component of ``comp`` ``(n_comp, n_band, 2, n_alm)``.
+    """
     band_sky = beam_harmonic_sky(
         hsky, bf, bp, beam_fwhm_ref=ctx.beam_fwhm_arcmin, lens_scale=lens_scale
     )
@@ -1982,30 +1606,24 @@ def _wiener_legs(ctx, cleaner, bf, bp, lens_scale, fg_residual, has_comp, hsky, 
         _cleaned_e_qu(result, band_sky.cmb_qu),
     ]
     if fg_residual:
-        # The foreground's footprint on rec_full: its cleaned E and B, through the
-        # same filter. The E half is the foreground E->B leakage, which the CMB-E
-        # leakage template does not remove.
+        # Cleaned foreground E and B: the E part leaks into B, and the CMB leakage template does
+        # not remove it.
         fg = band_sky.fg_qu
         legs.append(_cleaned_b_qu(result, fg) + _cleaned_e_qu(result, fg))
         if has_comp:
-            # Each component through the same stored weights (project is linear in
-            # its input, so the component maps sum to the total's cleaned map).
             for c in range(comp.shape[0]):
                 fg_c = _beam_fg_eb(comp[c], bf, ctx.lmax, ctx.nside, beam_shape_p=bp)
                 legs.append(_cleaned_b_qu(result, fg_c) + _cleaned_e_qu(result, fg_c))
     return legs
 
 
-# Logical CPU devices share one thread pool, so sharding the dense branch over
-# JAX_NUM_CPU_DEVICES buys nothing -- and it issues large LAPACK calls concurrently from
-# several threads, which osx-arm64 OpenBLAS 0.3.32 got wrong (a sharded 1242-DOF triangular
-# solve off by 1e8-1e40; exact under OMP_NUM_THREADS=1 or Accelerate, which the osx-arm64
-# env now uses). Other BLAS builds are unchecked, so the dense branch shards over
-# accelerators only. Tests flip this, under OMP_NUM_THREADS=1, to exercise the sharded path.
+# Logical CPU devices share one thread pool, so sharding the dense solves over them gains
+# nothing, and some BLAS builds (osx-arm64 OpenBLAS 0.3.32) return wrong results for large
+# LAPACK calls issued concurrently. Set True only under OMP_NUM_THREADS=1.
 _DENSE_SHARD_CPU = False
 
-# Decades of the residual reported by the dense check: the message is static under jit,
-# so the residual is bucketed (index 0 is NaN / inf, then [1e-16, 1e-15), ..., >= 1e2).
+# Decades of the residual in the dense check's error, whose message must be static under jit.
+# Index 0 is NaN / inf, then [1e-16, 1e-15), ..., >= 1e2.
 _RESIDUAL_DECADES = np.arange(-16, 3)
 
 
@@ -2034,16 +1652,12 @@ def _dense_residual_msgs(tol: float) -> tuple[str, ...]:
 def _mc_cutsky_cov_wiener_dense(
     w_inv, ctx, cleaner, bf, bp, lens_scale, fg_residual, *, remat, sim_batch, wiener_check
 ) -> CutskyMCTraced:
-    """Masked-Wiener branch of :func:`mc_cutsky_cov_traced` under ``ctx.wiener_solver == "dense"``.
+    """Masked-Wiener branch of :func:`mc_cutsky_cov_traced` with the dense solver.
 
-    The legs are those of the CG branch; each sim solves all of them at once against
-    ``ctx.wiener_factor``. With no ``while_loop`` left, ``sim_batch`` batches sims, and on
-    an accelerator the sim axis is sharded across the visible devices (not over logical
-    CPU devices: see ``_DENSE_SHARD_CPU``). The factor,
-    ``inv_noise``, ``w_inv`` and ``lens_scale`` enter one ``jax.jit`` as arguments: a
-    closed-over factor would be compiled in as a constant. ``wiener_check`` re-evaluates
-    each solve's residual with the matrix-free operator and raises above ``ctx.tol``;
-    without it ``wiener_max_rel_residual`` is NaN. ``wiener_max_n_iter`` is 0.
+    Each sim solves all its legs at once against ``ctx.wiener_factor``. The factor enters the
+    ``jax.jit`` as an argument: a closed-over array would be compiled in as a constant.
+    ``wiener_check`` evaluates each residual with the matrix-free operator and raises above
+    ``ctx.tol``; without it ``wiener_max_rel_residual`` is NaN. ``wiener_max_n_iter`` is 0.
     """
     mapped_skies, shared_fg_alm = _split_shared_fg(ctx.harmonic_skies)
     mapped_skies, shared_comp_alm = _split_shared_fg_comp(mapped_skies)
@@ -2093,9 +1707,8 @@ def _wiener_traced_outputs(ctx, lens_scale, fg_residual, has_comp, recs, rel_max
     """Debias the per-sim Wiener legs and pack :class:`CutskyMCTraced` (both solvers)."""
     rec_full, rec_b, rec_e, *rec_fg = recs
 
-    # The transfer's denominator is the binned power the sims' B actually carries.
-    # Under cl_bb_res their lensing part is rescaled to the residual, so the full
-    # lensing in true_bb_binned is swapped for lens_scale^2 * C_lens (= the residual).
+    # The transfer's denominator is the B power the sims carry: under cl_bb_res, full lensing is
+    # replaced by lens_scale² · C_lens.
     true_b = ctx.true_bb_binned
     if lens_scale is not None:
         true_b = true_b + mk.bin_spectrum(
@@ -2108,9 +1721,6 @@ def _wiener_traced_outputs(ctx, lens_scale, fg_residual, has_comp, recs, rel_max
     fg_per_sim = fg_mean = comp_per_sim = comp_mean = None
     if fg_residual:
         fg_per_sim = rec_fg[0] / transfer
-        # Mean of the raw leg, then / F_b: the original order of operations, so the
-        # total stays bit-identical to the pre-component output. The components follow
-        # the same order, so (total - a - b) / 2 is formed from like quantities.
         fg_mean = jnp.mean(rec_fg[0], axis=0) / transfer
         if has_comp:
             raw = jnp.stack(rec_fg[1:], axis=1)
@@ -2125,8 +1735,7 @@ def _wiener_traced_outputs(ctx, lens_scale, fg_residual, has_comp, recs, rel_max
         mean_bandpower=jnp.mean(debiased, axis=0),
         f_sky=ctx.f_sky,
         n_sims=ctx.n_sims,
-        # Divided by F_b but NOT leakage-subtracted: debias's leakage term is the
-        # CMB's, already removed from the data; the foreground's stays in it.
+        # Divided by F_b only: the leakage template is the CMB's.
         fg_residual_bandpower=fg_mean,
         wiener_max_rel_residual=jnp.max(rel_max),
         wiener_max_n_iter=jnp.max(n_iter_max),

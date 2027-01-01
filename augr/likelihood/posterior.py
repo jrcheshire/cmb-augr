@@ -1,22 +1,14 @@
-"""posterior.py — assemble (model, likelihood, prior, transform) into a log-posterior.
+"""Assemble a model, likelihood, prior and transform into a log-posterior.
 
-:func:`make_log_posterior` returns a :class:`Posterior` whose ``log_prob(u)``
-maps an *unconstrained* free-parameter vector ``u`` to the total log-posterior
+For an unconstrained free vector ``u`` with ``x = transform.forward(u)``, the log-posterior is
 
-    log L(model.predict(full)) + log π(x) + log|dx/du|,
+    ln L(model.predict(full)) + ln pi(x) + ln|dx/du|,
 
-where ``x = transform.forward(u)`` are the constrained free parameters, ``full``
-scatters them into the fiducial vector (fixed parameters held at the fiducial),
-and the final term is the bijector's change-of-variables Jacobian. Parameter
-packing reuses ``FisherForecast``'s free/fixed-index convention: free names in
-``model.parameter_names`` order, fixed parameters held at their fiducial values.
+where ``full`` is the fiducial vector with the free entries replaced by ``x``.
 
-The forecast "data" is Asimov (the fiducial model), so the posterior peaks at
-the fiducial. A NUTS sampler must be initialised *off* the fiducial — see
-:func:`Posterior.fiducial_unconstrained` and the
-:mod:`augr.likelihood.nuts` init helper — because ``jax.grad`` of the
-Hamimeche-Lewis ``log_prob`` is NaN exactly at the Asimov point (degenerate
-per-bin ``eigh``; documented in :mod:`augr.likelihood.hl`).
+The likelihoods use Asimov data, so ``log_prob`` without the Jacobian term peaks at the fiducial.
+The multi-field Hamimeche-Lewis gradient is NaN exactly there (see :mod:`augr.likelihood.hl`), so
+start samplers away from it.
 """
 
 from __future__ import annotations
@@ -30,19 +22,18 @@ import jax.numpy as jnp
 
 @dataclass(frozen=True)
 class Posterior:
-    """A log-posterior over the unconstrained free-parameter vector.
+    """Log-posterior over the unconstrained free-parameter vector.
 
     Attributes
     ----------
     log_prob
-        ``(u: (n_free,)) -> scalar``; the total log-posterior in unconstrained
-        space (ready for a NUTS sampler).
+        Callable ``u (n_free,) -> scalar``, including the log-Jacobian of the transform.
     free_names
         Free-parameter names, in ``model.parameter_names`` order.
     free_idx
-        Positions of the free parameters within the full parameter vector.
+        Positions of the free parameters in the full vector.
     fiducial_full
-        The full fiducial parameter vector ``(n_all,)``.
+        Full fiducial parameter vector ``(n_all,)``, constrained.
     """
 
     log_prob: Callable[[jax.Array], jax.Array]
@@ -51,7 +42,7 @@ class Posterior:
     fiducial_full: jax.Array
 
     def fiducial_unconstrained(self, transform) -> jax.Array:
-        """The fiducial free-vector mapped to unconstrained space (sampler reference)."""
+        """The fiducial free parameters in unconstrained space."""
         return transform.inverse(self.fiducial_full[self.free_idx])
 
 
@@ -64,25 +55,24 @@ def make_log_posterior(
     fiducial: dict[str, float],
     fixed: tuple[str, ...] | list[str] = (),
 ) -> Posterior:
-    """Assemble a :class:`Posterior` over the free parameters.
+    """Build a :class:`Posterior` over the free parameters.
 
     Parameters
     ----------
     model
-        A :class:`~augr.likelihood.protocols.SpectrumModel` (``parameter_names``,
-        ``predict(full_params) -> BinnedSpectra``).
+        A :class:`~augr.likelihood.protocols.SpectrumModel`.
     likelihood
-        A :class:`~augr.likelihood.protocols.Likelihood` built at the fiducial
-        (e.g. ``HLLikelihood.from_forecast`` / ``GaussianLikelihood.from_forecast``).
+        A :class:`~augr.likelihood.protocols.Likelihood`, built at the fiducial.
     prior
         A :class:`~augr.likelihood.protocols.Prior` over the constrained free vector.
     transform
-        A bijector (e.g. :class:`~augr.likelihood.prior.PositivityTransform`)
-        mapping unconstrained ``u`` to constrained free parameters.
+        Bijector from unconstrained to constrained free parameters, e.g.
+        :class:`~augr.likelihood.prior.PositivityTransform`. Prior and transform must use the free
+        parameters in ``model.parameter_names`` order.
     fiducial
-        Fiducial parameter dict; supplies the held-fixed values and the means.
+        Fiducial value of every model parameter; supplies the values of the fixed ones.
     fixed
-        Parameter names to hold fixed (not sampled), matching ``FisherForecast``.
+        Names of parameters held fixed.
     """
     names = list(model.parameter_names)
     fixed_set = set(fixed)

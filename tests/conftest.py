@@ -1,20 +1,11 @@
-"""Shared pytest configuration -- the fast-gate network guard.
+"""Shared pytest configuration: test sharding, the network guard, and jht kernel selection.
 
-The per-PR gate (``pytest -m 'not slow'``) must never touch the network. A
-cold-cache PySM / astropy template download blocks in a C-level socket wait that
-``--timeout-method=thread`` cannot interrupt, so it bloats CI and dumps
-faulthandler stacks instead of failing. Every test that legitimately downloads
-(builds a PySM ``Sky`` / calls ``get_emission``) is marked ``slow`` and runs only
-in the weekly suite.
-
-This autouse fixture enforces that invariant structurally: for any non-``slow``
-test it disables astropy internet access (PySM fetches its templates through
-``astropy.utils.data.download_file``, which honors ``conf.allow_internet`` and
-caches to ``~/.astropy/cache``). An accidental downloader in the fast gate then
-raises immediately with a clear error instead of hanging forever. ``slow`` tests
-keep internet enabled so the weekly suite still fetches templates. Non-``slow`` tests
-also see an empty astropy cache, so a downloader fails on a warm machine as it does on
-a CI runner.
+The fast suite (``pytest -m 'not slow'``) must never touch the network: a cold-cache
+PySM / astropy template download blocks in a C-level socket wait that
+``--timeout-method=thread`` cannot interrupt. Tests that download (build a PySM ``Sky``)
+are marked ``slow``. For every other test an autouse fixture disables astropy internet
+access and points astropy at an empty cache, so an accidental download raises at once, on
+a machine with cached templates too.
 """
 
 from __future__ import annotations

@@ -1,13 +1,9 @@
-"""Tests for the cut-sky-MC -> inference-layer bridge (Direction A).
+"""Tests of augr.likelihood built from a cut-sky MC ensemble.
 
-The fast tests pin the *constructors* without any sampling or component
-separation: a synthetic ``CutskyMC`` is built from the analytic Knox covariance,
-so ``from_external`` fed that covariance must reproduce ``from_forecast``
-bit-for-bit, every likelihood must peak at the fiducial, and the KS decider must
-identify a chi^2 vs Gaussian ensemble. The slow test runs the full
-``hl_forecast_from_cutsky_mc`` orchestrator through a short NUTS to pin the four
-sigma(r) gates (Gaussian-NUTS == Gaussian-Fisher parity, HL widening, HL-NUTS ==
-HL-profile, convergence) — marked ``slow`` and behind the ``[sampling]`` extra.
+The fast tests use a synthetic ``CutskyMC`` with the analytic Knox covariance, so
+``from_external`` must reproduce ``from_forecast``; they also test ``bandpower_ks``, which
+recommends the HL or the Gaussian likelihood. The slow test runs
+``hl_forecast_from_cutsky_mc`` with NUTS and needs the ``[sampling]`` extra.
 """
 
 from __future__ import annotations
@@ -35,13 +31,8 @@ R_FID = 0.01
 
 
 class _SyntheticMC:
-    """Duck-typed ``CutskyMC``: analytic Knox covariance + a chi^2 ensemble.
-
-    Lets the bridge be tested without the ``[compsep]`` extra or a real masked-Wiener
-    Monte-Carlo ensemble. ``mean_bandpower`` is the analytic total S+N (= the binned
-    ``_build_M`` diagonal), so ``from_external`` fed ``covariance`` reproduces the
-    analytic-Knox ``from_forecast`` exactly.
-    """
+    """Duck-typed ``CutskyMC``: analytic Knox covariance, analytic total S+N as
+    ``mean_bandpower``, and a chi^2 ensemble."""
 
     def __init__(self, covariance, mean_bandpower, debiased_bandpowers):
         self.covariance = covariance
@@ -50,7 +41,7 @@ class _SyntheticMC:
 
 
 def _make_case(*, ell_max=120, delta_ell=10, n_sims=200, seed=0):
-    """Build a cleaned-map SignalModel + a synthetic MC (analytic Knox cov + chi^2 ensemble)."""
+    """(signal model, instrument, fiducial dict and vector, synthetic MC, template ells, C_l)."""
     ells = jnp.arange(2, 260, dtype=float)
     template_cl = 5e-5 * (ells / 80.0) ** (-0.4)
     sm, inst = build_cutsky_signal_model(
@@ -84,12 +75,10 @@ def test_gaussian_from_external_matches_from_forecast():
 
 
 def test_hl_from_external_matches_from_forecast():
-    # Fed total = binned _build_M (analytic S+N) and the analytic Knox cov, from_external
-    # must reproduce from_forecast: same log_prob at several off-fiducial points.
+    # Given the analytic S+N and Knox covariance: same fields, same log_prob off the fiducial.
     sm, inst, _fid, fid_vec, mc, *_ = _make_case()
     hl_ext = HLLikelihood.from_external(sm, fid_vec, mc.mean_bandpower, mc.covariance)
     hl_for = HLLikelihood.from_forecast(sm, inst, fid_vec)
-    # Constructor fields agree to fp64 (noise reconstruction total - data_vector).
     for nm in ("m_f_inv", "c_fl_12", "data_matrices"):
         np.testing.assert_allclose(
             np.asarray(getattr(hl_ext, nm)), np.asarray(getattr(hl_for, nm)), rtol=0, atol=0
@@ -123,8 +112,8 @@ def test_all_likelihoods_peak_at_fiducial():
 
 
 def test_non_gaussian_likelihoods_widen():
-    # At a fixed off-fiducial r the HL / MC-calibrated forms penalize *less* than the
-    # Gaussian (the asymmetric low-mode skew) -> a wider sigma(r). Directional gate.
+    # Above the fiducial r, the skewed HL and MC-calibrated forms penalize less than the
+    # Gaussian, which widens sigma(r).
     sm, _inst, _fid, fid_vec, mc, *_ = _make_case(ell_max=50, delta_ell=8)
     model = SignalSpectrumModel(sm)
     pred = model.predict(
@@ -142,7 +131,7 @@ def test_mc_calibrated_rejects_multifield():
     sm, _inst, _fid, fid_vec, _mc, *_ = _make_case()
 
     class _MultiField:
-        # Duck-typed signal model with n_field = 2 (freq_pairs span two channels).
+        # Duck-typed signal model with n_field = 2.
         freq_pairs = ((0, 0), (0, 1), (1, 1))
         n_bins = sm.n_bins
 
@@ -166,7 +155,7 @@ def test_posterior_builds_and_finite_off_fiducial():
         assert np.isfinite(float(post.log_prob(u)))
 
 
-# --- Fast: KS decider -------------------------------------------------------
+# --- Fast: bandpower_ks -----------------------------------------------------
 
 
 def test_bandpower_ks_recommends_hl_for_chi2_ensemble():
@@ -181,7 +170,7 @@ def test_bandpower_ks_recommends_hl_for_chi2_ensemble():
     assert ks["recommend"] == "hl"
     assert ks["gauss_rejected_bump"] is True
     assert ks["chi2_rejected_bump"] is False
-    np.testing.assert_allclose(ks["nu_eff"], nu, rtol=0.2)  # recovered effective modes
+    np.testing.assert_allclose(ks["nu_eff"], nu, rtol=0.2)
 
 
 def test_bandpower_ks_recommends_gaussian_for_normal_ensemble():
@@ -194,16 +183,16 @@ def test_bandpower_ks_recommends_gaussian_for_normal_ensemble():
         [total[b] + np.sqrt(var[b]) * rng.standard_normal(400) for b in range(nb)], axis=1
     )
     ks = bandpower_ks(ens, total, cov)
-    # At high effective mode count the chi^2 and Gaussian shapes coincide, so the
-    # chi^2 form is never *materially* better -> the verdict stays "gaussian" even if
-    # an unlucky bump bin trips the (Bonferroni-corrected) Gaussian rejection.
+    # At many effective modes the chi^2 and Gaussian shapes coincide, so chi^2 is not
+    # materially better even if one bin happens to reject the Gaussian.
     assert ks["recommend"] == "gaussian"
     assert ks["hl_better_bump"] is False
 
 
 def test_hl_is_rejected_where_undefined_and_starts_avoid_it():
-    """Below the r where the model power turns negative HL has log_prob -inf, not a finite
-    plateau; the Gaussian likelihood stays finite; redrawn chain starts are all valid."""
+    """Below the r where the model power turns negative, HL has log_prob -inf and the Gaussian
+    likelihood stays finite; ``make_dithered_starts(log_prob=...)`` redraws only the starts
+    that fall there."""
     from augr.likelihood.mle import make_dithered_starts
 
     sm, _inst, fid, _fid_vec, mc, _ells, _cl = _make_case(ell_max=50, delta_ell=8)
@@ -230,26 +219,24 @@ def test_hl_is_rejected_where_undefined_and_starts_avoid_it():
         make_dithered_starts(low, 0.0 * dither, 1, key, log_prob=post["hl"].log_prob)
 
 
-# --- Slow: the full orchestrator through NUTS -------------------------------
+# --- Slow: hl_forecast_from_cutsky_mc with NUTS -----------------------------
 
 
 @pytest.mark.slow
 @pytest.mark.parametrize("seed", [0, 3, 4])
 def test_hl_forecast_from_cutsky_mc_gates(seed):
-    """End-to-end gate on the orchestrator: parity, HL widening, and convergence.
+    """Gaussian NUTS matches the Fisher sigma(r) (12%), HL is wider, HL NUTS matches the HL
+    profile (20%), and the chains converge.
 
-    Convergence needs two things here, measured over seeds 0-15 as the number that pass.
-    Chains long enough for R-hat(r) < 1.01: with 2 x 500 samples 11 pass, and the Gaussian
-    likelihood fails as often as HL. And starts inside the region where HL is defined, whose
-    boundary is ~1.1 sigma below the mode in r: with 4 x 2000 samples 14 pass without that
-    and 16 with it. Seeds 3 and 4 are the two it fixes (seed 4 gave sigma(r) 0.048
-    for 0.022).
+    R-hat(r) < 1.01 needs 4 x 2000 samples (2 x 500 fails for 5 of 16 seeds) and starts
+    where HL is defined, whose boundary is ~1.1 sigma below the mode in r. Seeds 3 and 4
+    fail to converge from unrestricted starts.
     """
     pytest.importorskip("blackjax")
     pytest.importorskip("optax")
     from augr.likelihood import hl_forecast_from_cutsky_mc
 
-    # Low-mode bump config (ell 2-50): the regime where HL is non-Gaussian.
+    # ell 2-50: few modes, so HL is non-Gaussian.
     _sm, _inst, _fid, _fid_vec, mc, ells, template_cl = _make_case(ell_max=50, delta_ell=8)
     res = hl_forecast_from_cutsky_mc(
         mc,
@@ -268,14 +255,10 @@ def test_hl_forecast_from_cutsky_mc_gates(seed):
         profile_n_grid=11,
         seed=seed,
     )
-    # Parity: sampling the Gaussian likelihood reproduces the Gaussian-Fisher sigma(r).
     np.testing.assert_allclose(res.sigma_r_gauss_nuts, res.sigma_r_gauss_fisher, rtol=0.12)
-    # Headline: HL is wider than both Gaussian-NUTS and Gaussian-Fisher.
     assert res.sigma_r_hl_nuts > res.sigma_r_gauss_nuts
     assert res.sigma_r_hl_nuts > res.sigma_r_gauss_fisher
-    # The two HL estimators (sampling vs profile) agree.
     np.testing.assert_allclose(res.sigma_r_hl_nuts, res.sigma_r_hl_profile, rtol=0.2)
-    # Convergence + KS verdict (the synthetic ensemble is chi^2 -> HL).
     assert res.converged_gauss
     assert res.converged_hl
-    assert res.ks["recommend"] == "hl"
+    assert res.ks["recommend"] == "hl"  # the synthetic ensemble is chi^2

@@ -1,19 +1,13 @@
-"""
-multipatch.py — Multi-patch Fisher forecasting with parameter sharing.
+"""multipatch.py — Multi-patch Fisher forecasting with parameter sharing.
 
-Runs independent single-patch Fisher forecasts on sky regions with different
-foreground amplitudes and noise depths, then assembles the combined Fisher
-matrix respecting shared (global) vs per-patch parameters.
-
-The combined Fisher matrix has block structure:
+Runs a single-patch Fisher forecast on each sky region, with its own
+foreground amplitudes and noise depth, and combines them. All patches
+constrain the global parameters (r, spectral indices); each patch alone
+constrains its foreground amplitudes:
 
     [ F_gg   F_g1   F_g2  ... ]     F_gg = Σ_p F_p[global,global]
     [ F_1g   F_11    0    ... ]     F_gk = F_k[global, per_patch_k]
     [ F_2g    0     F_22  ... ]     F_kk = F_k[per_patch_k, per_patch_k]
-
-This correctly captures the fact that all patches constrain global parameters
-(r, spectral indices), while per-patch parameters (foreground amplitudes)
-are independently constrained by each patch's own data.
 """
 
 from __future__ import annotations
@@ -32,31 +26,16 @@ from augr.sky_patches import SkyModel, SkyPatch
 # Parameter sharing
 # ---------------------------------------------------------------------------
 
-# Foreground parameters that are per-patch (amplitude-like).
-#
-# Only the total-power amplitudes A_dust and A_sync vary per patch; they
-# scale with the amount of emission in each region.
-#
-# Everything else is global:
-#   * Spectral indices (beta_dust, beta_sync) and temperatures (T_dust):
-#     SED properties of the emitting medium.
-#   * Decorrelation strengths (Delta_dust, Delta_sync), dimensionless
-#     and bounded in [0, 1], not amplitudes.
-#   * Synchrotron spectral curvature (c_sync), dimensionless.
-#   * Moment-expansion variance parameters (omega_d_*, omega_s_*):
-#     per Chluba+ 2017 Eq. 8 (arXiv:1701.00274), ω_{ij} is defined as
-#     the pure central moment of spectral parameters across the sky,
-#     ⟨[p_i(r) - p̄_i][p_j(r) - p̄_j]⟩, with no amplitude factor.  It is
-#     a sky-level covariance of spectral quantities, so it stays global.
-#     A user who wants to model "dustier patches also have more
-#     spectral-index variance" can override fiducial_for_patch locally;
-#     that correlation is a modelling choice, not a consequence of the
-#     moment expansion itself.
+# Per-patch foreground parameters: only the amplitudes, which scale with the
+# emission in each region. SED shapes, decorrelation strengths and c_sync are
+# global. So are the moments omega_*, which are central moments of the spectral
+# parameters over the sky with no amplitude factor (Chluba+ 2017,
+# arXiv:1701.00274, Eq. 8).
 _AMPLITUDE_PARAMS = {"A_dust", "A_sync"}
 
 
 def _is_per_patch(name: str) -> bool:
-    """Check whether a foreground parameter is per-patch."""
+    """True if the parameter has an independent value in each patch."""
     return name in _AMPLITUDE_PARAMS
 
 
@@ -68,17 +47,14 @@ def instrument_for_patch(base_instrument: Instrument,
                          patch: SkyPatch,
                          total_f_sky: float,
                          ) -> Instrument:
-    """Create per-patch Instrument with correct noise and mode counting.
+    """Instrument for one patch, with the patch's noise depth and mode count.
 
-    The noise power per steradian in a patch is:
-        w_inv_p = w_inv_uniform / noise_weight_p
+    Sets f_sky = f_sky_p (Knox mode count) and scales each channel's NET,
 
-    where w_inv_uniform uses the full survey f_sky_total.  To achieve
-    this without modifying instrument.py, we scale each channel's NET:
+        NET_eff = NET × sqrt(f_sky_total / (f_sky_p × noise_weight_p)),
 
-        NET_eff = NET × sqrt(f_sky_total / (f_sky_p × noise_weight_p))
-
-    and set f_sky = f_sky_p for mode counting in the Knox formula.
+    so that w_inv_p = w_inv(f_sky_total) / noise_weight_p. Channel bandpass
+    fields and ``requires_external_noise`` are not copied.
     """
     scale = math.sqrt(total_f_sky / (patch.f_sky * patch.noise_weight))
 
@@ -108,12 +84,9 @@ def instrument_for_patch(base_instrument: Instrument,
 def fiducial_for_patch(base_fiducial: dict[str, float],
                        patch: SkyPatch,
                        ) -> dict[str, float]:
-    """Scale amplitude parameters for a sky patch.
+    """Scale A_dust by ``A_dust_scale`` and A_sync by ``A_sync_scale``.
 
-    A_dust scales by A_dust_scale; A_sync scales by A_sync_scale.  All
-    other parameters (SED shapes, spectral indices, decorrelation,
-    moment-expansion variances) are sky-level properties per Chluba+
-    2017 and stay global across patches.
+    All other parameters are the same in every patch.
     """
     fid = dict(base_fiducial)
     if "A_dust" in fid:
@@ -130,19 +103,22 @@ def fiducial_for_patch(base_fiducial: dict[str, float],
 class MultiPatchFisher:
     """Multi-patch Fisher forecast with parameter sharing.
 
-    Runs independent single-patch FisherForecasts, then assembles the
-    combined Fisher matrix with shared global parameters and independent
-    per-patch amplitude parameters.
+    Global parameters are shared; ``A_dust`` and ``A_sync`` are free in each
+    patch and named ``{parameter}_{patch.name}`` in the combined matrix.
+
+    A prior on a global parameter applies once to the joint fit; one on a
+    per-patch amplitude applies in every patch.
 
     Args:
-        base_instrument:  Instrument for the full survey.
+        base_instrument:  Instrument for the full survey; its noise is
+                          spread over the sky model's total f_sky.
         foreground_model: ForegroundModel instance.
         cmb_spectra:      CMBSpectra instance.
         sky_model:        SkyModel defining the patches.
-        base_fiducial:    Fiducial parameter dict (for BK-field reference).
-        priors:           Prior widths on global parameters.
-        fixed_params:     Parameters to fix globally.
-        signal_kwargs:    Extra kwargs for SignalModel (ell_bins, etc).
+        base_fiducial:    Fiducial parameter dict at unit amplitude scale.
+        priors:           Parameter name -> 1σ Gaussian prior width.
+        fixed_params:     Parameters held fixed in every patch.
+        signal_kwargs:    Extra kwargs for SignalModel (ell_min, etc).
     """
 
     def __init__(self,
@@ -164,10 +140,8 @@ class MultiPatchFisher:
         self._fixed = set(fixed_params or [])
         self._signal_kwargs = signal_kwargs or {}
 
-        # Determine parameter classification from an actual SignalModel so
-        # we honour delensed mode (drops A_lens) and residual-template mode
-        # (adds A_res). A_res is treated as a single global parameter shared
-        # across patches — the template is a single cleaned-map product.
+        # Take the parameter list from a SignalModel: delensed mode drops A_lens,
+        # residual-template mode adds A_res (global: one template for all patches).
         probe_signal = SignalModel(base_instrument, foreground_model,
                                    cmb_spectra, **self._signal_kwargs)
         all_names = list(probe_signal.parameter_names)
@@ -181,13 +155,12 @@ class MultiPatchFisher:
         self._n_patches = len(sky_model.patches)
         self._n_total = self._n_global + self._n_patches * self._n_per_patch
 
-        # Build combined parameter name list
         self._combined_names: list[str] = list(self._global_free)
         for _p_idx, patch in enumerate(sky_model.patches):
             for name in self._per_patch_free:
                 self._combined_names.append(f"{name}_{patch.name}")
 
-        # Per-patch Fisher forecasts (built lazily or in compute())
+        # Filled by compute()
         self._patch_fishers: list[FisherForecast] = []
         self._combined_fisher: jnp.ndarray | None = None
         self._combined_inverse: jnp.ndarray | None = None
@@ -198,18 +171,22 @@ class MultiPatchFisher:
 
     @property
     def n_patches(self) -> int:
+        """Number of sky patches."""
         return self._n_patches
 
     @property
     def n_total_params(self) -> int:
+        """Free parameters: n_global + n_patches × n_per_patch."""
         return self._n_total
 
     @property
     def combined_parameter_names(self) -> list[str]:
+        """Row order of the combined matrix: globals, then each patch's amplitudes."""
         return list(self._combined_names)
 
     @property
     def patches(self) -> tuple[SkyPatch, ...]:
+        """Patches of the sky model, in order."""
         return self._sky_model.patches
 
     # ------------------------------------------------------------------
@@ -218,7 +195,7 @@ class MultiPatchFisher:
 
     def _patch_idx_map(self, p_idx: int,
                        free_names: list[str]) -> list[int]:
-        """Map per-patch Fisher indices to combined matrix indices."""
+        """Map a patch's free parameters to combined-matrix indices."""
         combined_idx = []
         for name in free_names:
             if name in self._global_free:
@@ -231,6 +208,23 @@ class MultiPatchFisher:
                 raise ValueError(
                     f"Parameter '{name}' not in global or per-patch lists")
         return combined_idx
+
+    def _combine(self, included: list[int]) -> jnp.ndarray:
+        """Joint Fisher matrix of the given patches, each global prior counted once.
+
+        Every patch's Fisher matrix contains all priors, so those on global parameters are
+        removed from all patches but the first.
+        """
+        n = self._n_global + len(included) * self._n_per_patch
+        F = jnp.zeros((n, n))
+        for block, p_idx in enumerate(included):
+            ff_p = self._patch_fishers[p_idx]
+            idx = jnp.array(self._patch_idx_map(block, ff_p.free_parameter_names))
+            F = F.at[idx[:, None], idx[None, :]].add(ff_p.fisher_matrix)
+        prior = jnp.array([1.0 / self._priors[name] ** 2 if name in self._priors else 0.0
+                           for name in self._global_free])
+        diag = jnp.arange(self._n_global)
+        return F.at[diag, diag].add(-(len(included) - 1) * prior)
 
     def _build_patch_fisher(self, patch: SkyPatch) -> FisherForecast:
         """Build and compute a FisherForecast for one patch."""
@@ -247,43 +241,22 @@ class MultiPatchFisher:
         return ff_p
 
     def compute(self) -> jnp.ndarray:
-        """Compute the combined multi-patch Fisher matrix.
-
-        Returns:
-            Combined Fisher matrix of shape (n_total, n_total).
-        """
-        self._patch_fishers = []
-        F_combined = jnp.zeros((self._n_total, self._n_total))
-
-        for p_idx in range(self._n_patches):
-            patch = self._sky_model.patches[p_idx]
-            ff_p = self._build_patch_fisher(patch)
-            self._patch_fishers.append(ff_p)
-            F_p = ff_p.fisher_matrix
-            free_names_p = ff_p.free_parameter_names
-
-            # Map per-patch free params to combined matrix indices
-            combined_idx = self._patch_idx_map(p_idx, free_names_p)
-
-            # Scatter F_p into combined matrix
-            for i_local in range(len(combined_idx)):
-                for j_local in range(len(combined_idx)):
-                    F_combined = F_combined.at[
-                        combined_idx[i_local], combined_idx[j_local]
-                    ].add(F_p[i_local, j_local])
-
-        self._combined_fisher = F_combined
+        """Combined Fisher matrix, shape (n_total, n_total)."""
+        self._patch_fishers = [self._build_patch_fisher(p) for p in self._sky_model.patches]
+        self._combined_fisher = self._combine(list(range(self._n_patches)))
         self._combined_inverse = None
-        return F_combined
+        return self._combined_fisher
 
     @property
     def fisher_matrix(self) -> jnp.ndarray:
+        """Combined Fisher matrix, computed on first access."""
         if self._combined_fisher is None:
             self.compute()
         return self._combined_fisher
 
     @property
     def inverse(self) -> jnp.ndarray:
+        """Inverse of the combined Fisher matrix (parameter covariance)."""
         if self._combined_inverse is None:
             self._combined_inverse = jnp.linalg.inv(self.fisher_matrix)
         return self._combined_inverse
@@ -293,7 +266,7 @@ class MultiPatchFisher:
     # ------------------------------------------------------------------
 
     def sigma(self, param: str = "r") -> float:
-        """Marginalized 1-sigma constraint on a global parameter."""
+        """Marginalized 1-sigma constraint on a combined-matrix parameter."""
         if param not in self._combined_names:
             raise ValueError(f"Parameter '{param}' not in combined names. "
                              f"Available: {self._combined_names}")
@@ -301,7 +274,7 @@ class MultiPatchFisher:
         return float(jnp.sqrt(self.inverse[idx, idx]))
 
     def sigma_conditional(self, param: str = "r") -> float:
-        """Conditional 1-sigma constraint on a global parameter."""
+        """1-sigma constraint with all other parameters held fixed."""
         idx = self._combined_names.index(param)
         return float(1.0 / jnp.sqrt(self.fisher_matrix[idx, idx]))
 
@@ -310,28 +283,25 @@ class MultiPatchFisher:
     # ------------------------------------------------------------------
 
     def sigma_vs_fsky_curve(self) -> list[dict]:
-        """Sigma(r) as patches are added from cleanest to dustiest.
+        """sigma(r) as patches are added in ``sky_model`` order (cleanest first).
 
         Returns a list of dicts, one per step, with keys:
             f_sky:        cumulative sky fraction
-            sigma_r:      marginalized sigma(r) including patches so far
-            patches:      list of patch names included
-            patch_sigmas: per-patch sigma(r) (single-patch, for reference)
+            sigma_r:      marginalized sigma(r) from the patches so far
+            patches:      names of the included patches
+            patch_sigmas: sigma(r) of each included patch alone
         """
-        # Ensure all patches are computed
         if not self._patch_fishers:
             self.compute()
 
         results = []
         for n_include in range(1, self._n_patches + 1):
-            # Include first n_include patches (cleanest first)
             included = list(range(n_include))
             sr = self._sigma_for_subset(included)
             patch_names = [self._sky_model.patches[i].name
                            for i in included]
             f_sky_cum = sum(self._sky_model.patches[i].f_sky
                            for i in included)
-            # Per-patch single-patch sigma(r)
             patch_srs = []
             for i in included:
                 try:
@@ -347,9 +317,7 @@ class MultiPatchFisher:
         return results
 
     def optimal_subset(self) -> dict:
-        """Find patch combination minimizing sigma(r).
-
-        Tests all 2^N - 1 non-empty subsets.
+        """Patch combination minimizing sigma(r), over all 2^N - 1 subsets.
 
         Returns dict with:
             best_sigma_r:  minimum sigma(r)
@@ -385,27 +353,9 @@ class MultiPatchFisher:
         }
 
     def _sigma_for_subset(self, included: list[int]) -> float:
-        """Compute sigma(r) using only the specified patch indices."""
-        n_inc = len(included)
-        n_sub = self._n_global + n_inc * self._n_per_patch
-        F_sub = jnp.zeros((n_sub, n_sub))
-
-        for sub_idx, p_idx in enumerate(included):
-            ff_p = self._patch_fishers[p_idx]
-            F_p = ff_p.fisher_matrix
-            free_names_p = ff_p.free_parameter_names
-
-            # Use sub_idx (not p_idx) for block position in subset matrix
-            idx_map = self._patch_idx_map(sub_idx, free_names_p)
-
-            for i_local in range(len(idx_map)):
-                for j_local in range(len(idx_map)):
-                    F_sub = F_sub.at[
-                        idx_map[i_local], idx_map[j_local]
-                    ].add(F_p[i_local, j_local])
-
+        """sigma(r) using only the given patch indices; NaN if inversion fails."""
         try:
-            F_inv = jnp.linalg.inv(F_sub)
+            F_inv = jnp.linalg.inv(self._combine(included))
             r_idx = self._global_free.index("r")
             return float(jnp.sqrt(F_inv[r_idx, r_idx]))
         except Exception:

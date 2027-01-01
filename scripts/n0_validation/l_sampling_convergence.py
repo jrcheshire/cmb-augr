@@ -1,27 +1,21 @@
-"""
-l_sampling_convergence.py -- how many L samples does the full-sky N_0 need?
+"""l_sampling_convergence.py - error of the sampled L grid in the full-sky N_0.
 
-Issue #48 follow-up. ``iterate_delensing(fullsky=True)`` passes ``Ls = 2..L_max``
-and the five N_0 estimators used to evaluate a Wigner sweep at every one of
-them (~L_max sweeps per estimator). ``n_L_sample=n`` instead evaluates every
-L < 20 plus ``n`` log-spaced samples and log-interpolates ``N_0^{-1}`` -- the
-construction the lensing kernel has always used. This script measures, against
-the dense grid, what that approximation costs on
+With ``n_L_sample=n``, ``iterate_delensing(fullsky=True)`` evaluates N_0 at every L < 20 and
+at n log-spaced L above, and interpolates ``1/N_0`` in between. For each instrument,
+``--l-max-qe`` and n, this script prints the relative error against the grid of every L on
 
-  * the VALUE: ``N_0^MV(L)`` (max / median relative error over L),
-    ``cl_bb_res(l)`` and ``A_lens_eff``;
-  * the DERIVATIVE: ``d A_lens_eff / d ln(noise)`` for the BB and EE noise
-    (repo rule: converge the derivative, not the value -- an ell cap validated
-    on a value has twice been badly wrong for the design derivative).
+  * N_0^MV(L), the residual lensing BB ``cl_bb_res`` and ``A_lens_eff``;
+  * d A_lens_eff / d ln(noise) for the BB and EE noise. Check these too: a grid that is
+    converged for a value need not be converged for its derivative.
 
-Both the JAX backend (differentiable; remat on) and, for the values, the numpy
-backend share ``_fullsky_L_samples`` so one table covers both. Runtimes of the
-dense and sampled forwards are printed alongside.
+Uses the JAX backend; the numpy backend has the same L grid. The default count,
+``augr.delensing.default_n_L_sample``, is set from these results. ``--out`` writes JSON.
 
-Usage (from the cmb-augr checkout; ~30-40 min at the default settings on an M4 Max):
-
-    pixi run python scripts/n0_validation/l_sampling_convergence.py \
+Usage:
+    pixi run python scripts/n0_validation/l_sampling_convergence.py \\
         --l-max-qe 1000 1500 --n-samples 25 50 75 100 150 200 --out results.json
+    pixi run python scripts/n0_validation/l_sampling_convergence.py \\
+        --instruments pico_like --l-max-qe 500 --n-samples 50 100
 """
 
 from __future__ import annotations
@@ -43,12 +37,14 @@ LS = jnp.arange(2, 301, dtype=float)
 
 
 def _noise(inst, ells):
+    """Combined TT, EE, BB noise spectra [uK^2] of an instrument."""
     return tuple(combined_noise_nl(inst, ells, s) for s in ("TT", "EE", "BB"))
 
 
 def _core(spec, nl, l_max_qe, n_L, log_scale_bb=0.0, log_scale_ee=0.0):
+    """Two delensing iterations at ``l_max_qe``, with the EE / BB noise scaled by exp(log_scale)."""
     nl_tt, nl_ee, nl_bb = nl
-    Ls = np.arange(2, l_max_qe + 1, dtype=float)  # concrete: sizes the L grid under jit
+    Ls = np.arange(2, l_max_qe + 1, dtype=float)  # concrete: sets array shapes under jit
     return _delens_core(
         spec, nl_tt, nl_ee * jnp.exp(log_scale_ee), nl_bb * jnp.exp(log_scale_bb),
         LS, Ls, n_iter=N_ITER, l_min_qe=2, l_max_qe=l_max_qe, n_phi=32,
@@ -56,7 +52,7 @@ def _core(spec, nl, l_max_qe, n_L, log_scale_bb=0.0, log_scale_ee=0.0):
 
 
 def evaluate(spec, nl, l_max_qe, n_L):
-    """Value + derivative bundle for one (l_max_qe, n_L) cell, jit-compiled."""
+    """N_0, residual BB, A_lens_eff, its noise derivatives and run times for one grid."""
     def a_lens(s_bb, s_ee):
         return _core(spec, nl, l_max_qe, n_L, s_bb, s_ee)[2]
 

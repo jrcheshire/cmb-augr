@@ -1,19 +1,16 @@
-"""gnilc_diagnostics.py — GNILC residual template vs the oracle, and σ(r)/Δr.
+"""gnilc_diagnostics.py - data-driven GNILC residual template vs the true foreground residual.
 
-Builds a small multi-band sim, forms the foreground-residual template two ways —
-(a) the *oracle* (true ``fg_qu`` through the NILC weights, what
-``augr.nilc_forecast`` uses) and (b) the data-driven in-house **GNILC**
-(``augr.gnilc.gnilc_residual_template``) — and runs the ``A_res`` Fisher with each,
-printing σ(r) (baseline / A_res flat / A_res Gaussian) and the FG-leakage bias Δr.
-
-The GNILC template is data-driven (no knowledge of the true foregrounds), so it is the
-BROOM-parity replacement for the oracle. With ``m_bias=1`` (Carones 2025) the global
-GNILC template tracks the oracle to O(1) across ℓ; pure AIC (``--m-bias 0``) under-
-selects the foreground subspace and the template decouples in shape (see
-``augr.gnilc`` module docstring).
+Cleans one multi-band sim with NILC and builds the foreground-residual template two ways: the
+oracle (the true foreground maps through the NILC weights) and GNILC
+(:func:`augr.gnilc.gnilc_residual_template`, which never sees the true foregrounds). Prints
+their ratio per ell band, and sigma(r) (no template, ``A_res`` flat, ``A_res`` Gaussian) and
+the foreground bias Delta r with each. ``--m-bias`` is the offset added to the AIC foreground
+dimension: 1 follows Carones 2025 (arXiv:2510.20785); 0 under-selects the foreground subspace
+and the template loses its shape. Needs the ``compsep`` extra.
 
 Usage:
-    pixi run python scripts/gnilc_diagnostics.py --fg-model d1s1 --nside 64
+    pixi run python examples/gnilc_diagnostics.py --fg-model d1s1 --nside 64
+    pixi run python examples/gnilc_diagnostics.py --fg-model d10s5 --m-bias 0
 """
 
 from __future__ import annotations
@@ -30,7 +27,7 @@ from augr.instrument import beam_bl
 from augr.nilc_forecast import nilc_forecast
 from augr.pipeline import ForecastConfig, clean_sky
 
-# Illustrative wide-band space-mission-like configuration (not a study design).
+# Illustrative wide-band space-mission configuration.
 FREQS = (30.0, 44.0, 95.0, 150.0, 280.0, 353.0)
 BEAMS = (72.0, 52.0, 28.0, 20.0, 12.0, 10.0)  # arcmin
 W_INV = jnp.array([2.0e-4, 1.2e-4, 5.0e-5, 5.0e-5, 1.5e-4, 4.0e-4])  # μK²·sr per band
@@ -47,7 +44,7 @@ def main() -> None:
     p.add_argument("--seed", type=int, default=0)
     args = p.parse_args()
 
-    # NILC clean + spectra (post-NILC noise + the *oracle* FG residual template).
+    # NILC clean and its spectra (noise, oracle foreground residual).
     cfg = ForecastConfig(
         freqs_ghz=FREQS,
         beam_fwhm_arcmin=BEAMS,
@@ -68,7 +65,7 @@ def main() -> None:
     cleaned = clean_sky(cfg)
     res, spec = cleaned.cleaner_result, cleaned.spectra
 
-    # In-house GNILC residual template (data-driven), on the same ℓ grid + beam.
+    # GNILC residual template on the same ell grid and beam.
     ells_g, cl_g, gres = gnilc_residual_template(
         cleaned.total_qu,
         cleaned.cmb_qu,

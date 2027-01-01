@@ -1,17 +1,8 @@
 """Channel-space (trace-form) per-bin Fisher: ``fisher._fisher_from_M_blocks``.
 
-The per-bin Knox Fisher J_bᵀ Σ_b⁻¹ J_b equals (ν_b/2) Tr[M_b⁻¹ ∂M_b M_b⁻¹ ∂M_b],
-and cond(Σ_b) = cond(M_b)². These tests lock in:
-
-  1. The identity: trace form == Σ_b route on a well-conditioned instrument
-     (Fisher and the bias right-hand side).
-  2. Accuracy where the Σ_b route fails: against an mpmath (50 dps) evaluation
-     of the Σ_b route itself on an ill-conditioned synthetic M.
-  3. PICO-class: F is positive definite at the reionization bump, and the
-     ℓ = 2 bin matches mpmath (slow).
-
-Thresholds are set from values measured in these exact configurations
-(recorded per test), with margin; do not loosen without re-measuring.
+The per-bin Knox Fisher J_bᵀ Σ_b⁻¹ J_b equals (ν_b/2) Tr[M_b⁻¹ ∂M_b M_b⁻¹ ∂M_b].
+cond(Σ_b) = cond(M_b)², so the trace form stays accurate where the Σ_b route
+does not. Each test records the value measured in its configuration and the gate.
 """
 
 from __future__ import annotations
@@ -82,7 +73,7 @@ def test_spectra_to_channel_matrix_layout():
 
 
 def test_trace_form_matches_knox_route_well_conditioned(well_conditioned):
-    """Identity check. Measured 2.1e-12 max rel; gate 1e-9."""
+    """Trace form equals the Σ_b route. Measured 2.1e-12 max rel; gate 1e-9."""
     sig, inst, params = well_conditioned
     J_blocks, cov, dM, M, nu = _blocks(sig, inst, params)
     F_knox = np.asarray(_fisher_from_blocks(J_blocks, cov))
@@ -108,10 +99,9 @@ def test_bias_rhs_matches_knox_route_well_conditioned(well_conditioned):
 def test_trace_form_accurate_where_knox_route_fails():
     """Synthetic 5-channel M = (rank-2 signal) + 1e-10·I, cond(M) = 3.0e10.
 
-    Ground truth is the Σ_b route itself in mpmath (50 dps), independent of
-    the trace identity. Measured: Σ_b route in fp64 1.0 max rel (fails),
-    trace form 1.7e-6. Gates: trace < 1e-4, Σ_b route > 0.1 (so the test
-    discriminates).
+    The reference is the Σ_b route in mpmath (50 digits), independent of the
+    trace identity. Measured max rel: trace form 1.7e-6, Σ_b route in fp64 1.0.
+    Gates: trace < 1e-4, and Σ_b route > 0.1 so that the case stays hard.
     """
     mp.mp.dps = 50
     rng = np.random.default_rng(1)
@@ -147,9 +137,8 @@ def test_pico_reionization_bump_fisher_is_positive_definite():
     """PICO 21-band, moment FG, per-ℓ bins ℓ = 2-8 (cond(M_b) ~ 4e14 at ℓ = 2).
 
     Measured: smallest eigenvalue of the correlation-normalized F +2.8e-5
-    (the Σ_b route gives -6.7e-8 here without priors, and -0.09 over
-    ℓ = 2-300 with delensing); ℓ = 2 bin vs mpmath trace form 5.1e-7.
-    Gates: > 0 and < 1e-5.
+    (the Σ_b route without priors gives -6.7e-8); ℓ = 2 bin against the
+    mpmath trace form 5.1e-7. Gates: > 0 and < 1e-5.
     """
     inst = pico_like()
     sig = SignalModel(inst, MomentExpansionModel(), CMBSpectra(),

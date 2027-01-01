@@ -45,7 +45,6 @@ broom = ["cmbroom", "pyyaml"]
 compsep = ["ducc0", "pysm3"]
 sampling = ["blackjax", "optax"]
 masking = ["jaxht>=0.8.2"]
-notebooks = ["jupyterlab", "ipykernel", "matplotlib"]
 
 [tool.setuptools.packages.find]
 include = ["augr*"]
@@ -91,8 +90,6 @@ pytest = ">=7.0"
 pytest-xdist = ">=3.0"
 ducc0 = "*"
 pysm3 = "*"
-jupyterlab = "*"
-ipykernel = "*"
 ipython = "*"
 ruff = "*"
 pytest-timeout = ">=2.1"
@@ -186,10 +183,9 @@ test-slow = { cmd = "pytest tests/ -v -m slow", env = { JAX_NUM_CPU_DEVICES = "1
 test-all = { depends-on = ["test", "test-slow"] }
 validate-pico = "python scripts/validate_pico.py"
 validate-bk = "python scripts/validate_bk.py"
-nb = "jupyter lab notebooks/"
 ipy = "ipython"
-lint = "ruff check augr/ tests/ scripts/"
-format = "ruff format augr/ tests/ scripts/"
+lint = "ruff check augr/ tests/ scripts/ examples/"
+format = "ruff format augr/ tests/ scripts/ examples/"
 
 # ---------------------------------------------------------------------------
 # ruff

@@ -1,8 +1,5 @@
-"""Stage-4 gates for augr.nilc_forecast: spectra extraction + Fisher wiring.
-
-The fast gate (CMB + noise, no FG) checks the transfer ≈ 1, positive post-NILC
-noise, zero residual -> zero Δr, and finite σ(r). The PySM gate (foregrounds
-actually leak) is slow and confirms a positive residual and a finite Δr.
+"""Tests of augr.nilc_forecast: spectra extraction and the Fisher forecast, without
+foregrounds (fast) and with PySM foregrounds (slow).
 """
 
 from __future__ import annotations
@@ -56,7 +53,6 @@ def test_nilc_forecast_cmb_plus_noise() -> None:
     spec = nilc_spectra(res, total_qu=total, noise_qu=noise, fg_qu=fg, cmb_qu=cmb, f_sky=1.0)
 
     band = (spec.ells >= 10) & (spec.ells <= 40)
-    # Signal is preserved (transfer ~ 1) and the noise spectrum is positive.
     assert abs(np.mean(spec.transfer[band]) - 1.0) < 0.05
     assert np.all(spec.nl_post[band] > 0)
     # No foreground -> exactly zero residual.
@@ -70,7 +66,7 @@ def test_nilc_forecast_cmb_plus_noise() -> None:
 
 
 def test_nilc_forecast_delensing_tightens_sigma_r() -> None:
-    """A residual lensing C_ℓ^BB below the full floor must tighten σ(r)."""
+    """A residual lensing C_ℓ^BB below the full lensing level tightens σ(r)."""
     total, noise, fg, cmb = _decompose(None, r_in=0.01, w_inv=[5e-4, 5e-4, 5e-4])
     res = nilc_clean(total, BEAMS, lmax=LMAX, nside=NSIDE, needlet_peaks=PEAKS)
     spec = nilc_spectra(res, total_qu=total, noise_qu=noise, fg_qu=fg, cmb_qu=cmb, f_sky=1.0)
@@ -105,10 +101,10 @@ def test_nilc_forecast_with_pysm_foregrounds() -> None:
 
 
 def test_post_nilc_noise_matches_mv_floor() -> None:
-    """Noise-only, equal beams: ILC = inverse-variance combine → flat w/n_band."""
+    """Noise only, equal beams: the ILC is an inverse-variance average, N_ℓ = w/n_band."""
     nside, lmax = 64, 96
     n_band, w = 3, 1.0e-3
-    beams = [20.0] * n_band  # equal beams: no inflation, white noise stays flat
+    beams = [20.0] * n_band
     hit = jnp.ones(12 * nside * nside)
     kq, ku = jax.random.split(jax.random.PRNGKey(0))
     w_inv = jnp.array([w] * n_band)
@@ -118,13 +114,12 @@ def test_post_nilc_noise_matches_mv_floor() -> None:
     cl = cl_bb(res.cleaned_b_alm, lmax)
     ells = np.arange(lmax + 1)
     band = (ells >= 10) & (ells <= lmax - 10)
-    # Independent equal-variance bands -> w/n_band, flat across ℓ.
     np.testing.assert_allclose(np.mean(cl[band]), w / n_band, rtol=0.12)
 
 
 @pytest.mark.slow
 def test_ilc_suppresses_foreground_but_leaves_residual() -> None:
-    """3-band ILC removes realistic FG by a large factor, leaving a small residual."""
+    """The 3-band ILC suppresses d1s1 power by > 100 (measured ~5000) over 2 <= ℓ <= 30."""
     pytest.importorskip("pysm3")
     total, _noise, fg, _cmb = _decompose("d1s1", r_in=0.0, w_inv=[1e-4, 1e-4, 1e-4])
     res = nilc_clean(total, BEAMS, lmax=LMAX, nside=NSIDE, needlet_peaks=PEAKS)
@@ -136,10 +131,8 @@ def test_ilc_suppresses_foreground_but_leaves_residual() -> None:
     cl_resid = cl_bb(cleaned_fg, LMAX)
     cl_input = cl_bb(fg_common[0], LMAX)  # lowest-freq (most FG) band, common res
     suppression = np.mean(cl_input[band]) / np.mean(cl_resid[band])
-    assert suppression > 100.0  # ILC removes most FG (observed ~5000x at this config)
-    assert np.mean(cl_resid[band]) > 0.0  # but a residual leaks through
+    assert suppression > 100.0
+    assert np.mean(cl_resid[band]) > 0.0
 
-    # The leakage correlation is a valid coefficient (typically small here: the
-    # residual is decorrelated spatial-SED-variation leakage, not a rescaled band).
     _ells, rho = nilc_leakage_correlation(res, fg)
     assert np.all(np.isfinite(rho[band])) and np.all(np.abs(rho[band]) <= 1.0 + 1e-9)

@@ -1,10 +1,4 @@
-"""Gates for augr.allocation: grouped focal-plane allocation → (beams, w_inv).
-
-Validates the budget-conserving softmax allocation: baseline recovery, the
-area/detector conservation laws, frozen within-group ratios, beam ∝ 1/D, the
-correct sign of the noise response to a reallocation, and differentiability in
-the group logits.
-"""
+"""Tests for augr.allocation: grouped softmax focal-plane allocation → (beams, w_inv)."""
 
 from __future__ import annotations
 
@@ -17,8 +11,7 @@ from augr.allocation import band_params, grouped_allocation
 from augr.config import pico_like
 from augr.instrument import white_noise_power
 
-# PICO's 21 channels in the 6-tier grouping (data; mirrors the JPL-side
-# PICO_TIER_FREQS the study driver passes in).
+# PICO's 21 channels [GHz] in six groups.
 PICO_TIERS = (
     (21.0, 25.0, 30.0),
     (36.0, 43.0, 52.0, 62.0),
@@ -82,7 +75,7 @@ def test_within_group_ratio_frozen() -> None:
     multiplier = np.asarray(alloc.n_det(logits)) / np.asarray(alloc.n_det_baseline)
     for g in range(alloc.n_groups):
         in_g = multiplier[gidx == g]
-        assert np.ptp(in_g) < 1e-10  # flat within the group
+        assert np.ptp(in_g) < 1e-10
 
 
 def test_beam_scales_inverse_aperture() -> None:
@@ -94,15 +87,15 @@ def test_beam_scales_inverse_aperture() -> None:
 
 
 def test_reallocation_lowers_noise_in_favoured_group() -> None:
-    """Raising one group's logit adds detectors there → lower w_inv in its bands."""
+    """Raising one group's logit lowers w_inv in its bands and raises it in all others."""
     alloc = _alloc("area")
     gidx = np.asarray(alloc.group_index)
     _, _, w_base = band_params(alloc, alloc.baseline_logits, D_REF)
-    bumped = alloc.baseline_logits.at[2].add(1.0)  # favour the CMB-core group
+    bumped = alloc.baseline_logits.at[2].add(1.0)  # 75-108 GHz
     _, _, w_bumped = band_params(alloc, bumped, D_REF)
     in_g = gidx == 2
     assert np.all(np.asarray(w_bumped)[in_g] < np.asarray(w_base)[in_g])
-    assert np.all(np.asarray(w_bumped)[~in_g] > np.asarray(w_base)[~in_g])  # others lose budget
+    assert np.all(np.asarray(w_bumped)[~in_g] > np.asarray(w_base)[~in_g])
 
 
 def test_w_inv_differentiable_in_logits() -> None:
@@ -111,7 +104,7 @@ def test_w_inv_differentiable_in_logits() -> None:
 
     def loss(logits):
         _, _, w_inv = band_params(alloc, logits, D_REF)
-        return jnp.sum(1.0 / w_inv)  # inverse-variance "sensitivity" proxy
+        return jnp.sum(1.0 / w_inv)
 
     g = jax.grad(loss)(alloc.baseline_logits)
     g = np.asarray(g)
@@ -120,16 +113,16 @@ def test_w_inv_differentiable_in_logits() -> None:
 
 
 def test_grouping_validation() -> None:
-    """Unmatched channels and empty groups raise."""
+    """A channel in no group and a group with no channels both raise."""
     inst = pico_like()
     with pytest.raises(ValueError, match="not in any group"):
-        grouped_allocation(inst, PICO_TIERS[:-1])  # drops the high-ν tier
+        grouped_allocation(inst, PICO_TIERS[:-1])
     with pytest.raises(ValueError, match="matched no instrument channels"):
-        grouped_allocation(inst, (*PICO_TIERS, (1000.0, 1200.0)))  # phantom group
+        grouped_allocation(inst, (*PICO_TIERS, (1000.0, 1200.0)))
 
 
 def test_allocation_carries_knee_from_channels() -> None:
-    """Per-band 1/f knee/slope are copied from the reference Channels (default white)."""
+    """Per-band 1/f knee and slope are copied from the Channels; pico_like is white."""
     inst = pico_like()
     alloc = grouped_allocation(inst, PICO_TIERS)
     np.testing.assert_array_equal(
@@ -139,7 +132,6 @@ def test_allocation_carries_knee_from_channels() -> None:
         np.asarray(alloc.alpha_knee), [float(ch.alpha_knee) for ch in inst.channels]
     )
     assert alloc.knee_ell.shape == (alloc.n_chan,)
-    # Reference presets are white, so this is inert until an instrument sets a knee.
     np.testing.assert_array_equal(np.asarray(alloc.knee_ell), 0.0)
 
 

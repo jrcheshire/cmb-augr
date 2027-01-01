@@ -1,45 +1,21 @@
-"""compsep_sims.py — per-band sky + noise sims for the differentiable NILC.
+"""compsep_sims.py: per-band sky and noise simulations for map-based component separation.
 
-Builds the per-frequency-band Q/U maps a blind map-based component separation
-sees: a beam-smoothed sky (CMB B-mode realization + PySM Galactic foregrounds)
-plus instrument noise. The split between a *fixed* beamed sky and a
-*differentiable* noise term is the load-bearing design choice for the
-common-random-number (CRN) gradients used downstream:
-
-* The beamed sky depends on the aperture ``D`` (through the per-band beam) and
-  the fixed sky realization, but **not** on the focal-plane allocation. So it is
-  computed once (with numpy / healpy), stored in :class:`BandSky`, and reused
-  across allocations.
-* The noise depends on the allocation through the per-band white-noise power
-  ``w_inv`` (more detectors in a band → lower ``w_inv``). It is added at
-  evaluation time via :func:`assemble_band_maps`, which is differentiable in
-  ``w_inv`` under fixed random numbers (Stage 1 :func:`augr.noise_sims.noise_maps`).
-
-This keeps the σ(r) / Δr gradient flowing only through the noise term, which is
-the physically meaningful lever (the sky is held fixed across allocations).
+:func:`harmonic_sky` draws the CMB and analyzes the PySM foregrounds once; it does not depend
+on the beams. :func:`beam_harmonic_sky` applies the band beams, and :func:`assemble_band_maps`
+adds noise. The last two are differentiable, in the beams and in the per-band noise power
+``w_inv``. Seeds and keys are explicit, so the same sky and noise draws can be reused across
+designs (common random numbers).
 
 Conventions
 -----------
-* **B-only, full-sky v1.** The CMB is a Gaussian B-mode realization drawn from
-  ``C_ℓ^{BB}(r) = r·C_ℓ^{tensor} + C_ℓ^{lensing}`` (E set to zero). Full-sky with
-  no mask means E and B do not mix, so the CMB E-modes are irrelevant to a B-mode
-  NILC and are omitted. The lensing BB is treated as a Gaussian field with the
-  right ``C_ℓ`` — the standard power-spectrum-level sim approximation; it does not
-  capture lensing non-Gaussianity or the E/φ correlation (out of scope for v1).
-* **Q/U are HEALPix-internal** (not IAU); negate U at a boundary if an IAU
-  consumer needs it. The CMB and the foregrounds are transformed with the same
-  beam/SHT path, so the B-mode is internally self-consistent regardless of the
-  absolute U sign.
-* **Beam.** Each band is smoothed by ``instrument.beam_bl(ℓ, FWHM_band)`` applied
-  identically to E and B in harmonic space (CMB) or after a healpy ``map2alm``
-  analysis (PySM foregrounds). The foreground analysis uses healpy quadrature
-  (non-differentiable) because the sky is allocation-independent; the NILC's own
-  map→alm step (Stage 3) is the differentiable one.
-* **Units.** μK_CMB throughout. PySM emission (μK_RJ) is converted with
-  ``pysm3.units.cmb_equivalencies`` at each band center.
+* Units are μK_CMB; PySM emission is converted from μK_RJ.
+* Q/U have the HEALPix-internal sign; negate U for IAU.
+* The CMB is a Gaussian realization of ``C_ℓ^{BB}(r) = r·C_ℓ^{tensor} + C_ℓ^{lensing}``. E modes are
+  drawn only when ``cl_ee`` is given, and independently of B: no lensing non-Gaussianity and no
+  TE, EB or Eφ correlation.
+* Each band is smoothed by ``instrument.beam_bl`` applied equally to E and B.
 
-Requires the optional ``[compsep]`` extra (``pysm3``) only for the foreground
-path; the CMB-only and noise paths need just healpy + ducc0.
+Foregrounds need ``pysm3`` (the ``[compsep]`` extra); maps need an SHT backend (:mod:`augr.sht`).
 """
 
 from __future__ import annotations
@@ -59,47 +35,33 @@ from .noise_sims import correlated_noise_maps, noise_maps
 from .sht import alm_size, almxfl, check_band_limit, synthesis
 from .spectra import CMBSpectra
 
-# PySM preset-string combinations. d1s1 is the simple baseline (matches the
-# Carones 2025 / BROOM driver). d10 is the GNILC-2023 modified-blackbody dust.
-# For synchrotron, s5 is a fixed power-law template with a spatially-varying
-# index but NO injected small-scale power -- its polarization morphology is
-# smooth below the ~1 deg WMAP-K resolution that sets the angle template.
-# s6 (PowerLawRealization, PySM 3.4 / arXiv:2502.20452) injects stochastic
-# small scales to high ell; it is the model to use when the small-scale
-# synchrotron structure is itself under test (e.g. the aperture / D_min study,
-# where a coarse low-nu beam must fail to resolve real small-scale synch).
+# PySM preset combinations (PySM 3.4, arXiv:2502.20452).
+#   d1, d10  one modified blackbody, β and T varying over the sky (d10: GNILC templates)
+#   d11      d10 with small scales drawn per seed (d10 is one fixed draw)
+#   d12      six-layer dust (SED mixing along the line of sight)
+#   s1, s5   power-law synchrotron, index varying over the sky
+#   s6       s5 with small scales drawn per seed (s5 is one fixed draw)
+#   s7       s5 with spectral curvature
+#   a2       two spinning-dust components, 2% polarized along the dust angles
+#   co3      CO 1-0, 2-1, 3-2 lines, 0.1% polarized, with high-latitude clouds;
+#            needs a finite bandpass in every band (see _emission_iqu_bandpass)
 _FG_PRESETS: dict[str, tuple[str, ...]] = {
     "d1s1": ("d1", "s1"),
     "d10s5": ("d10", "s5"),
     "d10s6": ("d10", "s6"),
-    # Single-component skies, to attribute the aperture dependence to dust vs synch:
-    # "d10" (fixed GNILC dust) is traced by the fine high-nu beams (resolution-
-    # insensitive); "s6" (stochastic small-scale synch) by the coarse low-nu beams
-    # (the hypothesized D_min driver).
     "d10": ("d10",),
     "s6": ("s6",),
-    # A complexity ladder for template-vs-truth mismatch studies: d11 is d10's
-    # single-MBB GNILC dust with stochastic small scales (and s6 the same for s5's
-    # synchrotron); d12 is the six-layer MKD dust (line-of-sight SED mixing) and s7
-    # adds spectral curvature to s5.
     "d11s6": ("d11", "s6"),
     "d12s7": ("d12", "s7"),
-    # The same plus polarized AME (a2: two spinning-dust components, 2% polarized
-    # along the dust angles) and CO (co3: the 1-0, 2-1, 3-2 lines, 0.1% polarized,
-    # with high-latitude clouds). All static. CO is line emission: these skies need
-    # a finite bandpass in every band (see _emission_iqu_bandpass).
     "d1s1a2co3": ("d1", "s1", "a2", "co3"),
     "d12s7a2co3": ("d12", "s7", "a2", "co3"),
-    # AME without CO, on the band-allocation truth skies: AME bears on how low the bands
-    # should reach, CO was nil on the PICO matrix, and without line emission the sky
-    # does not require a finite bandpass. Static.
     "d10s5a2": ("d10", "s5", "a2"),
     "d12s7a2": ("d12", "s7", "a2"),
 }
 
 
 def _require_pysm():
-    """Import pysm3 or raise a helpful error pointing at the [compsep] extra."""
+    """Return ``(pysm3, pysm3.units)``, or raise an ``ImportError`` that names the extra."""
     try:
         import pysm3
         import pysm3.units as u
@@ -109,41 +71,32 @@ def _require_pysm():
         raise ImportError(
             "augr.compsep_sims foreground generation requires 'pysm3', which "
             "ships with the component-separation extra. Install it with:\n"
-            "    pip install 'cmb-augr[compsep]'\n"
-            "or, in the development env:\n"
-            "    pixi add pysm3"
+            "    pip install 'cmb-augr[compsep]'"
         ) from exc
 
 
 # ---------------------------------------------------------------------------
-# fixed (allocation-independent) beamed sky
+# noise-free sky
 # ---------------------------------------------------------------------------
 
 
 class BandSky(eqx.Module):
-    """Beam-smoothed, allocation-independent per-band sky maps [μK_CMB].
-
-    Holds the fixed pieces of a CRN sim: the CMB B-mode realization and the PySM
-    foregrounds, each beam-smoothed per band. Noise is added separately by
-    :func:`assemble_band_maps`. ``cmb_qu`` and ``fg_qu`` double as the CMB-only
-    and FG-only maps needed for the Stage-4 transfer / leakage projections.
+    """Beam-smoothed, noise-free per-band sky maps [μK_CMB].
 
     Attributes
     ----------
     freqs_ghz
-        Band center frequencies [GHz], length ``n_band``.
+        Band centre frequencies [GHz], length ``n_band``.
     beam_fwhm_arcmin
-        Per-band Gaussian beam FWHM [arcmin], length ``n_band``. Set by the
-        aperture ``D`` upstream.
+        Per-band beam FWHM [arcmin], length ``n_band``. Metadata; the maps are already beamed.
     nside, lmax
-        HEALPix resolution and band limit of the maps / transforms.
+        HEALPix resolution and band limit.
     r_in
-        Input tensor-to-scalar ratio of the CMB realization.
+        Tensor-to-scalar ratio of the CMB realization.
     cmb_qu
         Beamed CMB Q/U, shape ``(n_band, 2, npix)``.
     fg_qu
-        Beamed foreground Q/U, shape ``(n_band, 2, npix)``; all-zero when no
-        foreground model was requested.
+        Beamed foreground Q/U, shape ``(n_band, 2, npix)``; zero without a foreground model.
     """
 
     freqs_ghz: tuple[float, ...] = eqx.field(static=True)
@@ -164,51 +117,32 @@ class BandSky(eqx.Module):
 
 
 class HarmonicSky(eqx.Module):
-    """Aperture-independent harmonic-space sky: CMB B alm + per-band FG E/B alm.
+    """Unbeamed sky in harmonic space: CMB alm and per-band foreground E/B alm [μK_CMB].
 
-    The expensive, aperture-independent part of a sim -- the CMB realization and
-    the PySM foreground emission + analysis -- factored out of the per-band beaming
-    so it can be built **once** and beamed at many apertures. The per-band beam is
-    the only aperture-dependent step, so an aperture sweep at fixed sim builds one
-    ``HarmonicSky`` and calls :func:`beam_harmonic_sky` per aperture, rather than
-    regenerating the (multi-GB, multi-minute) PySM sky for every diameter. Holding
-    the E/B alm (``(n_band, 2, n_alm)``, ~1.4 GB at nside=1024 / 21 bands) across
-    the sweep is far cheaper than re-running PySM.
+    Independent of the band beams, so one instance serves a whole aperture sweep through
+    :func:`beam_harmonic_sky`. All alm are in healpy packing, with ``n_alm = alm_size(lmax)``.
 
     Attributes
     ----------
     freqs_ghz
-        Band center frequencies [GHz], length ``n_band``.
+        Band centre frequencies [GHz], length ``n_band``.
     nside, lmax
         HEALPix resolution and band limit.
     r_in
-        Input tensor-to-scalar ratio of the CMB realization.
+        Tensor-to-scalar ratio of the CMB realization.
     cmb_b_alm
-        CMB B-mode alm, shape ``(n_alm,)`` [healpy packing].
+        CMB B-mode alm, shape ``(n_alm,)``.
     fg_eb_alm
-        Per-band foreground E/B alm, shape ``(n_band, 2, n_alm)``, or ``None`` for
-        a CMB-only sky.
+        Per-band foreground E/B alm, shape ``(n_band, 2, n_alm)``, or ``None`` for a CMB-only sky.
     cmb_e_alm
-        CMB E-mode alm, shape ``(n_alm,)``, or ``None`` (default) for a B-only
-        CMB. Set it (via ``harmonic_sky(cl_ee=...)``) when the cleaned map must
-        carry realistic E-modes for cut-sky E→B leakage — e.g. the masked-Wiener
-        forecast. The full-sky B-only forecasts leave it ``None`` (E and B do not
-        mix full-sky, so CMB E is irrelevant there).
+        CMB E-mode alm, shape ``(n_alm,)``, or ``None`` for a B-only CMB. Needed for E→B leakage
+        on a cut sky.
     cmb_b_lens_alm
-        The **lensing** part of ``cmb_b_alm``, shape ``(n_alm,)``, or ``None``
-        (default) when the realization was not split. Set it (via
-        ``harmonic_sky(split_lensing=True)``) to make the sim's lensing B a
-        *design-dependent* quantity: :func:`beam_harmonic_sky`'s ``lens_scale``
-        rescales this component in-trace, which is how a delensing design knob
-        reaches the Monte-Carlo covariance (see
-        :func:`augr.spectrum_stages.mc_cutsky_cov_traced` ``cl_bb_res=``). The
-        tensor part is the implied difference ``cmb_b_alm - cmb_b_lens_alm``.
+        Lensing part of ``cmb_b_alm``, shape ``(n_alm,)``, or ``None`` if the realization was not
+        split. The tensor part is the difference. :func:`beam_harmonic_sky` can rescale it.
     fg_comp_eb_alm
-        The foreground split by PySM component, shape ``(n_comp, n_band, 2, n_alm)``
-        (see :func:`fg_eb_alm_components`), or ``None`` (default). It sums to
-        ``fg_eb_alm`` and is read only by the cut-sky residual leg
-        (:func:`augr.spectrum_stages.mc_cutsky_cov_traced` ``fg_residual=True``), which
-        then reports one residual per component.
+        Foregrounds split by PySM component, shape ``(n_comp, n_band, 2, n_alm)``
+        (:func:`fg_eb_alm_components`), or ``None``. Must sum to ``fg_eb_alm``.
     """
 
     freqs_ghz: tuple[float, ...] = eqx.field(static=True)
@@ -226,18 +160,30 @@ class HarmonicSky(eqx.Module):
         return len(self.freqs_ghz)
 
 
-def cmb_b_alm(spectra: CMBSpectra, r_in: float, lmax: int, *, seed: int = 0) -> jax.Array:
-    """Draw a Gaussian CMB B-mode alm from ``C_ℓ^{BB}(r_in)`` [healpy packing].
+# First entry of the key that seeds each kind of random draw.
+_STREAM_CMB_B, _STREAM_CMB_E, _STREAM_CMB_B_TENSOR, _STREAM_FG = range(4)
 
-    The realization is fixed by ``seed`` (CRN). Returns a 1-D complex alm of
-    length ``alm_size(lmax)``.
+
+def _stream_seed(stream: int, *key: int) -> int:
+    """32-bit seed for one random draw, independent between streams and between keys.
+
+    Nearby simulation numbers would otherwise share draws (E of one sim with B of the next).
+    """
+    words = [int(stream), *(int(k) & 0xFFFFFFFF for k in key)]
+    return int(np.random.SeedSequence(words).generate_state(1)[0])
+
+
+def cmb_b_alm(spectra: CMBSpectra, r_in: float, lmax: int, *, seed: int = 0) -> jax.Array:
+    """Gaussian CMB B-mode alm from ``C_ℓ^{BB}(r_in)``, shape ``(alm_size(lmax),)`` [μK].
+
+    Independent of :func:`cmb_e_alm` at every ``seed``. Reseeds numpy's global RNG.
     """
     import healpy as hp
 
     ells = np.arange(lmax + 1)
     cl_bb = np.asarray(spectra.cl_bb(jnp.asarray(ells, dtype=float), float(r_in)))
     cl_bb = np.clip(cl_bb, 0.0, None)  # guard tiny negative interpolation undershoot
-    np.random.seed(int(seed) & 0xFFFFFFFF)  # noqa: NPY002 - healpy.synalm uses the global RNG
+    np.random.seed(_stream_seed(_STREAM_CMB_B, seed))  # noqa: NPY002 - synalm uses the global RNG
     b_alm = hp.synalm(cl_bb, lmax=lmax, new=True)
     return jnp.asarray(b_alm)
 
@@ -245,23 +191,11 @@ def cmb_b_alm(spectra: CMBSpectra, r_in: float, lmax: int, *, seed: int = 0) -> 
 def cmb_b_alm_split(
     spectra: CMBSpectra, r_in: float, lmax: int, *, seed: int = 0
 ) -> tuple[jax.Array, jax.Array]:
-    """Draw the CMB B alm as ``(lensing, tensor)`` components [healpy packing].
+    """CMB B alm as independent ``(lensing, tensor)`` parts, each ``(alm_size(lmax),)`` [μK].
 
-    The delensing-aware companion to :func:`cmb_b_alm`. Lensing B and tensor B are
-    physically independent Gaussian fields whose spectra add, so drawing them
-    separately and summing is statistically identical to the single
-    ``synalm(C^BB(r_in))`` draw — but it keeps the lensing part *addressable*, which
-    is what lets a delensing design knob rescale it in-trace
-    (:func:`beam_harmonic_sky` ``lens_scale=``) instead of baking full lensing into
-    the realization.
-
-    The lensing draw reuses ``seed`` on ``C_ℓ^{BB}(r=0)``, so at ``r_in = 0`` this
-    reproduces :func:`cmb_b_alm`'s realization **exactly**; the tensor draw is
-    seeded independently (``seed + 2``, clear of the ``seed + 1`` E draw). At
-    ``r_in > 0`` the summed realization therefore differs from :func:`cmb_b_alm`'s
-    at the same seed while having the same statistics.
-
-    Returns ``(b_lens_alm, b_tensor_alm)``; their sum is the total CMB B alm.
+    The sum has the statistics of :func:`cmb_b_alm`. The lensing part uses the random numbers of
+    ``cmb_b_alm`` and the tensor part its own, so the sum equals ``cmb_b_alm`` at the same seed
+    only for ``r_in = 0``. Reseeds numpy's global RNG.
     """
     import healpy as hp
 
@@ -270,31 +204,27 @@ def cmb_b_alm_split(
     cl_tens = float(r_in) * np.asarray(
         spectra.cl_tensor_r1(jnp.asarray(ells, dtype=float))
     )
-    # Guard tiny negative interpolation undershoot (as in cmb_b_alm).
+    # guard tiny negative interpolation undershoot
     cl_lens = np.clip(cl_lens, 0.0, None)
     cl_tens = np.clip(cl_tens, 0.0, None)
 
-    np.random.seed(int(seed) & 0xFFFFFFFF)  # noqa: NPY002 - healpy.synalm uses the global RNG
+    np.random.seed(_stream_seed(_STREAM_CMB_B, seed))  # noqa: NPY002 - synalm uses the global RNG
     b_lens = hp.synalm(cl_lens, lmax=lmax, new=True)
-    np.random.seed(int(seed + 2) & 0xFFFFFFFF)  # noqa: NPY002 - as above
+    np.random.seed(_stream_seed(_STREAM_CMB_B_TENSOR, seed))  # noqa: NPY002 - as above
     b_tens = hp.synalm(cl_tens, lmax=lmax, new=True)
     return jnp.asarray(b_lens), jnp.asarray(b_tens)
 
 
 def cmb_e_alm(cl_ee: jax.Array, lmax: int, *, seed: int = 0) -> jax.Array:
-    """Draw a Gaussian CMB E-mode alm from ``cl_ee`` [healpy packing].
+    """Gaussian CMB E-mode alm from ``cl_ee`` [μK²] on ``ℓ = 0..lmax``, shape ``(alm_size(lmax),)``.
 
-    Companion to :func:`cmb_b_alm` for the cut-sky validation sims (E→B leakage
-    purity / fidelity), where a realistic *lensed* EE source dominates the
-    ambiguous-mode leakage. ``cl_ee`` is the EE power on ``ℓ = 0..lmax`` — use
-    ``augr.delensing.load_lensing_spectra().cl_ee_len``. The realization is fixed
-    by ``seed`` (CRN); E and B are drawn independently (TE/EB correlation is out
-    of scope, matching the B-only sim's Gaussian-field approximation).
+    For E→B leakage use the lensed spectrum, ``augr.delensing.load_lensing_spectra().cl_ee_len``.
+    Independent of :func:`cmb_b_alm` at every ``seed``. Reseeds numpy's global RNG.
     """
     import healpy as hp
 
     cl = np.clip(np.asarray(cl_ee)[: lmax + 1], 0.0, None)
-    np.random.seed(int(seed) & 0xFFFFFFFF)  # noqa: NPY002 - healpy.synalm uses the global RNG
+    np.random.seed(_stream_seed(_STREAM_CMB_E, seed))  # noqa: NPY002 - synalm uses the global RNG
     e_alm = hp.synalm(cl, lmax=lmax, new=True)
     return jnp.asarray(e_alm)
 
@@ -302,11 +232,9 @@ def cmb_e_alm(cl_ee: jax.Array, lmax: int, *, seed: int = 0) -> jax.Array:
 def _beam_qu_from_eb(
     alm_e: jax.Array, alm_b: jax.Array, fwhm_arcmin: float, lmax: int, nside: int, p: float = 1.0
 ) -> jax.Array:
-    """E/B alm → beam-smoothed Q/U map, shape ``(2, npix)`` [HEALPix-internal].
+    """E/B alm → beam-smoothed Q/U map, shape ``(2, npix)``.
 
-    The beam is the generalized Gaussian ``beam_bl(ℓ, fwhm_arcmin, p)`` (``p=1`` →
-    ordinary Gaussian). Both ``fwhm_arcmin`` and ``p`` flow as ``jnp`` so the beaming
-    is differentiable when they are traced design knobs.
+    The beam is ``beam_bl(ℓ, fwhm_arcmin, p)`` (``p = 1`` → Gaussian), differentiable in both.
     """
     bl = beam_bl(jnp.arange(lmax + 1, dtype=float), fwhm_arcmin, p)
     e_beamed = almxfl(jnp.asarray(alm_e), bl, lmax)
@@ -317,12 +245,10 @@ def _beam_qu_from_eb(
 def cmb_eb_qu(
     alm_e: jax.Array, alm_b: jax.Array, fwhm_arcmin: float, lmax: int, nside: int, p: float = 1.0
 ) -> jax.Array:
-    """Beam a single E/B alm pair → ``(2, npix)`` Q/U [HEALPix-internal].
+    """One E/B alm pair, one beam → Q/U map ``(2, npix)``.
 
-    Single-map (one effective beam) CMB realization for the cut-sky estimator
-    validation, as opposed to the per-band :func:`cmb_band_qu`. Pass a zero
-    ``alm_b`` for an **E-only** sky (the E→B leakage / purity-null source) or a
-    zero ``alm_e`` for a **B-only** sky (the transfer-function source).
+    A zero ``alm_b`` gives an E-only sky (E→B leakage), a zero ``alm_e`` a B-only sky (transfer
+    function).
     """
     return _beam_qu_from_eb(alm_e, alm_b, fwhm_arcmin, lmax, nside, p)
 
@@ -336,12 +262,9 @@ def cmb_band_qu(
     e_alm: jax.Array | None = None,
     beam_shape_p=None,
 ) -> jax.Array:
-    """Beam the shared CMB E/B alm per band → ``(n_band, 2, npix)`` Q/U.
+    """CMB B alm (and optional ``e_alm``), beamed per band → Q/U ``(n_band, 2, npix)``.
 
-    ``e_alm`` defaults to zero (B-only CMB, the full-sky-forecast convention);
-    pass a CMB E-mode alm to include E (cut-sky E→B leakage forecasts).
-    ``beam_shape_p`` (per-band shape exponent, default ``None`` → Gaussian) sits
-    alongside the per-band FWHM.
+    ``beam_shape_p`` is the per-band beam shape exponent (``None`` → Gaussian).
     """
     alm_e = jnp.zeros_like(b_alm) if e_alm is None else jnp.asarray(e_alm)
     n_band = len(beam_fwhm_arcmin)
@@ -356,20 +279,11 @@ def cmb_band_qu(
 
 
 def _seeded_component_config(fg_model: str, fg_seed: int) -> dict:
-    """Build a PySM ``component_config`` for ``fg_model`` with seeded small scales.
+    """PySM ``component_config`` for ``fg_model``, with explicit seeds for stochastic components.
 
-    Stochastic small-scale components (PySM ``*Realization`` classes, e.g. ``s6``
-    = ``PowerLawRealization``) reseed ``numpy``'s global RNG from entropy at
-    construction when their ``seeds`` field is left ``None`` (the preset default).
-    That makes the foreground realization both non-reproducible and not held fixed
-    across apertures, which breaks the common-random-number assumption the Δr(D)
-    sweep relies on (the CMB and noise are CRN'd by ``cmb_seed`` / the JAX key, so
-    the foreground must be too). We therefore deep-copy each preset dict and inject
-    an explicit ``seeds`` list for any ``*Realization`` component, keyed off
-    ``fg_seed``. Non-realization components (fixed-template ``PowerLaw`` /
-    ``ModifiedBlackBody`` such as ``d1``/``d10``/``s1``/``s5``) take no ``seeds``
-    kwarg, so they are passed through untouched and are deterministic regardless of
-    ``fg_seed``.
+    PySM ``*Realization`` classes seed themselves from entropy when ``seeds`` is unset, which
+    would draw a different sky on every call. Fixed-template components take no seed and do
+    not depend on ``fg_seed``.
     """
     from pysm3.sky import PRESET_MODELS
 
@@ -385,12 +299,10 @@ def _seeded_component_config(fg_model: str, fg_seed: int) -> dict:
 def _component_seeds(fg_seed: int, k: int) -> list[int]:
     """Seeds of the ``k``-th component of a preset at ``fg_seed``.
 
-    Offset per component so two stochastic components never share a seed (``d11s6``
-    has two). ``ModifiedBlackBodyRealization`` reads all three; ``PowerLawRealization``
-    reads ``seeds[0:2]`` and ignores the third.
+    One per quantity drawn, distinct between components and skies.
+    ``ModifiedBlackBodyRealization`` reads all three; ``PowerLawRealization`` reads the first two.
     """
-    base = (int(fg_seed) % (2**31) + 1000 * int(k)) % (2**31)
-    return [base, base + 1, base + 2]
+    return [_stream_seed(_STREAM_FG, fg_seed, k, j) for j in range(3)]
 
 
 # Attributes a PySM *Realization component sets from ``draw_realization``, in the
@@ -411,9 +323,8 @@ def _is_line_component(comp) -> bool:
 def _emission_iqu_mono(sky, nu_ghz: float, u) -> np.ndarray:
     """Monochromatic PySM emission at ``nu_ghz`` → ``(3, npix)`` μK_CMB.
 
-    Raises for a sky with line emission: PySM's ``COLines`` emits only when the
-    requested frequency equals a line frequency exactly, so a band-centre (or any
-    single-frequency) evaluation silently drops it. Give such a sky a bandpass.
+    Raises ``ValueError`` for a sky with line emission: ``COLines`` emits only at exactly the
+    line frequency, so a band-centre evaluation would silently drop it.
     """
     if any(_is_line_component(c) for c in sky.components):
         raise ValueError(
@@ -439,20 +350,15 @@ def _trapz_weights(x: np.ndarray) -> np.ndarray:
 def _emission_iqu_bandpass(sky, bp: Bandpass, u) -> np.ndarray:
     """Bandpass-integrated PySM emission over ``bp`` → ``(3, npix)`` μK_CMB.
 
-    Evaluates the *monochromatic* μK_CMB emission at each bandpass grid point (the
-    working PySM path — PySM 3.4.2's own bandpass integrator calls ``np.trapz``,
-    removed in numpy 2.0) and band-averages the maps with the *same* RJ-power
-    kernel as :func:`augr.units.color_correct`,
-
         map_band = ∫ map(ν) g(ν) dν / ∫ g(ν) dν ,   g(ν) = w(ν)·ν²·rj_to_cmb(ν) ,
 
-    via the trapezoidal rule. Using the identical kernel guarantees the sky the
-    cleaners see is consistent with cMILC's color-corrected deprojection SEDs.
+    by the trapezoidal rule on the bandpass grid. This is the kernel of
+    :func:`augr.units.color_correct`, so the sky matches the SEDs that cMILC deprojects. PySM's
+    own integrator is not used: in PySM 3.4.2 it calls ``np.trapz``, which numpy 2 removed.
 
-    Line emission (PySM ``COLines``) is a delta in ν, which grid sampling misses.
-    Each line inside the grid enters exactly, as PySM's own bandpass integrator
-    weights it: its μK_RJ template times ``w(ν_l)·ν_l²`` (linear interpolation of
-    ``w·ν²`` on the grid), over the same ``∫ g dν``.
+    A line (PySM ``COLines``) is a delta in ν that the grid would miss. Each line inside the grid
+    enters as its μK_RJ template times ``w(ν_l)·ν_l²`` (``w·ν²`` interpolated linearly), over the
+    same ``∫ g dν``, as in PySM's own weighting.
     """
     nu = np.asarray(bp.nu_ghz, dtype=np.float64)
     w = np.asarray(bp.weights, dtype=np.float64)
@@ -489,17 +395,21 @@ def pysm_fg_iqu(
     fg_seed: int = 0,
     bandpasses: Sequence[Bandpass | None] | None = None,
 ) -> np.ndarray:
-    """PySM Galactic foreground I/Q/U per band [μK_CMB], shape ``(n_band, 3, npix)``.
+    """PySM foreground I/Q/U per band, without beam, shape ``(n_band, 3, npix)`` [μK_CMB].
 
-    Maps are at native HEALPix resolution (unbeamed); beaming happens in
-    :func:`fg_band_qu`. ``fg_model`` is a key of :data:`_FG_PRESETS`. ``fg_seed``
-    fixes any stochastic small-scale realization (e.g. ``s6``) for reproducibility
-    and common random numbers; see :func:`_seeded_component_config`.
-
-    ``bandpasses`` (optional, one ``Bandpass`` per band; ``None`` entries =
-    monochromatic band-center evaluation) bandpass-integrates each band's emission
-    via :func:`_emission_iqu_bandpass`. ``bandpasses=None`` (default) is the
-    monochromatic path, byte-identical to before.
+    Parameters
+    ----------
+    freqs_ghz
+        Band centre frequencies [GHz].
+    fg_model
+        Key of ``_FG_PRESETS``, e.g. ``"d10s5"``.
+    nside
+        HEALPix resolution.
+    fg_seed
+        Seed of the stochastic components; fixed-template components ignore it.
+    bandpasses
+        Optional per-band ``Bandpass`` to integrate over; ``None`` (or a ``None`` entry) →
+        emission at the band centre. Models with CO lines need a finite bandpass in every band.
     """
     if fg_model not in _FG_PRESETS:
         raise ValueError(f"unknown fg_model {fg_model!r}; expected one of {sorted(_FG_PRESETS)}")
@@ -529,32 +439,24 @@ def _fg_eb_alm(
     fg_seed: int = 0,
     bandpasses: Sequence[Bandpass | None] | None = None,
 ) -> jax.Array:
-    """PySM foregrounds analyzed per band → E/B alm ``(n_band, 2, n_alm)``.
+    """PySM foregrounds analyzed per band, without beam → E/B alm ``(n_band, 2, n_alm)``.
 
-    The aperture-independent half of the foreground path: PySM emission + healpy
-    quadrature analysis. The beam (aperture-dependent) is applied later by
-    :func:`_beam_fg_eb`. ``bandpasses`` (per-band, optional) bandpass-integrates the
-    emission; see :func:`pysm_fg_iqu`.
+    Arguments as in :func:`pysm_fg_iqu`. Uses ``healpy.map2alm``, so it is not differentiable.
     """
     import healpy as hp
 
     iqu = pysm_fg_iqu(freqs_ghz, fg_model, nside, fg_seed=fg_seed, bandpasses=bandpasses)
     eb = []
     for i in range(len(freqs_ghz)):
-        # healpy quadrature analysis (allocation-independent → need not be diff'able)
         _alm_t, alm_e, alm_b = hp.map2alm(iqu[i], lmax=lmax, pol=True)
         eb.append(jnp.stack([jnp.asarray(alm_e), jnp.asarray(alm_b)], axis=0))
     return jnp.stack(eb, axis=0)
 
 
 def fg_model_is_static(fg_model: str) -> bool:
-    """True if every PySM component of ``fg_model`` is seed-independent.
+    """True if no PySM component of ``fg_model`` depends on the seed. Requires pysm3.
 
-    Fixed-template presets (``d1s1``, ``d10s5``) give the same sky for every
-    ``fg_seed``, so one foreground serves a whole sim ensemble; any ``*Realization``
-    component (``s6`` in ``d10s6``) draws per seed. Read from PySM's preset classes,
-    the same test :func:`_seeded_component_config` uses to decide what to seed.
-    Requires pysm3.
+    One foreground sky then serves a whole simulation ensemble.
     """
     if fg_model not in _FG_PRESETS:
         raise ValueError(f"unknown fg_model {fg_model!r}; expected one of {sorted(_FG_PRESETS)}")
@@ -574,11 +476,9 @@ def static_fg_eb_alm(
     *,
     bandpasses: Sequence[Bandpass | None] | None = None,
 ) -> jax.Array:
-    """The single foreground E/B alm ``(n_band, 2, n_alm)`` of a static preset.
+    """The foreground E/B alm ``(n_band, 2, n_alm)`` of a seed-independent preset.
 
-    Shared by every sim of an ensemble (``make_cutsky_mc_context(fg_eb_alm=...)``)
-    and the payload of :func:`augr.spectrum_stages.save_fg_cache`. Raises for a
-    stochastic preset, whose foreground must be drawn per sim.
+    Arguments as in :func:`pysm_fg_iqu`. Raises ``ValueError`` for a stochastic preset.
     """
     if not fg_model_is_static(fg_model):
         raise ValueError(
@@ -597,24 +497,14 @@ def fg_eb_alm_components(
     fg_seeds: Sequence[int],
     bandpasses: Sequence[Bandpass | None] | None = None,
 ) -> np.ndarray:
-    """Per-component foreground E/B alm, ``(n_seeds, n_comp, n_band, 2, n_alm)``.
+    """Foreground E/B alm per component, ``(n_seeds, n_comp, n_band, 2, n_alm)`` (numpy).
 
-    One entry per PySM component of ``fg_model``, in :data:`_FG_PRESETS` order (dust
-    then synchrotron for the two-component presets), each analyzed exactly as
-    :func:`_fg_eb_alm` analyzes the total. Summed over the component axis it equals
-    ``_fg_eb_alm(..., fg_seed=s)`` to round-off: the components keep the seeds they
-    get inside the combined preset (:func:`_component_seeds`), so a stochastic
-    component's realization is the one the total carries.
+    Components are in ``_FG_PRESETS`` order (dust, then synchrotron, ...). Their sum equals
+    ``_fg_eb_alm(..., fg_seed=s)`` to round-off, because each keeps the seeds it has inside the
+    combined preset. Other arguments as in :func:`pysm_fg_iqu`.
 
-    Feeds ``make_cutsky_mc_context(fg_comp_eb_alm=...)``, whose cleaner residual leg
-    then splits into dust, synchrotron and (from the total) their cross.
-
-    Each component is constructed once; a ``*Realization`` component is then redrawn
-    per seed with its own ``draw_realization`` rather than rebuilt, which skips
-    re-reading its templates (d11's Galactic-plane file alone is 161 MB) for every
-    sim. Static components are evaluated once and repeated. Returns numpy, since a
-    200-sim ensemble at nside 128 is ~2 GB that should stay on the host until the
-    context takes it. Requires pysm3.
+    Each component is constructed once and redrawn per seed, which avoids re-reading its
+    templates. The result stays in host memory because it grows as ``n_seeds · lmax²``.
     """
     import healpy as hp
 
@@ -673,7 +563,7 @@ def _beam_fg_eb(
     nside: int,
     beam_shape_p=None,
 ) -> jax.Array:
-    """Beam precomputed per-band FG E/B alm → ``(n_band, 2, npix)`` Q/U."""
+    """Beam per-band foreground E/B alm → ``(n_band, 2, npix)`` Q/U."""
     n_band = len(beam_fwhm_arcmin)
     ps = [1.0] * n_band if beam_shape_p is None else beam_shape_p
     return jnp.stack(
@@ -696,7 +586,7 @@ def fg_band_qu(
     bandpasses: Sequence[Bandpass | None] | None = None,
     beam_shape_p=None,
 ) -> jax.Array:
-    """PySM foregrounds, analyzed and beamed per band → ``(n_band, 2, npix)`` Q/U."""
+    """PySM foregrounds, analyzed and beamed per band → ``(n_band, 2, npix)`` Q/U [μK_CMB]."""
     fg_eb = _fg_eb_alm(freqs_ghz, fg_model, lmax, nside, fg_seed=fg_seed, bandpasses=bandpasses)
     return _beam_fg_eb(fg_eb, beam_fwhm_arcmin, lmax, nside, beam_shape_p=beam_shape_p)
 
@@ -715,31 +605,21 @@ def harmonic_sky(
     bandpasses: Sequence[Bandpass | None] | None = None,
     split_lensing: bool = False,
 ) -> HarmonicSky:
-    """Build the aperture-independent harmonic sky (CMB B alm + per-band FG E/B alm).
+    """Draw the CMB and analyze the foregrounds: the beam-independent part of a simulation.
 
-    This is the expensive, aperture-independent part of a sim: the CMB realization
-    and the PySM foreground emission + analysis. Beam it at one or more apertures
-    with :func:`beam_harmonic_sky`. See :class:`HarmonicSky` for why the split
-    matters for an aperture sweep.
+    Skies with different ``cmb_seed`` are independent, as are the E, lensing B, tensor B (with
+    ``split_lensing``) and foreground draws of one sky.
 
-    Parameters mirror :func:`generate_band_sky` (minus ``beam_fwhm_arcmin``, which
-    is supplied per aperture at the beaming step).
-
-    ``cl_ee`` (optional): when given, also draw a CMB E-mode realization from this
-    EE spectrum (``ℓ = 0..lmax``; use ``delensing.load_lensing_spectra().cl_ee_len``)
-    so the beamed sky carries E for cut-sky E→B leakage. The E draw is seeded by
-    ``cmb_seed + 1`` so E and B are independent realizations sharing the per-sim
-    CRN index. Left ``None`` (default) gives a B-only CMB, unchanged.
-
-    ``bandpasses`` (optional, per-band ``Bandpass``) bandpass-integrates the
-    foreground emission; ``None`` (default) is the monochromatic band-center path.
-
-    ``split_lensing`` (default False) draws the CMB B alm as separate lensing +
-    tensor components (:func:`cmb_b_alm_split`) and keeps the lensing part on the
-    returned sky as ``cmb_b_lens_alm``, so a delensing design knob can rescale it
-    in-trace. At ``r_in = 0`` the total realization is unchanged; at ``r_in > 0`` it
-    is a different (statistically identical) realization — see
-    :func:`cmb_b_alm_split`.
+    Parameters
+    ----------
+    freqs_ghz, spectra, r_in, nside, lmax, fg_model, cmb_seed, fg_seed, bandpasses
+        As in :func:`generate_band_sky`.
+    cl_ee
+        Optional EE spectrum on ``ℓ = 0..lmax`` [μK²], see :func:`cmb_e_alm`.
+        ``None`` → B-only CMB.
+    split_lensing
+        Draw lensing and tensor B separately (:func:`cmb_b_alm_split`) and keep the lensing part,
+        so that :func:`beam_harmonic_sky` can rescale it.
     """
     check_band_limit(lmax, nside)
     if fg_seed is None:
@@ -751,7 +631,7 @@ def harmonic_sky(
     else:
         b_lens_alm = None
         b_alm = cmb_b_alm(spectra, r_in, lmax, seed=cmb_seed)
-    e_alm = None if cl_ee is None else cmb_e_alm(cl_ee, lmax, seed=cmb_seed + 1)
+    e_alm = None if cl_ee is None else cmb_e_alm(cl_ee, lmax, seed=cmb_seed)
     fg_eb = (
         None
         if fg_model is None
@@ -780,26 +660,19 @@ def beam_harmonic_sky(
     beam_fwhm_ref: tuple[float, ...] | None = None,
     lens_scale: jax.Array | None = None,
 ) -> BandSky:
-    """Beam an aperture-independent :class:`HarmonicSky` at one aperture → :class:`BandSky`.
+    """Apply the band beams to a :class:`HarmonicSky` → :class:`BandSky`.
 
-    The only aperture-dependent step. Cheap relative to :func:`harmonic_sky`, so an
-    aperture sweep at fixed sim calls this once per diameter on a shared ``hsky``.
-    ``beam_shape_p`` (per-band shape exponent, ``None`` → Gaussian) accompanies the
-    per-band FWHM and is fully differentiable along with it.
-
-    ``beam_fwhm_arcmin`` may be **traced** (a beam design knob). Because
-    :class:`BandSky` stores the FWHMs as a *static* metadata field (never read in the
-    map math — :func:`assemble_band_maps` uses only ``cmb_qu`` / ``fg_qu``), a concrete
-    ``beam_fwhm_ref`` must then be supplied for that field; it defaults to
-    ``beam_fwhm_arcmin`` for the concrete (sweep) call.
-
-    ``lens_scale`` (optional, ``ℓ = 0..lmax``, may be **traced**) is the delensing
-    design knob: the sky's lensing B component is multiplied by it before beaming, so
-    passing ``sqrt(C_ℓ^{BB,res} / C_ℓ^{BB,lens})`` turns the realization's full
-    lensing B into the design's *residual* lensing B. Requires a sky built with
-    ``harmonic_sky(split_lensing=True)`` — without the split there is no lensing
-    component to address, and silently scaling the total B would scale the tensor
-    signal too (i.e. rescale ``r``). ``None`` (default) leaves the realization alone.
+    Parameters
+    ----------
+    beam_fwhm_arcmin, beam_shape_p
+        Per-band FWHM [arcmin] and shape exponent (``None`` → Gaussian). Differentiable.
+    beam_fwhm_ref
+        Concrete FWHMs for the static ``BandSky.beam_fwhm_arcmin`` field. Required when
+        ``beam_fwhm_arcmin`` is traced.
+    lens_scale
+        Optional factor on the lensing B alm, on ``ℓ = 0..lmax``; may be traced. Pass
+        ``sqrt(C_ℓ^{BB,res} / C_ℓ^{BB,lens})`` for delensed maps. Raises ``ValueError`` unless the
+        sky was built with ``split_lensing=True``.
     """
     if len(beam_fwhm_arcmin) != hsky.n_band:
         raise ValueError(
@@ -860,40 +733,34 @@ def generate_band_sky(
     bandpasses: Sequence[Bandpass | None] | None = None,
     beam_shape_p=None,
 ) -> BandSky:
-    """Build the fixed beamed sky (CMB + optional PySM FG) for all bands.
+    """Beamed CMB + foreground sky for all bands: :func:`harmonic_sky`, then the beams.
 
-    Convenience wrapper = :func:`harmonic_sky` then :func:`beam_harmonic_sky` at a
-    single aperture. For an aperture sweep at fixed sim, call those two directly so
-    the (expensive) :func:`harmonic_sky` runs once and only the beaming repeats.
+    For several beam sets on one sky, call :func:`harmonic_sky` once and
+    :func:`beam_harmonic_sky` per set.
 
     Parameters
     ----------
     freqs_ghz, beam_fwhm_arcmin
-        Per-band center frequencies [GHz] and beam FWHM [arcmin] (same length).
+        Per-band centre frequencies [GHz] and beam FWHM [arcmin], same length.
     spectra
         CMB BB template provider.
     r_in
-        Input tensor-to-scalar ratio of the CMB realization.
+        Tensor-to-scalar ratio of the CMB realization.
     nside, lmax
         HEALPix resolution and band limit.
     fg_model
-        PySM preset key (``"d1s1"`` / ``"d10s5"`` / ``"d10s6"``) or ``None`` for a
-        CMB-only sky (foreground maps all zero).
+        PySM preset key of ``_FG_PRESETS``, or ``None`` for a CMB-only sky.
     cmb_seed
-        Seed for the CMB B-mode realization (CRN).
+        Seed of the CMB B realization.
     fg_seed
-        Seed for any stochastic small-scale foreground realization (e.g. ``s6``).
-        Defaults to ``cmb_seed`` so that a single per-sim index CRN's the CMB,
-        foreground, and (via the JAX key downstream) noise together — fixed across
-        apertures, varied across sims. Fixed-template foreground models are
-        deterministic and ignore this. See :func:`_seeded_component_config`.
+        Seed of the stochastic foreground components. Defaults to ``cmb_seed``; the
+        foregrounds are independent of the CMB either way.
     cl_ee
-        Optional CMB EE spectrum (ℓ=0..lmax) to also draw CMB E-modes for cut-sky
-        E→B leakage forecasts; ``None`` (default) gives a B-only CMB. See
-        :func:`harmonic_sky`.
+        Optional EE spectrum, to draw CMB E modes as well (:func:`harmonic_sky`).
     bandpasses
-        Optional per-band ``Bandpass`` to bandpass-integrate the foreground
-        emission; ``None`` (default) is the monochromatic band-center path.
+        Optional per-band ``Bandpass`` (:func:`pysm_fg_iqu`).
+    beam_shape_p
+        Optional per-band beam shape exponent (``None`` → Gaussian).
     """
     if len(freqs_ghz) != len(beam_fwhm_arcmin):
         raise ValueError("freqs_ghz and beam_fwhm_arcmin must have the same length.")
@@ -913,7 +780,7 @@ def generate_band_sky(
 
 
 # ---------------------------------------------------------------------------
-# differentiable assembly (sky + allocation-dependent noise)
+# sky + noise
 # ---------------------------------------------------------------------------
 
 
@@ -928,35 +795,25 @@ def assemble_band_maps(
 ) -> jax.Array:
     """Per-band total Q/U maps = beamed sky + anisotropic noise [μK_CMB].
 
-    Differentiable in ``w_inv`` (hence the focal-plane allocation) under common
-    random numbers: ``hit_map`` and ``noise_key`` are held fixed, so the noise
-    enters only through its ``sqrt(w_inv)`` amplitude. Q and U get independent
-    noise realizations (split keys) at the same per-band ``w_inv`` — the
-    polarization white-noise power, for which each of Q, U carries pixel variance
-    ``w_inv / Ω_pix`` and the map gives ``N_ℓ^{BB} = w_inv``.
-
-    With ``knee_ell`` supplied, the noise picks up a 1/f tilt ``N_ℓ = w_inv · (1 +
-    (ℓ_knee/ℓ)^α)`` via :func:`augr.noise_sims.correlated_noise_maps` (drawn in
-    harmonic space at ``band_sky.lmax`` / ``band_sky.nside``), differentiable
-    additionally in ``knee_ell`` / ``alpha_knee``. Q and U get independent 1/f draws
-    (isotropic; no scan-direction structure — see the ``noise_sims`` docstring). Left
-    as ``None`` (default) the fast white pixel-domain path is used.
+    Differentiable in ``w_inv``, ``knee_ell`` and ``alpha_knee`` at fixed ``hit_map`` and
+    ``noise_key``. Q and U get independent noise of power ``w_inv`` each, which gives
+    ``N_ℓ^{BB} = w_inv``.
 
     Parameters
     ----------
     band_sky
-        Fixed beamed sky from :func:`generate_band_sky`.
+        Beamed sky from :func:`beam_harmonic_sky` or :func:`generate_band_sky`.
     w_inv
-        Per-band polarization white-noise power [μK²·sr], shape ``(n_band,)``,
-        e.g. from :func:`augr.instrument.white_noise_power`.
+        Per-band polarization white-noise power [μK²·sr], shape ``(n_band,)``, e.g. from
+        :func:`augr.instrument.white_noise_power`.
     hit_map
-        Shared relative exposure per pixel, shape ``(npix,)``.
+        Relative exposure per pixel, shared by all bands, shape ``(npix,)``.
     noise_key
-        JAX PRNG key; fixed across allocations for CRN gradients.
+        JAX PRNG key.
     knee_ell, alpha_knee
-        Per-band 1/f knee multipole and slope (scalars broadcast to all bands). When
-        ``knee_ell`` is ``None`` the noise is pure white; otherwise the correlated
-        1/f draw is used. ``knee_ell = 0`` per band reduces to white for that band.
+        Per-band 1/f knee multipole and slope; scalars broadcast. ``knee_ell=None`` gives white
+        noise drawn in pixel space; otherwise
+        :func:`augr.noise_sims.correlated_noise_maps` is used.
 
     Returns
     -------

@@ -1,8 +1,9 @@
-"""CMB B-mode Fisher forecast framework."""
+"""CMB B-mode Fisher forecasts, from telescope design to sigma(r).
 
-# Enable 64-bit precision in JAX. The foreground SEDs involve steep power laws
-# and exponentials (modified blackbody at high frequencies, synchrotron at low)
-# whose autodiff tangents lose precision in float32, producing NaN.
+Importing the package enables 64-bit JAX for the whole process.
+"""
+
+# The derivatives of the foreground SEDs lose precision in float32 and become NaN.
 import jax
 
 jax.config.update("jax_enable_x64", True)

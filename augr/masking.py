@@ -1,70 +1,27 @@
-"""masking.py — cut-sky B-mode bandpowers via jht's masked Wiener filter.
+"""masking.py — cut-sky B-mode bandpowers from a masked Wiener filter (needs ``jaxht``).
 
-The in-house compsep sim path (:mod:`augr.compsep_sims`) is full-sky and forms
-spectra with ``alm2cl`` and a scalar ``1/f_sky`` correction, so it does not
-model realistic sky coverage: the spin-2 E/B split is ambiguous on a cut sky,
-and since ``C_ℓ^{EE} ≫ C_ℓ^{BB}`` the leaked E *cosmic variance* inflates the B
-error bars by a mask-dependent factor — contaminating instrument *design
-comparisons*, not just absolute σ(r). This module replaces that path with a
-masked, noise-aware **Wiener-filter** B-mode estimator built on the JAX-native
-SHT package `jht` (PyPI ``jaxht``).
+    Q/U map  --jht.wiener(spin=2, prior=(C_EE, C_BB), N⁻¹)-->  E/B alm
+             --jht.bandpower-->  raw C_ℓ^{BB}  --bin_spectrum-->  C_b^{rec}
 
-Estimator chain (all differentiable; ``jht`` runs its CG in fp64 because augr
-enables JAX x64 at import):
+The filter suppresses B power and leaks E into B, so the raw bandpowers are debiased:
+``C_b^{true} = (C_b^{rec} − leak_b) / F_b`` (:func:`debias_bandpower`), with the transfer
+``F_b`` from B-only maps and the additive leakage ``leak_b`` from E-only maps. This assumes a
+fixed linear filter, so every solve must converge: check ``return_info=True``.
 
-    Q/U map  --jht.wiener(spin=2, prior=(C_EE,C_BB)@r=0, N^-1)-->  E/B alm
-             --jht.bandpower(spin=2)[1]-->  raw C_ℓ^{BB}
-             --bin_spectrum-->  binned bandpowers
-
-The Wiener mean is a *suppressed* estimate of the sky (the prior bounds the
-near-null E/B-ambiguous modes — a bias-for-variance trade), so the raw
-bandpower is **biased** and must be debiased:
-
-* a **multiplicative transfer** ``F_b`` from B-only sims (corrects the filter's
-  suppression of true B), and
-* an **always-subtracted additive** E→B leakage template ``⟨C_b^{BB,leak}⟩``
-  from E-only (B=0) sims (E→B leakage is additive; ``F_b`` does not remove it).
-
-``C_b^{true} = (C_b^{rec} − leak_b) / F_b`` (:func:`debias_bandpower`). The two
-sim sets separate the two corrections cleanly: B-only inputs carry no E, so
-``F_b`` is leakage-free; E-only inputs carry no B, so the recovered power is
-pure leakage.
-
-The debias assumes the filter is a fixed linear operator, which holds only for
-a **converged** solve: a truncated CG leaves a data-dependent filter.
-:func:`wiener_preconditioner` makes convergence affordable, and
-``return_info=True`` is the only way to see a truncated solve (the
-:mod:`augr.spectrum_stages` MC drivers use both and raise on truncation).
-
-**The per-bin debias is exact only for the lensing shape it is calibrated on.** The
-sharp-mask filter couples ℓ, so a spectrum of another shape (the tensor, for
-``∂/∂r``) is mis-scaled by ``F_b``. Model the estimator with its exact response instead:
-:func:`wiener_normal_matrix` → :func:`wiener_bb_response` (``K``, dense, NumPy/LAPACK)
-→ :func:`debiased_window` (``W``, a measured bandpower window with ``J_r = W @
-C_tensor``). :func:`analytic_transfer` is the noise-free ``F_b`` from ``K``, a check
-against the MC.
+``F_b`` is exact only for the spectrum shape it is calibrated on, because a sharp mask couples
+multipoles. For a spectrum of another shape (the tensor in ``∂/∂r``) use the exact window:
+:func:`wiener_normal_matrix` → :func:`wiener_bb_response` → :func:`debiased_window`.
 
 Conventions
 -----------
-* **Signal prior fixed at r=0** (LCDM): ``C_EE`` = lensed EE, ``C_BB`` = lensing
-  BB. The filter is an estimator choice, not the signal model — fixing it at
-  r=0 keeps ``∂(filter)/∂r`` out of the σ(r) derivative (a production pipeline
-  fixes the filter before knowing r). Use :func:`augr.delensing.load_lensing_spectra`
-  (``cl_ee_len`` / ``cl_bb_len``) for the priors.
-* **Maps are in the galactic frame** (PySM native; matches
-  ``hit_maps.l2_hit_map(coord="G")``), so a ``|b|``-cut mask thresholds pixel
-  latitude directly with no rotation. RING ordering, HEALPix-internal Q/U.
-* **Sharp masks, no apodization — for *this* estimator.** The Wiener prior, not an
-  apodization taper, controls the E/B-ambiguous modes here, so a taper would only
-  throw away sky. This does **not** generalize: :mod:`augr.pseudo_cl`'s MASTER
-  pseudo-Cℓ estimator has no prior, so the taper is the only thing suppressing the
-  ambiguous boundary modes, and ``purify_b`` there requires a smooth window
-  outright. Measured cost of a 2° ``C2`` taper on Planck GAL070 at nside 128:
-  effective ``w2²/w4`` goes 0.7005 → 0.6895, i.e. 1.6%.
-* **Mode counting.** :func:`f_sky_of` returns the bare ``⟨w⟩``, which is correct
-  *because* the masks here are binary (``w^i = w``, so ``w2²/w4 = ⟨w⟩``). An
-  apodized mask needs ``w2²/w4`` instead — see
-  :class:`augr.pseudo_cl.MaskMoments`.
+* **Priors at r = 0**: lensed EE and lensing BB (``delensing.load_lensing_spectra``), held
+  fixed so the filter does not depend on r.
+* **Maps** are in the Galactic frame, RING ordering, HEALPix-internal Q/U, μK.
+* **Masks are sharp.** The prior controls the E/B-ambiguous modes, so a taper only loses sky.
+  :mod:`augr.pseudo_cl` has no prior and does need an apodized mask.
+* **Beams**: the priors describe the data, so they carry the map's beam. ``F_b`` absorbs it.
+
+See ``docs/cut_sky.md``.
 """
 
 from __future__ import annotations
@@ -80,7 +37,7 @@ from . import sht
 
 
 def _require_jht():
-    """Import jht or raise a helpful error pointing at the [masking] extra."""
+    """Import jht, or raise an ImportError naming the ``[masking]`` extra."""
     try:
         import jht
 
@@ -101,10 +58,10 @@ def _require_jht():
 
 
 def gal_cut_mask(nside: int, b_cut_deg: float) -> jax.Array:
-    """Sharp galactic ``|b| > b_cut`` binary mask (1 = observed, 0 = cut), RING.
+    """Sharp Galactic ``|b| >= b_cut_deg`` binary mask (1 = observed), RING.
 
-    Thresholds pixel latitude directly; assumes galactic-frame maps (see module
-    docstring). ``b_cut_deg = 0`` is full sky.
+    For Galactic-frame maps. ``b_cut_deg = 0`` is full sky. Not differentiable; see
+    :func:`smooth_gal_cut_mask`.
     """
     import healpy as hp
 
@@ -116,18 +73,16 @@ def gal_cut_mask(nside: int, b_cut_deg: float) -> jax.Array:
 
 
 def galactic_mask(nside: int, f_sky: float) -> jax.Array:
-    """``|b|``-cut binary mask hitting a target ``f_sky``.
+    """Sharp ``|b|``-cut binary mask with sky fraction ``f_sky``, up to pixelization.
 
-    For a symmetric ``|b| > b_cut`` cut over both hemispheres, the observed sky
-    fraction is ``f_sky = 1 − sin(b_cut)``, so ``b_cut = arcsin(1 − f_sky)``.
-    The realized ``f_sky`` matches the target up to HEALPix pixelization.
+    ``f_sky = 1 − sin(b_cut)``, so ``b_cut = arcsin(1 − f_sky)``.
     """
     b_cut_deg = float(np.degrees(np.arcsin(np.clip(1.0 - float(f_sky), -1.0, 1.0))))
     return gal_cut_mask(nside, b_cut_deg)
 
 
 def _pixel_abs_lat_deg(nside: int) -> np.ndarray:
-    """|galactic latitude| of each RING pixel centre [deg]. Fixed geometry."""
+    """``|b|`` of each RING pixel centre [deg]."""
     import healpy as hp
 
     npix = hp.nside2npix(int(nside))
@@ -136,44 +91,23 @@ def _pixel_abs_lat_deg(nside: int) -> np.ndarray:
 
 
 def smooth_gal_cut_mask(nside: int, b_cut_deg, width_deg) -> jax.Array:
-    """Sigmoid ``|b|`` cut -- the differentiable counterpart to :func:`gal_cut_mask`.
+    """Smooth ``|b|`` cut ``sigmoid((|b_p| − b_cut) / width)``, angles in degrees.
 
-    ``w(p) = sigmoid((|b_p| - b_cut) / width)``, differentiable in **both**
-    ``b_cut_deg`` and ``width_deg``. The pixel geometry is fixed, so nothing is
-    gridded: the mask is a closed-form function of the two design parameters
-    evaluated at fixed pixel centres, and ``jax.grad`` reaches them.
-
-    ``gal_cut_mask`` and :func:`galactic_mask` threshold with a numpy comparison
-    and therefore carry no gradient at all, which is why a sky-coverage design
-    axis was not previously possible.
-
-    **The width is the apodization.** A MASTER estimator needs a tapered mask, and
-    rather than applying a separate (non-differentiable) apodization step this
-    family is smooth by construction. Keep ``width_deg`` at or above roughly one
-    pixel scale: measured at nside=128, the fraction of ``sum (2l+1) W_l`` above
-    l = 192 is 1.7e-8 at width 1 deg but 1.6e-3 for a hard step, and that tail is
-    what a truncated mask band-limit throws away.
+    Differentiable in ``b_cut_deg`` and ``width_deg``. The width is the apodization a MASTER
+    estimator needs: keep it at about one pixel or more, since a narrower edge puts mask power
+    above the band limit of a truncated mask transform.
     """
     lat = jnp.asarray(_pixel_abs_lat_deg(nside))
     return jax.nn.sigmoid((lat - jnp.asarray(b_cut_deg)) / jnp.asarray(width_deg))
 
 
 def admission_rank(masks, *, check: bool = True) -> jax.Array:
-    """Per-pixel admission rank of a **nested** family of masks.
+    """Number of masks in a nested family ``(n_masks, npix)`` that admit each pixel, ``(npix,)``.
 
-    Given masks ordered from most to least aggressive (or the reverse), the sum
-    ``A(p) = sum_k M_k(p)`` counts how many of them admit pixel ``p``. For a
-    nested family the individual masks are exactly the level sets of ``A``, so a
-    single scalar threshold on ``A`` reproduces any of them -- and a *smooth*
-    threshold interpolates continuously between them. See :func:`level_set_mask`.
-
-    The Planck ``HFI_Mask_GalPlane`` stack is the motivating instance (its eight
-    fields are exactly nested, verified: zero subset violations).
-
-    ``check`` verifies nestedness and raises if it fails. Leaving it on is
-    recommended: on a non-nested family ``A`` is still a perfectly well-formed
-    array and ``level_set_mask`` still returns something plausible, but the level
-    sets are no longer the input masks and the interpolation means nothing.
+    ``A(p) = Σ_k M_k(p)``. For a nested family (e.g. the Planck ``HFI_Mask_GalPlane`` fields)
+    each mask is a level set of ``A``, which :func:`level_set_mask` thresholds smoothly.
+    ``check=True`` raises ``ValueError`` if the masks are not nested; the level sets of ``A``
+    are then not the input masks.
     """
     m = jnp.asarray(masks)
     if m.ndim != 2:
@@ -192,20 +126,17 @@ def admission_rank(masks, *, check: bool = True) -> jax.Array:
 
 
 def level_set_mask(rank, t, width: float = 0.15) -> jax.Array:
-    """Smoothly threshold an admission-rank field: ``sigmoid((A - t) / width)``.
+    """Smooth threshold of an admission-rank field: ``sigmoid((A − t) / width)``.
 
-    Continuous and differentiable in ``t``, which is the sky-coverage design
-    coordinate. At integer ``t`` and small ``width`` this reproduces the
-    corresponding member of the nested family; between integers it interpolates.
-
-    ``f_sky`` is monotone in ``t`` by construction (``A`` is fixed and sigmoid is
-    monotone), so the coordinate has no folds for an optimizer to get caught in.
+    Differentiable in ``t``, the sky-coverage coordinate; ``f_sky`` decreases monotonically
+    with ``t``. At ``t = k − 0.5`` and small ``width`` this is the nested mask ``A >= k``.
+    At integer ``t`` the pixels of rank ``t`` get weight 0.5.
     """
     return jax.nn.sigmoid((jnp.asarray(rank) - jnp.asarray(t)) / float(width))
 
 
 def load_mask(path: str, *, nside: int | None = None, field: int = 0) -> jax.Array:
-    """Load a HEALPix mask FITS (RING). Optionally ``ud_grade`` to ``nside``."""
+    """Load a HEALPix mask FITS as RING, optionally ``ud_grade``-d to ``nside``."""
     import healpy as hp
 
     m = np.asarray(hp.read_map(path, field=field), dtype=np.float64)
@@ -215,7 +146,11 @@ def load_mask(path: str, *, nside: int | None = None, field: int = 0) -> jax.Arr
 
 
 def f_sky_of(mask: jax.Array) -> float:
-    """Effective sky fraction ``⟨mask⟩`` (mean of the per-pixel weight)."""
+    """Mean mask weight ``⟨w⟩``.
+
+    This is the mode-counting sky fraction for a binary mask only. An apodized mask needs
+    ``w2²/w4`` (:class:`augr.pseudo_cl.MaskMoments`).
+    """
     return float(jnp.mean(jnp.asarray(mask)))
 
 
@@ -227,25 +162,19 @@ def f_sky_of(mask: jax.Array) -> float:
 def inv_noise_map(
     hit_map: jax.Array, var_pix_ref: float, *, mask: jax.Array | None = None
 ) -> jax.Array:
-    """Per-pixel inverse-noise ``N^-1`` [μK⁻²] for :func:`masked_wiener_bb`.
+    """Per-pixel inverse noise variance ``N⁻¹`` [μK⁻²] for the Wiener filter, ``(npix,)``.
 
-    The polarization pixel noise variance scales inversely with exposure:
-    ``σ²(p) = var_pix_ref · max(H) / H(p)``, so ``N^-1(p) = H(p) / (var_pix_ref ·
-    max(H))``. Zero-hit pixels and (if ``mask`` is given) cut pixels are set to
-    0 — the mask must be folded into ``inv_noise`` for jht's Wiener solve (it
-    does not apply a separate mask when ``inv_noise`` is supplied).
+    ``N⁻¹(p) = H(p) / (var_pix_ref · max(H))``, and 0 where ``H = 0`` or ``mask <= 0``. The
+    filter has no separate mask argument, so the mask must be folded in here.
 
     Parameters
     ----------
     hit_map
-        Relative exposure per pixel ``(npix,)`` (any positive scaling; only the
-        shape matters, e.g. ``hit_maps.l2_hit_map``).
+        Relative exposure ``(npix,)``, any positive scaling.
     var_pix_ref
-        Per-pixel polarization noise variance [μK²] at the maximum-exposure
-        pixel (the cleaned-map white level there).
+        Polarization noise variance per pixel [μK²] at the maximum-exposure pixel.
     mask
-        Optional binary/weight mask ``(npix,)``; pixels with ``mask <= 0`` are
-        zeroed.
+        Optional ``(npix,)`` mask. Only its sign is used: positive weights count as 1.
     """
     h = jnp.asarray(hit_map)
     hmax = jnp.max(h)
@@ -258,22 +187,19 @@ def inv_noise_map(
 def var_pix_ref_from_noise(
     noise_qu: jax.Array, hit_map: jax.Array, mask: jax.Array
 ) -> float:
-    """``var_pix_ref`` [μK²] for :func:`inv_noise_map` from a noise Q/U realization.
+    """``var_pix_ref`` [μK²] for :func:`inv_noise_map` from a noise-only Q/U realization.
 
-    Each observed pixel's ``(Q² + U²)/2`` is scaled by ``H(p)/max(H)`` before averaging,
-    so a noise map with ``σ²(p) = v · max(H)/H(p)`` returns ``v`` -- the level at the
-    maximum-exposure pixel, which is what :func:`inv_noise_map` expects. Under uniform
-    hits the scale is exactly 1 and this is the plain observed-pixel mean.
+    Averages ``(Q² + U²)/2 · H(p)/max(H)`` over observed pixels, which gives the variance at
+    the maximum-exposure pixel.
 
     Parameters
     ----------
     noise_qu
-        Noise-only Q/U maps ``(2, npix)`` (e.g. a cleaned-noise realization).
+        Noise-only Q/U maps ``(2, npix)`` [μK].
     hit_map
         Relative exposure ``(npix,)``, the one passed to :func:`inv_noise_map`.
     mask
-        Binary/weight mask ``(npix,)``; pixels with ``mask <= 0`` or zero hits are
-        excluded.
+        ``(npix,)``; pixels with ``mask <= 0`` or zero hits are excluded.
     """
     h = jnp.asarray(hit_map)
     obs = (jnp.asarray(mask) > 0) & (h > 0)
@@ -295,13 +221,11 @@ def wiener_preconditioner(
     lmax: int,
     ell_split: int | None = 32,
 ):
-    """``jht.WienerPreconditioner`` for :func:`masked_wiener_eb_alm` at fixed ``N⁻¹`` and prior.
+    """``jht.WienerPreconditioner`` for :func:`masked_wiener_eb_alm` at fixed ``N⁻¹`` and priors.
 
-    Spin-2 wrapper of ``jht.wiener_preconditioner``: ℓ-diagonal ``1 + C_ℓ n̄``, with the
-    exact operator block on ``ℓ ≤ ell_split`` (``None`` = diagonal only). It changes the
-    iteration count, not the solution. Build eagerly, once per ``(inv_noise, prior)``;
-    the block costs ``2((ell_split+1)² − 4)`` operator applications (2170 at 32, ~3 min
-    at nside 128).
+    ℓ-diagonal ``1 + C_ℓ n̄``, with the exact operator block on ``ℓ <= ell_split`` (``None`` =
+    diagonal only). It changes the iteration count, not the solution. Build it eagerly, once
+    per ``(inv_noise, prior)``: the block costs ``2((ell_split+1)² − 4)`` operator applications.
     """
     jht = _require_jht()
     return jht.wiener_preconditioner(
@@ -327,17 +251,25 @@ def masked_wiener_eb_alm(
     precond=None,
     return_info: bool = False,
 ):
-    """Wiener-filtered E/B alm from a masked Q/U map → ``(2, K)`` ``[E, B]``.
+    """Wiener-filtered E/B alm ``(2, n_alm)`` of a masked Q/U map ``(2, npix)``.
 
-    Solves ``(SᵀN⁻¹S + C⁻¹) a = SᵀN⁻¹ m`` (jht's prior-whitened CG). The signal
-    prior is fixed at r=0: ``cl_ee_prior`` = lensed EE, ``cl_bb_prior`` = lensing
-    BB (each ``(lmax+1,)``). ``inv_noise`` ``(npix,)`` must have the mask folded
-    in (see :func:`inv_noise_map`).
+    Solves ``(SᵀN⁻¹S + C⁻¹) a = SᵀN⁻¹ m`` by conjugate gradients on the prior-whitened system.
 
-    ``precond`` is a :func:`wiener_preconditioner` built for the same ``inv_noise``
-    and priors. ``return_info=True`` also returns ``jht.SolveInfo(n_iter,
-    rel_residual)``; ``rel_residual > tol`` means the solve stopped at ``max_iter``
-    unconverged, which nothing else reports.
+    Parameters
+    ----------
+    qu_map
+        Q/U map ``(2, npix)`` [μK].
+    inv_noise
+        :func:`inv_noise_map` ``(npix,)`` [μK⁻²], mask folded in.
+    cl_ee_prior, cl_bb_prior
+        Signal priors ``(lmax+1,)`` [μK²], with the map's beam applied.
+    max_iter, tol
+        Iteration budget and relative-residual tolerance.
+    precond
+        :func:`wiener_preconditioner` built for the same ``inv_noise`` and priors.
+    return_info
+        Also return ``jht.SolveInfo(n_iter, rel_residual)``. ``rel_residual > tol`` means the
+        solve stopped unconverged at ``max_iter``; nothing else reports that.
     """
     jht = _require_jht()
     cl_ee = jnp.asarray(cl_ee_prior)
@@ -369,13 +301,11 @@ def masked_wiener_bb(
     precond=None,
     return_info: bool = False,
 ):
-    """Raw per-ℓ ``C_ℓ^{BB}`` (length ``lmax+1``) of the Wiener-filtered map.
+    """Raw per-ℓ ``C_ℓ^{BB}`` ``(lmax+1,)`` of the Wiener-filtered map, before any debias.
 
-    This is the **filter-suppressed, leakage-contaminated** B power — apply
-    :func:`transfer_function` and subtract :func:`leakage_template` (via
-    :func:`debias_bandpower`) for an unbiased estimate. Differentiable in the
-    map and the noise level. ``precond`` / ``return_info`` as in
-    :func:`masked_wiener_eb_alm` (``return_info`` gives ``(cl, SolveInfo)``).
+    Suppressed by the filter and contaminated by E→B leakage: bin it and apply
+    :func:`debias_bandpower`. Arguments as in :func:`masked_wiener_eb_alm`; ``return_info``
+    gives ``(cl, SolveInfo)``. Differentiable in the map and the noise level.
     """
     jht = _require_jht()
     out = masked_wiener_eb_alm(
@@ -396,11 +326,10 @@ def masked_wiener_bb(
 
 
 def bin_spectrum(cl: jax.Array, bin_matrix: jax.Array, ell_min: int) -> jax.Array:
-    """Bin a per-ℓ spectrum (indexed from ℓ=0) onto SignalModel bins.
+    """Bin a per-ℓ spectrum (indexed from ℓ = 0) → ``(n_bins,)``.
 
-    ``bin_matrix`` is ``(n_bins, n_ells)`` over ``[ell_min, ell_max]`` (e.g.
-    ``SignalModel.bin_matrix``); the spectrum is sliced to that range, so
-    ``ell_min`` is the SignalModel's ``ell_min``. Returns ``(n_bins,)``.
+    ``bin_matrix`` is ``(n_bins, n_ells)`` with columns starting at ``ell_min``, as in
+    ``SignalModel.bin_matrix``.
     """
     bm = jnp.asarray(bin_matrix)
     n_ells = bm.shape[1]
@@ -414,15 +343,10 @@ def bin_spectrum(cl: jax.Array, bin_matrix: jax.Array, ell_min: int) -> jax.Arra
 
 
 def transfer_function(rec_binned_b_only: jax.Array, true_binned_bb: jax.Array) -> jax.Array:
-    """Multiplicative transfer ``F_b = ⟨C_b^{rec}⟩ / C_b^{true}`` from B-only sims.
+    """Transfer ``F_b = ⟨C_b^{rec}⟩ / C_b^{true}`` from B-only maps.
 
-    Parameters
-    ----------
-    rec_binned_b_only
-        Recovered binned BB bandpowers from B-only (E=0) inputs, ``(n_sims,
-        n_bins)`` (averaged over sims) or already-averaged ``(n_bins,)``.
-    true_binned_bb
-        The binned input BB truth ``(n_bins,)`` (same binning).
+    ``rec_binned_b_only`` is ``(n_sims, n_bins)``, averaged here, or an averaged ``(n_bins,)``.
+    ``true_binned_bb`` is the input BB in the same bins.
     """
     rec = jnp.asarray(rec_binned_b_only)
     mean_rec = jnp.mean(rec, axis=0) if rec.ndim == 2 else rec
@@ -430,20 +354,16 @@ def transfer_function(rec_binned_b_only: jax.Array, true_binned_bb: jax.Array) -
 
 
 def leakage_template(rec_binned_e_only: jax.Array) -> jax.Array:
-    """Additive E→B leakage template ``⟨C_b^{BB,leak}⟩`` from E-only (B=0) sims.
+    """Additive E→B leakage ``⟨C_b^{BB,leak}⟩`` from E-only maps, ``(n_bins,)``.
 
-    ``rec_binned_e_only`` is ``(n_sims, n_bins)`` (averaged) or ``(n_bins,)``.
+    ``rec_binned_e_only`` is ``(n_sims, n_bins)``, averaged here, or ``(n_bins,)``.
     """
     rec = jnp.asarray(rec_binned_e_only)
     return jnp.mean(rec, axis=0) if rec.ndim == 2 else rec
 
 
 def debias_bandpower(rec_binned: jax.Array, transfer: jax.Array, leakage: jax.Array) -> jax.Array:
-    """Unbiased binned BB: ``(C_b^{rec} − leakage_b) / F_b``.
-
-    Inverts the bandpower model ``C^{rec} = F · C^{true,B} + leakage`` (the
-    multiplicative filter suppression plus the additive E→B leakage).
-    """
+    """Debiased binned BB, ``(C_b^{rec} − leakage_b) / F_b``."""
     return (jnp.asarray(rec_binned) - jnp.asarray(leakage)) / jnp.asarray(transfer)
 
 
@@ -453,7 +373,7 @@ def debias_bandpower(rec_binned: jax.Array, transfer: jax.Array, leakage: jax.Ar
 
 
 def _dof_ell(lmax: int) -> np.ndarray:
-    """Multipole of each spin-2 real DOF in jht's ``[E, B]`` layout (length ``n_dof``)."""
+    """Multipole of each spin-2 real DOF in jht's ``[E, B]`` layout, ``(n_dof,)``."""
     import healpy as hp
 
     jht = _require_jht()
@@ -489,7 +409,7 @@ def _normal_apply(x, w, nside: int, lmax: int):
 
 
 def _prior_pw(cl_ee_prior, cl_bb_prior, ell: np.ndarray, lmax: int) -> np.ndarray:
-    """Per-DOF ``√C_prior`` in the ``[E, B]`` layout; 0 where the prior is not positive (as jht)."""
+    """Per-DOF ``√C_prior`` in the ``[E, B]`` layout; 0 where the prior is not positive."""
     n_e = ell.size // 2
     cl_ee = np.clip(np.asarray(cl_ee_prior, dtype=np.float64)[: lmax + 1], 0.0, None)
     cl_bb = np.clip(np.asarray(cl_bb_prior, dtype=np.float64)[: lmax + 1], 0.0, None)
@@ -501,13 +421,12 @@ def wiener_normal_matrix(
 ) -> np.ndarray:
     """Dense spin-2 normal matrix ``A = T Sᵀ diag(N⁻¹) S T⁻¹`` of the masked-Wiener solve.
 
-    ``(n_dof, n_dof)`` float64 in jht's real-DOF x-space (``[E, B]``, ℓ < 2 dropped;
-    ``n_dof = jht.n_dof(lmax, 2)``), built by applying the operator to ``batch`` unit
-    vectors at a time and symmetrized. Input to :func:`wiener_bb_response`. Costs
-    ``n_dof`` operator applications and ``8 n_dof²`` bytes: 74,490 and 44 GB at lmax 192.
-    ``A`` is linear in ``inv_noise``, so a uniform-hits filter at a different
-    ``var_pix_ref`` needs no rebuild (``wiener_bb_response(scale=)``). ``verbose`` prints
-    the column rate and ETA about every 5%.
+    ``(n_dof, n_dof)`` float64 in jht's real-DOF basis (``[E, B]``, ℓ < 2 dropped; ``n_dof =
+    jht.n_dof(lmax, 2)``). Costs ``n_dof`` operator applications and ``8 n_dof²`` bytes, which
+    grows as ``lmax⁴``: 44 GB at lmax 192. ``A`` is linear in ``inv_noise``, so one matrix at
+    unit noise serves every ``var_pix_ref`` of the same mask and hit map.
+
+    ``batch`` unit vectors are applied at a time; ``verbose`` prints progress.
     """
     import time
     jht = _require_jht()
@@ -541,10 +460,9 @@ def _whitened_cholesky(
 ):
     """Host LAPACK Cholesky of ``M + I``, ``M = P (scale·A) P``: ``(chol, pw, ell)``.
 
-    ``chol`` is the Fortran-ordered lower factor (``clean=False`` leaves the input's
-    values above the diagonal), ``pw`` the per-DOF ``√C_prior`` (0 where the prior is
-    not positive, as in jht), ``ell`` the per-DOF multipole. ``overwrite=True`` factors
-    ``normal`` in place (C-contiguous float64 only), otherwise a copy.
+    ``chol`` is the Fortran-ordered lower factor (``clean=False`` leaves the input's values
+    above the diagonal), ``pw`` the per-DOF ``√C_prior``, ``ell`` the per-DOF multipole.
+    ``overwrite=True`` factors ``normal`` in place (C-contiguous float64 only).
     """
     from scipy.linalg import lapack
 
@@ -590,19 +508,28 @@ def wiener_bb_response(
 ) -> np.ndarray:
     """Exact B→B response ``K`` ``(lmax+1, lmax+1)`` of the converged masked-Wiener estimator.
 
-    ``E[Ĉ_ℓ'^BB] = Σ_ℓ K[ℓ', ℓ] C_ℓ^BB`` for a noise-free B-only map with spectrum
-    ``C^BB`` at the filter input (beamed, like the priors), where ``Ĉ^BB`` is
-    :func:`masked_wiener_bb` with the same ``N⁻¹`` and priors. ``normal`` is
-    :func:`wiener_normal_matrix`; ``scale`` multiplies it (``N⁻¹ -> scale·N⁻¹``).
+    ``E[Ĉ_ℓ'^BB] = Σ_ℓ K[ℓ', ℓ] C_ℓ^BB`` for a noise-free B-only map with (beamed) spectrum
+    ``C^BB``, where ``Ĉ^BB`` is :func:`masked_wiener_bb` with the same ``N⁻¹`` and priors.
 
     With ``M = P (scale·A) P`` and ``P = diag(√C_prior)`` the map-to-alm operator is
-    ``P [I − (M+I)⁻¹] P⁻¹``; its BB block needs only ``[(M+I)⁻¹]_BB``, which is
-    ``(L_BB L_BBᵀ)⁻¹`` from the Cholesky factor of ``M + I`` (B is the trailing half).
-    The B prior must be positive on ℓ = 2..lmax. NumPy/LAPACK, not traced: about
-    ``n_dof³/3`` flops, and ``8 n_dof²`` bytes for the factor (``overwrite=True`` factors
-    ``normal`` in place, which must then be C-contiguous) plus ``2 n_dof²`` for the BB
-    inverse. Use as a measured bandpower window via :func:`debiased_window`. ``verbose``
-    prints the time of each stage.
+    ``P [I − (M+I)⁻¹] P⁻¹``. Its BB block needs only ``[(M+I)⁻¹]_BB = (L_BB L_BBᵀ)⁻¹`` from
+    the Cholesky factor of ``M + I``, since B is the trailing half.
+
+    Parameters
+    ----------
+    normal
+        :func:`wiener_normal_matrix`.
+    cl_ee_prior, cl_bb_prior
+        The filter's beamed priors. The B prior must be positive on ℓ = 2..lmax.
+    scale
+        Multiplies ``normal`` (``N⁻¹ → scale·N⁻¹``).
+    overwrite
+        Factor ``normal`` in place, which saves a copy of ``8 n_dof²`` bytes; ``normal`` must
+        be a C-contiguous float64 ndarray.
+    verbose
+        Print the time of each stage.
+
+    NumPy/LAPACK, not traced: about ``n_dof³/3`` flops.
     """
     import time
 
@@ -663,11 +590,11 @@ def debiased_window(
     """Bandpower window of the debiased Wiener bandpowers: ``(W, ells)``.
 
     ``W[b, ℓ] = Σ_ℓ' bin_matrix[b, ℓ'] K[ℓ', ℓ] B_c,ℓ² / F_b``, so ``E[debiased_b] = W @ C``
-    for a beam-free input B spectrum ``C`` on ``ells = ell_min..lmax`` (wider than the
-    bins: power above the last bin still leaks in). ``K`` is :func:`wiener_bb_response`;
-    ``transfer`` must be the ``F_b`` that debiased the data, so ``J_r = W @ C_tensor``
-    and the covariance share it. Feeds ``SignalModel(bandpower_window=W,
-    bandpower_window_ells=ells)`` with ``ell_max = lmax``.
+    for a beam-free B spectrum ``C`` on ``ells = ell_min..lmax``. ``W`` extends past the last
+    bin because higher multipoles leak in. ``K`` is :func:`wiener_bb_response`, ``B_c`` the
+    Gaussian beam of ``common_fwhm_arcmin``, and ``transfer`` the same ``F_b`` that debiased
+    the data. Use as ``SignalModel(bandpower_window=W, bandpower_window_ells=ells)`` with
+    ``ell_max = lmax``.
     """
     from .instrument import beam_bl
 
@@ -689,11 +616,10 @@ def analytic_transfer(
     common_fwhm_arcmin: float,
     true_cl_bb: jax.Array,
 ) -> np.ndarray:
-    """Noise-free ``F_b = bin(K B_c² C) / bin(C)`` -- the exact counterpart of the MC transfer.
+    """Noise-free transfer ``F_b = bin(K B_c² C) / bin(C)``, a check of ``K`` against the MC.
 
-    ``true_cl_bb`` is the beam-free input B spectrum on ℓ = 0..lmax, the same truth the
-    MC :func:`transfer_function` divides by. A check on ``K`` against the MC; the debias
-    itself keeps the MC ``F_b``.
+    ``true_cl_bb`` is the beam-free input B spectrum on ℓ = 0..lmax. The debias itself uses
+    the MC :func:`transfer_function`.
     """
     from .instrument import beam_bl
 
@@ -714,13 +640,12 @@ def analytic_transfer(
 class WienerFactor(eqx.Module):
     """Cholesky factor of the prior-whitened masked-Wiener system, from :func:`wiener_factor`.
 
-    ``chol_t`` is the **transpose** of the lower Cholesky factor ``L`` of ``M + I``
-    (``M + I = L Lᵀ``, ``M = P (A / var_pix_ref) P``, ``A`` the unit-noise
-    :func:`wiener_normal_matrix`, ``P = diag(pw)``, ``pw`` the per-DOF ``√C_prior``); the
-    other triangle is zero. ``Lᵀ`` in row-major order is the host factor's own memory, and
-    its block rows are contiguous for :func:`_dense_solve`. A pytree whose arrays are
-    leaves: hand it to a jitted function as an argument, since a closed-over array is
-    compiled in as a constant.
+    ``chol_t`` is the transpose ``Lᵀ`` (upper triangular, row-major) of the lower factor of
+    ``M + I = L Lᵀ``, with ``M = P (A / var_pix_ref) P``, ``A`` the unit-noise
+    :func:`wiener_normal_matrix` and ``P = diag(pw)``, ``pw = √C_prior`` per DOF.
+
+    Pass it to a jitted function as an argument: a closed-over array is compiled into the
+    executable as a constant.
     """
 
     chol_t: jax.Array
@@ -742,22 +667,27 @@ def wiener_factor(
 ) -> WienerFactor:
     """Factor the masked-Wiener system once, for :func:`masked_wiener_eb_alm_dense`.
 
-    ``normal`` is :func:`wiener_normal_matrix` at **unit** noise
-    (``inv_noise_map(hits, 1.0, mask=...)``). ``A`` is linear in ``N⁻¹``, so the filter of
-    ``inv_noise_map(hits, var_pix_ref, mask=...)`` is ``A / var_pix_ref``. The priors are
-    the (beamed) ones the CG path takes.
+    Costs ``n_dof³/3`` flops and ``8 n_dof²`` bytes per copy of ``A``. Memory grows as
+    ``lmax⁴`` (44 GB at lmax 192), so this serves low-ℓ filters.
 
-    ``on_device=False`` factors on the host with LAPACK (in place under ``overwrite=True``,
-    which needs a C-contiguous float64 ndarray) and copies the factor to the default JAX
-    device. It is the route on every backend: the LAPACK threads follow
-    ``OPENBLAS_NUM_THREADS`` / ``OMP_NUM_THREADS``, so set them in a batch job that pins
-    ``OMP_NUM_THREADS=1`` (n_dof 74,490: 161 s on 144 Grace cores, 3374 s on one).
-    ``on_device=True`` moves ``normal`` to the default device and factors there
-    (transiently ~2-3 copies of ``A`` in device memory). **It is wrong on GB200 at lmax
-    192:** JAX 0.10.1's GPU Cholesky of a synthetic SPD matrix is exact at n = 47,000 and
-    off by 1.5e-1 at n = 74,490, from the first row block on (Vista job 1105246). Either
-    way the cost is ``n_dof³/3`` flops and ``8 n_dof²`` bytes per copy -- 44 GB at lmax
-    192, ~140 GB at lmax 256. Memory grows as ``lmax⁴``, so this serves low-ℓ filters.
+    Parameters
+    ----------
+    normal
+        :func:`wiener_normal_matrix` at **unit** noise, ``inv_noise_map(hits, 1.0, mask=...)``.
+    cl_ee_prior, cl_bb_prior
+        The same beamed priors as the CG path.
+    var_pix_ref
+        Noise level [μK²]; the filter is that of ``inv_noise_map(hits, var_pix_ref, mask=...)``.
+    on_device
+        ``False`` factors with host LAPACK and copies the factor to the default JAX device.
+        ``True`` factors on the device, with 2-3 copies of ``A`` in device memory. Do not use
+        it at large ``n_dof``: with JAX 0.10.1 on a GB200 the GPU Cholesky factor is wrong at
+        ``n_dof`` = 74,490 (lmax 192), though exact at 47,000.
+    overwrite
+        Host route only: factor ``normal`` in place (C-contiguous float64 ndarray).
+
+    The host threads follow ``OPENBLAS_NUM_THREADS``, which falls back to ``OMP_NUM_THREADS``;
+    set it explicitly where a batch system pins the latter to 1.
     """
     lmax = int(lmax)
     scale = 1.0 / float(var_pix_ref)
@@ -782,7 +712,7 @@ def wiener_factor(
         return (a * (scale * pw[:, None]) * pw[None, :]).at[idx, idx].add(1.0)
 
     m = jax.jit(whiten, donate_argnums=0)(jnp.array(normal, dtype=jnp.float64), pw)
-    # Transposing inside the Cholesky's jit costs no extra buffer (measured on CPU).
+    # Transposed inside the jit, where it costs no extra buffer.
     chol_t = jax.jit(lambda m: jnp.linalg.cholesky(m).T, donate_argnums=0)(m)
     if not bool(jnp.all(jnp.isfinite(jnp.diagonal(chol_t)))):
         raise np.linalg.LinAlgError("device Cholesky failed: M + I is not positive definite")
@@ -797,8 +727,8 @@ def _solve_block(n: int) -> int:
 def _dense_solve(factor: WienerFactor, b: jax.Array) -> jax.Array:
     """``(M + I)⁻¹`` applied to each row of ``b`` ``(n_rhs, n_dof)``, without copying the factor.
 
-    Two blocked triangular sweeps (:func:`_blocked_sweeps`). The system is symmetric, so
-    derivatives in ``b`` are the same solve; the factor is held fixed.
+    The system is symmetric, so derivatives in ``b`` are the same solve. The factor is held
+    fixed.
     """
     u = jax.lax.stop_gradient(factor.chol_t)
     return jax.lax.custom_linear_solve(
@@ -809,12 +739,11 @@ def _dense_solve(factor: WienerFactor, b: jax.Array) -> jax.Array:
 def _blocked_sweeps(u: jax.Array, b: jax.Array) -> jax.Array:
     """Solve ``Uᵀ U y = b`` for each row of ``b``, ``U`` upper triangular, row-major.
 
-    Each block takes a triangular solve on its diagonal block and a matrix product with
-    the block row to its right, so only one block row is ever copied. A triangular solve on
-    all of ``U`` can copy it, since LAPACK and cuBLAS want column-major input. Two details
-    keep XLA from copying ``U`` here: the barriers make each block wait for the previous
-    one (else every block row is loaded up front), and the diagonal blocks are passed as
-    lower-triangular transposes (else ``U`` is converted to column-major inside a loop).
+    Copies one block row of ``U`` at a time. A single triangular solve on ``U`` can copy all of
+    it, since LAPACK and cuBLAS take column-major input. Two details keep XLA from copying
+    ``U`` here: the barriers make each block wait for the previous one (otherwise every block
+    row is loaded up front), and the diagonal blocks are passed as lower-triangular transposes
+    (otherwise ``U`` is converted to column-major inside a loop).
     """
     from jax.scipy.linalg import solve_triangular
 
@@ -848,18 +777,24 @@ def masked_wiener_eb_alm_dense(
     lmax: int,
     return_info: bool = False,
 ):
-    """Wiener-filtered E/B alm of a stack of Q/U maps from a :func:`wiener_factor`.
+    """Wiener-filtered E/B alm of a stack of Q/U maps, by a direct solve with ``factor``.
 
-    The direct counterpart of :func:`masked_wiener_eb_alm`: the same system, solved for all
-    maps at once by two blocked triangular sweeps. ``qu_maps`` is ``(n, 2, npix)`` (or one
-    ``(2, npix)`` map) → ``(n, 2, K)`` (or ``(2, K)``). ``inv_noise`` must be the filter the
-    factor encodes, ``inv_noise_map(hits, factor.var_pix_ref, mask=...)``. Differentiable
-    in the maps; the factor is held fixed.
+    Solves the system of :func:`masked_wiener_eb_alm` for all maps at once. Differentiable in
+    the maps; the factor is held fixed.
 
-    ``return_info=True`` also returns ``jht.SolveInfo`` with ``n_iter`` 0 and the relative
-    residual ``‖(M + I) y − P b‖ / ‖P b‖`` re-evaluated with the matrix-free operator (one
-    extra operator application per map). That check does not use the factor, so a factor
-    built for another mask, hit map or ``var_pix_ref`` shows up as an O(1) residual.
+    Parameters
+    ----------
+    qu_maps
+        ``(n, 2, npix)`` → ``(n, 2, n_alm)``, or one ``(2, npix)`` map → ``(2, n_alm)``.
+    inv_noise
+        The filter the factor encodes, ``inv_noise_map(hits, factor.var_pix_ref, mask=...)``.
+    factor
+        :func:`wiener_factor` at the same ``lmax``.
+    return_info
+        Also return ``jht.SolveInfo`` with ``n_iter`` 0 and the relative residual
+        ``‖(M + I) y − P b‖ / ‖P b‖`` per map, evaluated with the matrix-free operator of
+        ``inv_noise``. A factor built for another mask, hit map or ``var_pix_ref`` gives an
+        O(1) residual.
     """
     jht = _require_jht()
     nside, lmax = int(nside), int(lmax)
@@ -901,10 +836,10 @@ def masked_wiener_bb_dense(
     lmax: int,
     return_info: bool = False,
 ):
-    """Raw per-ℓ ``C_ℓ^{BB}`` of each Wiener-filtered map, via :func:`masked_wiener_eb_alm_dense`.
+    """Raw per-ℓ ``C_ℓ^{BB}`` via :func:`masked_wiener_eb_alm_dense`, before any debias.
 
-    ``(n, lmax+1)`` for a ``(n, 2, npix)`` stack, ``(lmax+1,)`` for one map; the same
-    filter-suppressed, leakage-contaminated power as :func:`masked_wiener_bb`.
+    ``(n, lmax+1)`` for a ``(n, 2, npix)`` stack, ``(lmax+1,)`` for one map. The direct-solve
+    counterpart of :func:`masked_wiener_bb`.
     """
     jht = _require_jht()
     out = masked_wiener_eb_alm_dense(
@@ -923,10 +858,8 @@ def normal_matrix_mismatch(normal, inv_noise: jax.Array, *, nside: int, lmax: in
                            seed: int = 0) -> float:
     """``‖A v − op(v)‖ / ‖op(v)‖`` for one random ``v``: does ``normal`` describe ``inv_noise``?
 
-    ``op`` is the matrix-free normal operator of ``inv_noise``, the one
-    :func:`wiener_normal_matrix` samples column by column, so a matrix built for another
-    mask or hit map, or at another noise scale, gives O(1). One matrix-vector product and
-    one operator application.
+    ``op`` is the matrix-free normal operator of ``inv_noise``. A matrix built for another
+    mask, hit map or noise scale gives O(1).
     """
     nside, lmax = int(nside), int(lmax)
     n = np.shape(normal)[0]

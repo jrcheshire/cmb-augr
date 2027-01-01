@@ -1,10 +1,16 @@
 #!/usr/bin/env python
-"""Monte Carlo ground truth for h_k vs ecliptic colatitude.
+"""Monte-Carlo check of the spin coefficients h_k against ecliptic colatitude.
 
-Samples (phi_y, phi_p, phi_s) uniformly on T^3, computes boresight position
-and crossing angle psi in the ecliptic frame, bins by ecliptic colatitude,
-averages exp(-ikψ) per bin. Compares to (a) Falcons.jl output and (b) my
-1-D closed-form integral, to localize where the discrepancy lives.
+Samples 5e6 (phi_p, phi_s), the precession and spin phases, uniformly for the LiteBIRD scan
+(precession opening alpha_F = 45 deg, spin opening beta_F = 50 deg; Falcons.jl naming),
+computes the boresight position and crossing angle psi in the ecliptic frame, and averages
+exp(-i k psi) in 90 colatitude bins for k = 1, 2, 4. Prints the result next to the
+Falcons.jl maps and the year-averaged closed form (trapezoid rule here; compare_yearavg.py
+integrates adaptively). Reads data/falcons_validation/h{k}_litebird_nside128.fits from
+validate_hk.jl. No options.
+
+Usage:
+    pixi run python scripts/falcons_validation/mc_truth.py
 """
 from __future__ import annotations
 
@@ -23,9 +29,9 @@ DATADIR = Path(__file__).parent.parent.parent / "data" / "falcons_validation"
 
 
 def boresight_and_psi(phi_p: np.ndarray, phi_s: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Compute (theta_b, phi_b, psi) in ecliptic frame for given (phi_p, phi_s).
+    """(theta_b, phi_b, psi) [rad] in the ecliptic frame for phases (phi_p, phi_s) [rad].
 
-    phi_y is fixed at 0 (year-averaging is trivial by SO(2) sym, won't change theta_b or psi).
+    The orbital phase is fixed at 0: it changes neither theta_b nor psi.
     """
     cos_a, sin_a = np.cos(ALPHA_F), np.sin(ALPHA_F)
     cos_b, sin_b = np.cos(BETA_F), np.sin(BETA_F)
@@ -54,7 +60,7 @@ def boresight_and_psi(phi_p: np.ndarray, phi_s: np.ndarray) -> tuple[np.ndarray,
     theta_b = np.arccos(np.clip(bz_e, -1, 1))
     phi_b = np.arctan2(by_e, bx_e)
 
-    # Scan velocity v = db/dphi_s (spin direction). Same chain.
+    # Scan velocity v = db/dphi_s through the same rotations.
     dbx_s = -sin_b * np.sin(phi_s)
     dby_s = sin_b * np.cos(phi_s)
     dbz_s = np.zeros_like(phi_s)
@@ -96,14 +102,13 @@ def boresight_and_psi(phi_p: np.ndarray, phi_s: np.ndarray) -> tuple[np.ndarray,
 
 def main():
     rng = np.random.default_rng(0)
-    N = 5_000_000  # plenty for 90 colatitude bins
+    N = 5_000_000
     phi_p = rng.uniform(0, 2 * np.pi, N)
     phi_s = rng.uniform(0, 2 * np.pi, N)
 
     print(f"Sampling N={N:,} (phi_p, phi_s) on T^2...")
     theta_b, _phi_b, psi = boresight_and_psi(phi_p, phi_s)
 
-    # Bin by theta_b
     n_bins = 90
     edges = np.linspace(0, np.pi, n_bins + 1)
     mids = 0.5 * (edges[:-1] + edges[1:])
@@ -120,7 +125,7 @@ def main():
             counts[:] = np.bincount(idx[valid], minlength=n_bins)
         h_mc[k] = sums / np.maximum(counts, 1)
 
-    # Closed form (current 1-D integral)
+    # Year-averaged closed form, as a 1-D integral
     def closed_form(te, k, n=4001):
         ts_lo = max(np.pi/2 - ALPHA_F, abs(te - BETA_F))
         ts_hi = min(np.pi/2 + ALPHA_F, te + BETA_F)
@@ -140,7 +145,7 @@ def main():
 
     h_cf = {k: np.array([closed_form(t, k) for t in mids]) for k in (1, 2, 4)}
 
-    # Falcons (band-binned per colatitude bin)
+    # Falcons.jl maps averaged in the same colatitude bins
     pix_theta, _ = hp.pix2ang(NSIDE, np.arange(12 * NSIDE**2))
     h_falc = {}
     for k in (1, 2, 4):
@@ -152,7 +157,6 @@ def main():
         ])
         h_falc[k] = binned
 
-    # Print table at a few colatitudes
     targets_deg = [10, 20, 33, 45, 60, 75, 90, 105, 120, 135, 150, 170]
     print(f"\n{'theta':>6}  {'k':>2}  {'MC':>22}  {'Falcons':>22}  {'closed form':>22}  {'|MC-Fal|':>9}  {'|MC-CF|':>8}")
     for tdeg in targets_deg:
@@ -163,7 +167,6 @@ def main():
             cf = h_cf[k][i]
             print(f"{tdeg:>6}  {k:>2}  {mc.real:+8.4f}{mc.imag:+8.4f}j  {fa.real:+8.4f}{fa.imag:+8.4f}j  {cf.real:+8.4f}{cf.imag:+8.4f}j  {abs(mc-fa):>9.4f}  {abs(mc-cf):>8.4f}")
 
-    # Quantitative summary
     print("\nSummary across all bins (excluding boundary 5° and 175°):")
     bulk = (mids > np.radians(5)) & (mids < np.radians(175))
     for k in (1, 2, 4):

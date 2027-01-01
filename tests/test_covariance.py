@@ -115,7 +115,6 @@ def test_covariance_block_diagonal(signal_model, two_chan_instrument):
     n_spec = signal_model.n_spectra
     n_bins = signal_model.n_bins
 
-    # Check a few off-diagonal bin pairs are zero
     for s1 in range(n_spec):
         for s2 in range(n_spec):
             for b1 in range(min(n_bins, 3)):
@@ -138,11 +137,7 @@ def test_covariance_positive_semidefinite(signal_model, two_chan_instrument):
 # -----------------------------------------------------------------------
 
 def test_auto_spectrum_variance(signal_model, two_chan_instrument):
-    """Variance of auto-spectrum (i,i) at bin b equals 2*M[i,i,b]^2 / nu_b.
-
-    For an auto-spectrum (i,j) = (i,i), the Knox formula gives:
-        Cov = (M_ii * M_ii + M_ii * M_ii) / nu_b = 2 * M_ii^2 / nu_b
-    """
+    """Knox auto-spectrum variance: Cov = 2 M_ii² / ν_b in each bin (rel. 1e-6)."""
     params = flatten_params(FIDUCIAL, signal_model.parameter_names)
     cov = bandpower_covariance(signal_model, two_chan_instrument, params)
     M = _build_M(signal_model, two_chan_instrument, params)
@@ -151,8 +146,7 @@ def test_auto_spectrum_variance(signal_model, two_chan_instrument):
     nu = _nu_b(signal_model._bin_edges, two_chan_instrument.f_sky)
 
     n_bins = signal_model.n_bins
-    # Spectrum (0,0) is the first spectrum (index 0)
-    # Its variance at bin b is at index [0 * n_bins + b, 0 * n_bins + b]
+    # Spectrum (0,0) has index 0, so its variance in bin b is cov[b, b].
     for b in range(min(5, n_bins)):
         expected = 2.0 * float(M[0, 0, b]) ** 2 / float(nu[b])
         actual = float(cov[b, b])
@@ -161,11 +155,10 @@ def test_auto_spectrum_variance(signal_model, two_chan_instrument):
 
 
 def test_noise_increases_variance(signal_model, two_chan_instrument):
-    """Higher noise → larger diagonal covariance entries."""
+    """A 10× worse NET raises the mean diagonal covariance."""
     params = flatten_params(FIDUCIAL, signal_model.parameter_names)
     cov_normal = bandpower_covariance(signal_model, two_chan_instrument, params)
 
-    # Create instrument with 10× worse NET
     eff = ScalarEfficiency(1.0, 1.0, 1.0, 1.0, 1.0)
     noisy_inst = Instrument(channels=(
         Channel(90.0,  500, 4000.0, 30.0, efficiency=eff),
@@ -173,7 +166,6 @@ def test_noise_increases_variance(signal_model, two_chan_instrument):
     ), mission_duration_years=5.0, f_sky=0.7)
     cov_noisy = bandpower_covariance(signal_model, noisy_inst, params)
 
-    # Auto-spectrum variance should be larger
     assert float(jnp.diag(cov_noisy).mean()) > float(jnp.diag(cov_normal).mean())
 
 
@@ -181,15 +173,14 @@ def test_noise_increases_variance(signal_model, two_chan_instrument):
 # Residual template contributes to M = S + N on auto-blocks only
 # -----------------------------------------------------------------------
 
-# A distinctive flat template amplitude makes the expected delta easy to
-# read off: adding A_res × T_res to an auto bandpower shifts W @ (...) by
-# exactly A_res × T_res (flat templates survive the binning unchanged).
+# A flat template is unchanged by unit-row-sum binning, so A_res × T_res shifts
+# every auto bandpower by exactly this amplitude.
 _RES_T_AMPLITUDE = 1e-4      # uK^2
 
 
 @pytest.fixture(scope="module")
 def signal_model_with_template(two_chan_instrument):
-    """Signal model with a flat residual template, 2-channel / same binning."""
+    """``signal_model`` plus a flat residual template."""
     ells = np.arange(2, 400, dtype=float)
     cl = np.full_like(ells, _RES_T_AMPLITUDE)
     fg = CompositeForegroundModel(
@@ -208,11 +199,9 @@ def _fid_with_a_res(names, a_res):
 
 def test_build_M_adds_template_on_autos(signal_model_with_template,
                                          two_chan_instrument):
-    """A_res×T_res enters M on i==j only; cross-blocks are unchanged.
+    """A_res×T_res enters M = S + N on i==j only; cross-blocks are unchanged.
 
-    This is the regression test for a bug where cmb_bb_unbinned omitted
-    A_res×T_res, so _build_M under-counted signal variance on the
-    post-CompSep auto-spectrum and produced an over-optimistic Fisher.
+    Omitting it from M makes the Fisher over-optimistic.
     """
     names = signal_model_with_template.parameter_names
     p0 = _fid_with_a_res(names, 0.0)
@@ -227,8 +216,6 @@ def test_build_M_adds_template_on_autos(signal_model_with_template,
         for j in range(n_chan):
             block = dM[i, j, :]
             if i == j:
-                # Flat template with amplitude _RES_T_AMPLITUDE, binned
-                # by a row-sum-1 tophat, equals _RES_T_AMPLITUDE per bin.
                 assert jnp.allclose(block, _RES_T_AMPLITUDE, rtol=1e-8), \
                     f"Auto-block ({i},{j}) missing residual template"
             else:
@@ -238,12 +225,7 @@ def test_build_M_adds_template_on_autos(signal_model_with_template,
 
 def test_covariance_auto_variance_scales_with_a_res(signal_model_with_template,
                                                      two_chan_instrument):
-    """Auto-variance grows when A_res > 0 (template enters M = S + N).
-
-    Knox: Var(C_b^{ii}) = 2 (M_ii)^2 / nu_b. Adding A_res×T_res to M_ii
-    must raise the auto-spectrum variance, confirming the template
-    contributes to the covariance and not just the data vector.
-    """
+    """A_res > 0 raises the auto variance 2 M_ii² / ν_b in every bin."""
     names = signal_model_with_template.parameter_names
     p0 = _fid_with_a_res(names, 0.0)
     p1 = _fid_with_a_res(names, 1.0)
@@ -254,7 +236,7 @@ def test_covariance_auto_variance_scales_with_a_res(signal_model_with_template,
                                 two_chan_instrument, p1)
 
     n_bins = signal_model_with_template.n_bins
-    # Spectrum 0 is (0,0), the 90×90 auto: its diagonal lives at indices [0, n_bins).
+    # Spectrum 0 is the 90×90 auto, at indices [0, n_bins).
     auto_var0 = jnp.diag(cov0)[:n_bins]
     auto_var1 = jnp.diag(cov1)[:n_bins]
     assert jnp.all(auto_var1 > auto_var0), \
@@ -263,15 +245,13 @@ def test_covariance_auto_variance_scales_with_a_res(signal_model_with_template,
 
 def test_covariance_blocks_from_noise_adds_template_on_autos(
         signal_model_with_template, two_chan_instrument):
-    """External-noise covariance path also picks up the residual template."""
+    """With external noise, the residual template raises auto but not cross variances."""
     names = signal_model_with_template.parameter_names
     p0 = _fid_with_a_res(names, 0.0)
     p1 = _fid_with_a_res(names, 1.0)
 
     ells = signal_model_with_template.ells
     n_chan = len(two_chan_instrument.channels)
-    # Use constant external noise so the only difference between cov0/cov1
-    # is the residual template on the diagonal.
     nl = jnp.ones((n_chan, len(ells))) * 1e-5
     f_sky = two_chan_instrument.f_sky
 
@@ -279,14 +259,12 @@ def test_covariance_blocks_from_noise_adds_template_on_autos(
         signal_model_with_template, nl, f_sky, p0)
     cov1 = bandpower_covariance_blocks_from_noise(
         signal_model_with_template, nl, f_sky, p1)
-    # Auto (0,0) block at spectrum index 0 (pairs are (0,0), (0,1), (1,1))
+    # Spectrum order: (0,0), (0,1), (1,1).
     auto_var0 = cov0[:, 0, 0]
     auto_var1 = cov1[:, 0, 0]
     assert jnp.all(auto_var1 > auto_var0), \
         "External-noise covariance did not pick up residual template"
 
-    # Cross-spectrum (0,1) is spectrum index 1: residual template must
-    # not leak into the cross-block variance.
     cross_var0 = cov0[:, 1, 1]
     cross_var1 = cov1[:, 1, 1]
     assert jnp.allclose(cross_var0, cross_var1, rtol=1e-10), \
@@ -299,11 +277,9 @@ def test_covariance_blocks_from_noise_adds_template_on_autos(
 
 @pytest.fixture(scope="module")
 def per_ell_signal_models(two_chan_instrument):
-    """Two SignalModels at delta_ell=1: one default, one BPWF=identity.
+    """(default, identity-BPWF) SignalModels at delta_ell=1.
 
-    These should produce numerically identical bandpower covariances --
-    a per-ℓ disjoint-delta BPWF reduces the BPWF-aware Knox sum to the
-    same per-bin formula the fast path uses.
+    Disjoint per-ℓ windows reduce the BPWF Knox sum to the per-bin formula.
     """
     ell_min, ell_max = 30, 80
     sm_fast = SignalModel(
@@ -323,7 +299,7 @@ def per_ell_signal_models(two_chan_instrument):
 
 def test_full_covariance_per_ell_identity_matches_fast_path(
         per_ell_signal_models, two_chan_instrument):
-    """Identity BPWF on per-ℓ bins reproduces the fast-path covariance."""
+    """Identity BPWF on per-ℓ bins reproduces the per-bin covariance (rtol 1e-10)."""
     sm_fast, sm_bpwf = per_ell_signal_models
     params = flatten_params(FIDUCIAL, sm_fast.parameter_names)
 
@@ -335,7 +311,7 @@ def test_full_covariance_per_ell_identity_matches_fast_path(
 
 def test_full_covariance_dispatch_via_bandpower_covariance(
         per_ell_signal_models, two_chan_instrument):
-    """bandpower_covariance() autodetects BPWF mode and routes to full path."""
+    """bandpower_covariance uses the full path when the model has a BPWF."""
     _sm_fast, sm_bpwf = per_ell_signal_models
     params = flatten_params(FIDUCIAL, sm_bpwf.parameter_names)
     cov_dispatched = bandpower_covariance(sm_bpwf, two_chan_instrument, params)
@@ -364,16 +340,15 @@ def test_full_covariance_symmetric_and_psd(two_chan_instrument):
     n_data = sm.n_data
     assert cov.shape == (n_data, n_data)
     assert jnp.allclose(cov, cov.T, rtol=1e-8)
-    # PSD: smallest eigenvalue > -tol × largest.
     eigvals = jnp.linalg.eigvalsh(cov)
     assert float(eigvals.min()) > -1e-10 * float(eigvals.max())
 
 
 def test_full_covariance_overlapping_bins_couple(two_chan_instrument):
-    """Overlapping Gaussian BPWFs produce non-zero off-diagonal bin coupling."""
+    """Overlapping BPWFs couple bins: largest off-diagonal > 1% of largest variance."""
     ell_min, ell_max = 20, 200
     ells_in = np.arange(ell_min, ell_max + 1, dtype=float)
-    centers = [60.0, 80.0, 110.0]   # tightly packed → overlap is non-trivial
+    centers = [60.0, 80.0, 110.0]
     W = np.array([
         np.exp(-(ells_in - c) ** 2 / (2.0 * 25.0 ** 2)) for c in centers
     ])
@@ -387,12 +362,9 @@ def test_full_covariance_overlapping_bins_couple(two_chan_instrument):
     params = flatten_params(FIDUCIAL, sm.parameter_names)
     cov = bandpower_covariance_full(sm, two_chan_instrument, params)
 
-    n_bins = sm.n_bins  # 3
-    # Auto (0,0) sub-block of the covariance: spectrum index 0, 0..n_bins.
-    auto_block = cov[:n_bins, :n_bins]
-    # Diagonal entries are positive variances.
+    n_bins = sm.n_bins
+    auto_block = cov[:n_bins, :n_bins]  # spectrum (0,0)
     assert jnp.all(jnp.diag(auto_block) > 0)
-    # Off-diagonal entries (different bins) are non-zero — bins couple.
     off_diag = auto_block - jnp.diag(jnp.diag(auto_block))
     assert float(jnp.max(jnp.abs(off_diag))) > 0.01 * float(
         jnp.max(jnp.diag(auto_block))), \
@@ -401,7 +373,7 @@ def test_full_covariance_overlapping_bins_couple(two_chan_instrument):
 
 def test_full_covariance_from_noise_matches_instrument_path(
         two_chan_instrument):
-    """*_full_from_noise with analytic noise matches *_full at the same fiducial."""
+    """*_full_from_noise given the analytic noise matches *_full (rtol 1e-10)."""
     from augr.instrument import noise_nl
 
     ell_min, ell_max = 20, 200
@@ -421,7 +393,6 @@ def test_full_covariance_from_noise_matches_instrument_path(
 
     cov_inst = bandpower_covariance_full(sm, two_chan_instrument, params)
 
-    # Reconstruct the analytic per-channel noise on sm.ells.
     nl = jnp.array([
         noise_nl(ch, sm.ells,
                  two_chan_instrument.mission_duration_years,
@@ -454,7 +425,7 @@ def test_blocks_path_raises_on_bpwf(two_chan_instrument):
 
 
 # -----------------------------------------------------------------------
-# Per-spectrum BPWFs (Phase 2)
+# Per-spectrum BPWFs
 # -----------------------------------------------------------------------
 
 def _gaussian_bpwf_rows(centers, sigmas, ells):
@@ -466,12 +437,7 @@ def _gaussian_bpwf_rows(centers, sigmas, ells):
 
 
 def test_per_spec_covariance_identical_rows_matches_shared(two_chan_instrument):
-    """Per-spectrum dict with all rows equal == shared-BPWF covariance.
-
-    Bit-for-bit equality validates that the new 3-D Knox einsum reduces
-    correctly to the Phase 1 2-D path when every cross-spectrum carries
-    the same BPWF.
-    """
+    """A per-spectrum dict of one common W gives the shared-W covariance (rtol 1e-10)."""
     ell_min, ell_max = 20, 200
     ells_in = np.arange(ell_min, ell_max + 1, dtype=float)
     W = _gaussian_bpwf_rows([50.0, 100.0, 150.0],
@@ -500,12 +466,9 @@ def test_per_spec_covariance_identical_rows_matches_shared(two_chan_instrument):
 
 
 def test_per_spec_covariance_uses_per_pair_window(two_chan_instrument):
-    """Distinct per-pair BPWFs feed into the covariance per pair.
+    """Doubling the (1,1) window quadruples the (1,1) variance and leaves (0,0) alone.
 
-    Construction: keep two of the three cross-spectrum BPWFs identical
-    to a baseline ``W0``; replace the third pair's BPWF with a scaled
-    version of ``W0``. The covariance auto-block for the modified pair
-    must change while the auto-block for an unchanged pair must not.
+    The Knox sum has two W factors (row and column); M itself carries none.
     """
     ell_min, ell_max = 20, 200
     ells_in = np.arange(ell_min, ell_max + 1, dtype=float)
@@ -523,8 +486,6 @@ def test_per_spec_covariance_uses_per_pair_window(two_chan_instrument):
     untouched_pair = (0, 0)
     bpwf_a = {p: W0 for p in pairs}
     bpwf_b = {p: W0 for p in pairs}
-    # Boost the (1, 1) BPWF amplitude in run B; covariance scales as W^4
-    # via the einsum (W on row, W on col, both squared in auto Knox).
     bpwf_b[target_pair] = 2.0 * W0
 
     sm_a = SignalModel(
@@ -555,18 +516,12 @@ def test_per_spec_covariance_uses_per_pair_window(two_chan_instrument):
     other_block_b = cov_b[s_other * n_bins:(s_other + 1) * n_bins,
                            s_other * n_bins:(s_other + 1) * n_bins]
 
-    # The (1,1) auto-block must move (atol=0 so the ratio test isn't
-    # masked by the variances being O(1e-12)); the (0,0) auto-block
-    # must not.
+    # atol=0 because the variances are O(1e-12).
     assert not jnp.allclose(target_block_a, target_block_b,
                              rtol=1e-3, atol=0.0)
     np.testing.assert_allclose(np.asarray(other_block_a),
                                 np.asarray(other_block_b),
                                 rtol=1e-12, atol=1e-14)
-    # Direction sanity-check: doubling W on (1,1) auto multiplies its
-    # variance by 2 × 2 = 4. The Knox einsum has two W factors (one
-    # row, one col); M itself carries no W, so the scaling is W², not
-    # W⁴.
     np.testing.assert_allclose(np.asarray(jnp.diag(target_block_b)),
                                 4.0 * np.asarray(
                                     jnp.diag(target_block_a)),
@@ -574,12 +529,11 @@ def test_per_spec_covariance_uses_per_pair_window(two_chan_instrument):
 
 
 # -----------------------------------------------------------------------
-# knox_sigma_from_measured_spectrum (model-free post-compsep path)
+# knox_sigma_from_measured_spectrum
 # -----------------------------------------------------------------------
 
 def test_knox_sigma_auto_reduces_to_2M2_over_nu():
-    """Defaults (partner=cross=measured) give the auto-spectrum form
-    Var = 2 M^2 / nu_b, i.e. sigma = sqrt(2) M / sqrt(nu_b)."""
+    """Defaults (partner = cross = measured) give the auto form Var = 2 M^2 / nu_b."""
     edges = [(30, 64), (65, 99)]
     measured = jnp.array([1.2e-2, 3.4e-3])
     f_sky = 0.02
@@ -614,13 +568,10 @@ def test_knox_sigma_fsky_scaling():
 
 
 def test_knox_sigma_matches_blocks_auto_variance(signal_model, two_chan_instrument):
-    """For a measured spectrum equal to an auto-block M_ii, the helper's
-    variance matches the (i,i) diagonal of bandpower_covariance_blocks — i.e.
-    the model-free path is the same Knox formula as the SignalModel path."""
+    """Given M_00, sigma² matches the (0,0) diagonal of bandpower_covariance_blocks."""
     params = flatten_params(FIDUCIAL, signal_model.parameter_names)
     M = _build_M(signal_model, two_chan_instrument, params)
     blocks = bandpower_covariance_blocks(signal_model, two_chan_instrument, params)
-    # Auto-spectrum (0,0) is spec index 0; its per-bin variance is blocks[b,0,0].
     m_00 = M[0, 0, :]
     sigma = knox_sigma_from_measured_spectrum(
         m_00, signal_model._bin_edges, two_chan_instrument.f_sky
@@ -645,7 +596,7 @@ def test_mc_bandpower_covariance_shape_and_symmetry():
 
 
 def test_mc_bandpower_covariance_hartlap_scaling():
-    """hartlap=True scales the sample covariance by 1/h."""
+    """hartlap=True scales the sample covariance by 1/h, h = (n_sims-n_data-2)/(n_sims-1)."""
     rng = np.random.default_rng(1)
     n_sims, n_data = 50, 6
     bp = jnp.asarray(rng.standard_normal((n_sims, n_data)))
@@ -672,7 +623,6 @@ def test_mc_bandpower_covariance_hartlap_guard():
     bp = jnp.asarray(rng.standard_normal((7, 6)))  # n_sims=7, n_data=6 -> h<=0
     with pytest.raises(ValueError, match="Hartlap"):
         mc_bandpower_covariance(bp, hartlap=True)
-    # hartlap=False still works
     assert mc_bandpower_covariance(bp, hartlap=False).shape == (6, 6)
 
 

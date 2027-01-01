@@ -1,62 +1,28 @@
-"""
-optimize_mapbased.py -- Differentiable map-based sigma(r) for instrument design.
+"""Differentiable sigma(r) through map-based component separation on a cut sky.
 
-The map-based counterpart of :func:`augr.optimize.sigma_r_from_design`: sigma(r)
-as a differentiable function of the *noise design vector*, threaded through the
-cut-sky masked-Wiener Monte-Carlo component-separation forward
-(:func:`augr.spectrum_stages.mc_cutsky_cov_traced`) instead of the analytic Knox
-covariance. This is the gradient entry point for design optimization *through*
-map-based compsep.
+sigma(r) from the Monte-Carlo covariance of cleaned, masked maps
+(:func:`augr.spectrum_stages.mc_cutsky_cov_traced`), as a function of
 
-Two differentiable levers:
+- the noise design (:func:`sigma_r_from_noise_design`): per-band detector count, NET and
+  efficiency, and mission duration, through the white-noise power ``w_inv``;
+- the beam design (:func:`sigma_r_from_beam_design`): per-band FWHM and shape exponent.
 
-* The **noise** vector (:func:`sigma_r_from_noise_design`): per-band detector count
-  ``n_det``, NET ``net``, total efficiency ``eta_total``, and the scalar
-  ``mission_years`` -- everything that enters the white-noise power ``w_inv`` via
-  :func:`augr.instrument.white_noise_power_continuous`.
-* The **beam** design (:func:`sigma_r_from_beam_design`): per-band FWHM and the
-  generalized-Gaussian shape exponent ``p``, beamed onto the sky *in-trace* by
-  :func:`augr.spectrum_stages.mc_cutsky_cov_traced`. The cleaner's discrete
-  needlet-channel mask is handled by a jnp + ``stop_gradient`` mask (exact forward,
-  frozen jump), so the beams flow the gradient -- it is no longer on the analytic path.
+Chain: noise design -> ``w_inv`` -> ``mc_cutsky_cov_traced(...).covariance`` ->
+:func:`augr.optimize.sigma_r_from_external_cov`.
 
-The noise chain is:
-
-    n_det, net, eta_total, mission_years
-      -> w_inv  (white_noise_power_continuous, per band)          [this module]
-      -> mc_cutsky_cov_traced(w_inv, mc_ctx, cleaner).covariance  [spectrum_stages]
-      -> sigma_r_from_external_cov(cov, opt_ctx)                  [optimize]
-
-and the beam chain feeds ``beam_fwhm`` / ``beam_p`` into the same traced covariance.
-
-``f_sky`` is deliberately *not* a gradient knob here. The analysis sky fraction
-is set by the (fixed, non-differentiable) mask baked into ``mc_ctx``, so the
-``f_sky`` used to spread the integration time in ``w_inv`` is tied to
-``mc_ctx.f_sky`` for self-consistency and held static. Exposing it as a
-noise-only knob with the mode count fixed would be a footgun -- the gradient
-would always favor ``f_sky -> 0`` (deeper noise, no penalty for fewer modes). A
-genuine f_sky optimization needs a differentiable mask, deferred with the beam
-path.
+The gradient passes through a sample covariance and carries Monte-Carlo noise: measure
+its scatter against ``n_sims`` before taking a descent step. ``f_sky`` is static: the
+mask in ``mc_ctx`` fixes the mode count, so its gradient would see only the deeper noise
+and always favor ``f_sky -> 0``. To run on a GPU, select the jht transforms
+(``with augr.sht.sht_backend("jht"): ...``). See ``docs/optimization.md``.
 
 Usage:
-    import jax
-    from augr.config import cleaned_map_instrument
-    from augr.foregrounds import NullForegroundModel
-    from augr.optimize import make_optimization_context
-    from augr.optimize_mapbased import sigma_r_from_noise_design
-    from augr.spectrum_stages import make_cutsky_mc_context
-
-    mc_ctx = make_cutsky_mc_context(...)        # eager: sky ensemble + frozen filter
-    opt_ctx = make_optimization_context(        # the cleaned-map SignalModel
+    mc_ctx = make_cutsky_mc_context(...)
+    opt_ctx = make_optimization_context(
         cleaned_map_instrument(f_sky), NullForegroundModel(), cmb, fiducial, ...)
     grad_fn = jax.grad(sigma_r_from_noise_design, argnums=(0, 1, 2, 3))
     g = grad_fn(n_det, net, eta_total, mission_years,
                 mc_ctx=mc_ctx, opt_ctx=opt_ctx, cleaner=cleaner)
-
-    # Beam sensitivity: per-band d sigma(r)/d(FWHM, p) at fixed noise.
-    beam_grad = jax.grad(sigma_r_from_beam_design, argnums=(0, 1))
-    g_fwhm, g_p = beam_grad(beam_fwhm, beam_p,
-                            w_inv=w_inv, mc_ctx=mc_ctx, opt_ctx=opt_ctx, cleaner=cleaner)
 """
 
 from __future__ import annotations
@@ -78,20 +44,18 @@ def w_inv_from_noise_design(
 ) -> jnp.ndarray:
     """Per-band white-noise power ``w_inv`` [μK²·sr] from the noise design vector.
 
-    Vectorized form of :func:`augr.instrument.white_noise_power_continuous`:
-    ``n_det``, ``net``, ``eta_total`` are per-band (scalars broadcast against
-    each other); ``mission_years`` and ``f_sky`` are shared scalars. Fully
-    differentiable in every argument.
+    Vectorized :func:`augr.instrument.white_noise_power_continuous`; differentiable in
+    every argument.
 
     Args:
-        n_det:         Effective detector counts per band (float, continuous).
+        n_det:         Detector counts per band (continuous).
         net:           NET per detector [μK√s] per band.
         eta_total:     Total efficiency per band.
         mission_years: Mission duration [years].
         f_sky:         Sky fraction over which the integration time is spread.
 
     Returns:
-        ``w_inv`` array broadcast to the common shape of the per-band inputs.
+        ``w_inv``, broadcast to the common shape of the per-band inputs.
     """
     n_det, net, eta_total = jnp.broadcast_arrays(
         jnp.asarray(n_det), jnp.asarray(net), jnp.asarray(eta_total)
@@ -114,35 +78,22 @@ def sigma_r_from_noise_design(
 ) -> jnp.ndarray:
     """Differentiable map-based sigma(r) from the noise design vector.
 
-    Composes the noise vector into the per-band ``w_inv``, runs the differentiable
-    cut-sky masked-Wiener Monte-Carlo compsep forward
-    (:func:`augr.spectrum_stages.mc_cutsky_cov_traced`, ``jax.grad``-able in
-    ``w_inv`` under the fixed common random numbers in ``mc_ctx``), and feeds the
-    resulting sample covariance to
-    :func:`augr.optimize.sigma_r_from_external_cov`. The four positional
-    arguments are differentiable via ``jax.grad(..., argnums=(0, 1, 2, 3))``;
-    ``mc_ctx`` / ``opt_ctx`` / ``cleaner`` are static.
-
-    Because the gradient flows through a *sample* covariance, it carries
-    Monte-Carlo noise -- characterise grad std vs ``n_sims`` before trusting a
-    descent step (the plan's Phase 2 verification). Select the on-device jht SHT
-    backend (``with augr.sht.sht_backend("jht"): ...``) to run on a GPU.
+    The four positional arguments are differentiable; the rest are static. The common
+    random numbers are fixed by ``mc_ctx``.
 
     Args:
         n_det:         Detector counts per band, shape ``(n_bands,)`` (or scalar).
         net:           NET per detector [μK√s] per band, shape ``(n_bands,)``.
         eta_total:     Total efficiency per band, shape ``(n_bands,)``.
         mission_years: Mission duration [years] (scalar).
-        mc_ctx:        Eager cut-sky MC context (sky ensemble, frozen filter,
-                       mask, binning) from :func:`make_cutsky_mc_context`.
-        opt_ctx:       OptimizationContext built on the cleaned-map SignalModel
-                       (NullForegroundModel + residual template); supplies the
-                       structural Jacobian, priors, and ``r_idx``.
-        cleaner:       Differentiable Cleaner (NILC / cMILC, global).
-        f_sky:         Sky fraction used in ``w_inv``. Defaults to
-                       ``mc_ctx.f_sky`` (the analysis mask fraction) and is held
-                       static -- see the module docstring on why f_sky is not a
-                       gradient knob in the map path.
+        mc_ctx:        Cut-sky MC context from
+                       :func:`augr.spectrum_stages.make_cutsky_mc_context`.
+        opt_ctx:       OptimizationContext on the cleaned-map SignalModel; supplies the
+                       Jacobian, priors and ``r_idx``.
+        cleaner:       Differentiable Cleaner (NILC / cMILC).
+        f_sky:         Sky fraction the integration time covers in ``w_inv`` (default
+                       ``mc_ctx.f_sky``). A full-sky survey analysed on a mask takes 1.0.
+        remat, sim_batch: Passed to :func:`augr.spectrum_stages.mc_cutsky_cov_traced`.
 
     Returns:
         Scalar sigma(r).
@@ -180,34 +131,24 @@ def sigma_r_from_beam_design(
     remat: bool = True,
     sim_batch: int = 1,
 ) -> jnp.ndarray:
-    """Differentiable map-based sigma(r) from the per-band beam design (FWHM + shape ``p``).
+    """Differentiable map-based sigma(r) from the per-band beams, at fixed noise.
 
-    The beam counterpart of :func:`sigma_r_from_noise_design`: holds the noise ``w_inv``
-    fixed and varies the per-band beams through the cut-sky masked-Wiener Monte-Carlo
-    compsep forward (:func:`augr.spectrum_stages.mc_cutsky_cov_traced` beams the frozen
-    harmonic sky in-trace), then feeds the sample covariance to
-    :func:`augr.optimize.sigma_r_from_external_cov`. Differentiable via
-    ``jax.grad(sigma_r_from_beam_design, argnums=(0, 1))`` → ``(∂σ(r)/∂fwhm,
-    ∂σ(r)/∂p)`` per band.
-
-    The beam is the generalized Gaussian ``b_ℓ = exp(-(ℓ(ℓ+1)σ²/2)^p)`` (``p=1`` →
-    ordinary Gaussian); both knobs are optics-agnostic stand-ins for the (TBD) true beam
-    profile. The cleaner's discrete needlet-channel mask is jnp + ``stop_gradient``, so the
-    gradient is exact within a mask configuration and frozen across the (measure-zero)
-    channel enter/leave-a-band jumps. As with the noise gradient, the loss flows through a
-    *sample* covariance and carries Monte-Carlo noise — characterise grad std vs ``n_sims``
-    before trusting a descent step, and note a free FWHM has no cost penalty (this is a
-    *sensitivity* tool, not an unconstrained optimizer).
+    The beam is the generalized Gaussian ``b_ℓ = exp(-(ℓ(ℓ+1)σ²/2)^p)``; ``p = 1`` is a
+    Gaussian. ``beam_fwhm`` and ``beam_p`` are differentiable. The cleaner's choice of
+    channels per needlet band depends on the beams and is held under ``stop_gradient``, so
+    the gradient is exact between its jumps. The FWHM carries no cost here, so an
+    unconstrained descent shrinks it without limit; use this as a sensitivity.
 
     Args:
         beam_fwhm:  Per-band beam FWHM [arcmin], shape ``(n_bands,)`` (or scalar).
         beam_p:     Per-band beam shape exponent, shape ``(n_bands,)`` (or scalar).
-        w_inv:      Fixed per-band white-noise power [μK²·sr], shape ``(n_bands,)``.
-        mc_ctx:     Eager cut-sky MC context (unbeamed sky ensemble, frozen filter,
-                    mask, binning) from :func:`make_cutsky_mc_context`.
-        opt_ctx:    OptimizationContext on the cleaned-map SignalModel (beam-independent:
-                    the transfer-debiased bandpowers carry the beam, the Jacobian does not).
-        cleaner:    Differentiable Cleaner (NILC, global).
+        w_inv:      Per-band white-noise power [μK²·sr], shape ``(n_bands,)``.
+        mc_ctx:     Cut-sky MC context from
+                    :func:`augr.spectrum_stages.make_cutsky_mc_context`.
+        opt_ctx:    OptimizationContext on the cleaned-map SignalModel. It does not depend
+                    on the beams: the bandpowers are transfer-debiased.
+        cleaner:    Differentiable Cleaner (NILC).
+        remat, sim_batch: Passed to :func:`augr.spectrum_stages.mc_cutsky_cov_traced`.
 
     Returns:
         Scalar sigma(r).

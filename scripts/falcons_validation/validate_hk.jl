@@ -1,14 +1,21 @@
 #!/usr/bin/env julia
-# Run Falcons.jl at LiteBIRD-standard scan params and dump h_k maps for k=1,2,4
-# to data/falcons_validation/. Used to validate the augr closed-form crossing-
-# angle envelope (tier-2 spin formalism) before scaffolding augr/crosslinks.py.
+# Run Falcons.jl on the LiteBIRD scan (1 yr at 1 Hz, nside 128, ecliptic frame) and write the
+# spin coefficients h_k for k = 1, 2, 4 and the hit map to data/falcons_validation/, where
+# compare_yearavg.py, compare_hk_to_envelope.py and mc_truth.py read them.
 #
-# Conventions follow Takase 2024 / Falcons.jl:
-#   alpha = precession opening angle (anti-sun to spin axis)   [augr names this beta]
-#   beta  = spin opening angle (spin axis to boresight)         [augr names this alpha]
+# Angles follow Takase et al. 2024 and Falcons.jl, which swap the names used by augr:
+#   alpha = precession opening, anti-sun to spin axis (augr precession_angle_deg)
+#   beta  = spin opening, spin axis to boresight (augr spin_angle_deg)
 #
-# h_{n,m}(p) = <exp(-i(n*psi + m*phi))> averaged over hits in pixel p.
-# psi = crossing angle, phi = HWP angle (0 here, no HWP).
+# h_{n,m}(p) = <exp(-i (n psi + m phi))> over the hits in pixel p, with psi the crossing angle
+# and phi the HWP angle (0 here: no HWP).
+#
+# Outputs: h{k}_litebird_nside128.fits, hitmap_litebird_nside128.fits, metadata.txt.
+# Julia is separate from the pixi environment; see README.md.
+#
+# Usage, from scripts/falcons_validation/:
+#   julia --project=. -e 'using Pkg; Pkg.instantiate()'
+#   julia --project=. validate_hk.jl
 
 using Falcons
 using FITSIO
@@ -47,14 +54,12 @@ println("\nRunning scan + spin field accumulation (this will take a few minutes)
                                     spin_n   = SPIN_NS,
                                     spin_m   = SPIN_MS)
 
-# Where the data lives. Script is at scripts/falcons_validation/validate_hk.jl,
-# data goes to forecasting/data/falcons_validation/.
 const OUTDIR = normpath(joinpath(@__DIR__, "..", "..", "data", "falcons_validation"))
 mkpath(OUTDIR)
 println("\nWriting outputs to: $OUTDIR")
 
 function save_complex_map(path, h_complex)
-    # Two image HDUs: HDU[2] = real part, HDU[3] = imag part. (HDU[1] is empty primary.)
+    # Two image HDUs: real part, then imaginary part.
     f = FITS(path, "w")
     write(f, Float64.(real.(h_complex)))
     write(f, Float64.(imag.(h_complex)))
@@ -68,14 +73,14 @@ for (idx, n) in enumerate(SPIN_NS)
     println("  wrote $outpath  (npix=$(length(h_n)))")
 end
 
-# Hitmap: simple integer array, single image HDU.
+# Hit map: a single image HDU.
 hitpath = joinpath(OUTDIR, "hitmap_litebird_nside$(NSIDE).fits")
 fh = FITS(hitpath, "w")
 write(fh, Float64.(field.hitmap))
 close(fh)
 println("  wrote $hitpath")
 
-# Tiny metadata sidecar so Python knows the conventions used.
+# Scan parameters and conventions, for the record.
 meta_path = joinpath(OUTDIR, "metadata.txt")
 open(meta_path, "w") do io
     println(io, "# Falcons.jl h_k validation run")

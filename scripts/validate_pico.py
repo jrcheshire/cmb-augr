@@ -1,24 +1,19 @@
 #!/usr/bin/env python3
-"""
-Rigorous validation of augr Fisher forecasts against PICO (arXiv:1902.10541).
+"""Validate augr Fisher forecasts against PICO (Hanany et al. 2019, arXiv:1902.10541).
 
-Compares σ(r) from augr against PICO's published analytic forecast results,
-carefully matching assumptions and documenting every discrepancy.
+Builds the instrument from PICO's published map depths, runs a set of sigma(r) cases and
+compares them with the analytic forecast of Sec. 2.7.2-2.7.3 (method of Errard et al. 2016,
+JCAP 03, 052): f_sky = 0.6, BB at ell 2-300, r = 0, white noise, 73% (baseline) or 85% (CBE)
+delensing, and 8 foreground parameters per 15 deg x 15 deg patch, giving sigma(r) = 2e-5
+against a requirement of 1e-4.
 
-PICO analytic forecast method (Sec 2.7.2):
-  - Code: Errard et al. 2016, JCAP 03, 052
-  - f_sky = 0.6 (cleanest 60% of sky)
-  - ℓ = 2–300 (BB power spectrum)
-  - r = 0 fiducial
-  - Strictly white noise, Gaussian parameter likelihoods
-  - Parametric ML FG: 8 params per 15°×15° patch
-    (6 amplitudes for Q,U × {CMB, dust, sync} + 2 spectral indices)
-  - Delensing: 73% baseline, 85% CBE
-  - Result: σ(r) = 2×10⁻⁵ (Sec 2.7.3, described as "optimistic")
-  - Requirement: σ(r) = 1×10⁻⁴ for 5σ detection of r = 5×10⁻⁴
+Prints the assumptions, results, consistency checks and a multi-patch comparison, writes
+plots and ``validation.log`` to plots/pico_validation/, and exits with status 1 if a case or a
+check fails. Runs 4 worker processes.
 
 Usage:
-    pixi run python scripts/validate_pico.py [--no-plots]
+    pixi run python scripts/validate_pico.py
+    pixi run python scripts/validate_pico.py --no-plots
 """
 
 from __future__ import annotations
@@ -51,11 +46,11 @@ from augr.sky_patches import SkyModel, SkyPatch
 from augr.spectra import CMBSpectra
 
 # =========================================================================
-# Section 1: Reference data from arXiv:1902.10541
+# Reference data from arXiv:1902.10541
 # =========================================================================
 
-# Table 3.2 — All 21 PICO bands. Baseline polarization map depths (μK-arcmin)
-# and beam FWHM. 5yr full-sky survey, 90% detector yield, 95% survey eff.
+# Table 3.2, 21 bands: baseline polarization map depths (μK-arcmin) and beam FWHM. 5-year
+# full-sky survey, 90% detector yield, 95% survey efficiency.
 PICO_BASELINE_DEPTHS = [
     # (freq_GHz, depth_uKarcmin, fwhm_arcmin)
     ( 21.0,   23.9, 38.4),
@@ -81,8 +76,8 @@ PICO_BASELINE_DEPTHS = [
     (799.0, 1050.0,  1.1),
 ]
 
-# Table 1.2 / Table 3.2 CBE column — Current Best Estimate depths.
-# CBE has >40% margin over baseline (Sec 3.2.4).
+# Current Best Estimate (CBE) depths, Tables 1.2 and 3.2; more than 40% margin over the
+# baseline (Sec. 3.2.4).
 PICO_CBE_DEPTHS = [
     ( 21.0,  16.9, 38.4),
     ( 25.0,  13.0, 32.0),
@@ -115,7 +110,7 @@ PICO_COMBINED_DEPTH_CBE = 0.61        # Table 1.1, all 21 bands
 
 EFF_UNITY = ScalarEfficiency(1.0, 1.0, 1.0, 1.0, 1.0)
 
-# Assumption comparison table (PICO paper section → our approach)
+# Assumptions: (aspect, PICO, augr, match)
 ASSUMPTIONS = [
     ("f_sky",            "0.6 (Sec 2.7.2)",           "0.6",                "YES"),
     ("ℓ range",          "2–300 (Table 1.3 SO1)",     "2–300",              "YES"),
@@ -147,14 +142,14 @@ KNOWN_DISCREPANCIES = [
 
 
 # =========================================================================
-# Section 2: Instrument builders
+# Instrument builders
 # =========================================================================
 
 def make_pico_from_depths(bands=PICO_BASELINE_DEPTHS, f_sky=PICO_FSKY):
-    """Build PICO instrument from published map depths.
+    """PICO instrument from (freq [GHz], polarization depth [uK arcmin], FWHM [arcmin]) bands.
 
-    Each channel is parameterised as N_det=1 with a synthetic NET chosen so
-    that white_noise_power(ch, 1yr, f_sky) reproduces the published depth.
+    Each channel has one detector over 1 year, with the NET for which ``white_noise_power``
+    reproduces the depth.
     """
     scale = np.sqrt(float(SECONDS_PER_YEAR) / (4 * np.pi * f_sky)) / np.sqrt(2)
     channels = []
@@ -169,9 +164,9 @@ def make_pico_from_depths(bands=PICO_BASELINE_DEPTHS, f_sky=PICO_FSKY):
 
 
 def compute_combined_depth(inst, f_sky):
-    """Compute inverse-variance-weighted combined polarization map depth.
+    """Inverse-variance-weighted polarization depth over all channels.
 
-    Returns (combined_uKarcmin, per_channel_depths).
+    Returns (combined [uK arcmin], [(freq, depth), ...]).
     """
     per_channel = []
     total_w = 0.0
@@ -185,11 +180,12 @@ def compute_combined_depth(inst, f_sky):
 
 
 # =========================================================================
-# Section 3: Test configurations
+# Test configurations
 # =========================================================================
 
 @dataclass
 class Case:
+    """One forecast configuration, with an optional target for sigma(r)."""
     name: str
     depth_set: str = "baseline"     # "baseline" or "cbe"
     A_lens: float = 0.27
@@ -207,7 +203,7 @@ class Case:
 
 
 CASES = [
-    # --- Raw sensitivity (no FG marginalization) ---
+    # --- No foreground marginalization ---
     Case("raw_no_delens", A_lens=1.0, marginalize_fg=False,
          description="Noise-only floor, no delensing"),
     Case("raw_73pct", A_lens=0.27, marginalize_fg=False,
@@ -215,7 +211,7 @@ CASES = [
     Case("raw_85pct_cbe", depth_set="cbe", A_lens=0.15, marginalize_fg=False,
          description="Noise-only CBE, 85% delensing"),
 
-    # --- FG-marginalized, Gaussian model (main comparison) ---
+    # --- Gaussian foregrounds, marginalized (main comparison) ---
     Case("gauss_no_delens", A_lens=1.0,
          description="Gaussian FG, no delensing"),
     Case("gauss_73pct", A_lens=0.27,
@@ -230,7 +226,7 @@ CASES = [
     Case("gauss_73pct_noReion", A_lens=0.27, ell_min=20,
          description="Gaussian FG, 73% delens, ℓ≥20 (no reion. bump)"),
 
-    # --- FG-marginalized, Moment Expansion (stress test) ---
+    # --- Moment expansion, marginalized ---
     Case("moment_73pct", A_lens=0.27, fg_model="moment",
          description="Moment FG (17 params), 73% delens"),
     Case("moment_85pct_cbe", depth_set="cbe", A_lens=0.15, fg_model="moment",
@@ -245,6 +241,7 @@ CASES = [
 
 @dataclass
 class Result:
+    """sigma(r) of one Case and its comparison with the target."""
     case: Case
     sigma_r: float
     combined_depth: float
@@ -254,27 +251,19 @@ class Result:
 
 
 # =========================================================================
-# Section 4: Multi-patch comparison (PICO per-patch FG model)
+# Multi-patch comparison (PICO fits foregrounds per patch)
 # =========================================================================
 
 def pico_sky_model(n_patches: int = 6) -> SkyModel:
-    """Create a sky model approximating PICO's f_sky=0.6 divided into patches.
+    """Sky model of ``n_patches`` equal patches covering f_sky = 0.6, with uniform noise.
 
-    PICO uses ~110 independent 15°×15° patches over 60% of the sky.
-    We approximate this with n_patches of equal f_sky, with dust amplitude
-    scaling from clean (high galactic latitude) to dusty (lower latitude).
-    Uniform noise weighting (no scan strategy weighting for this comparison).
-
-    Dust/sync scales are log-spaced and then renormalized so that the
-    area-weighted mean equals 1.0, matching the single-patch fiducial.
-    This ensures a fair comparison: all models describe the same
-    average sky, just with different spatial resolution.
+    Dust and synchrotron amplitudes are log-spaced from clean to dusty and normalized to an
+    area-weighted mean of 1, so every ``n_patches`` has the average sky of the single-patch
+    fiducial. PICO uses ~110 independent 15 deg x 15 deg patches.
     """
     f_per = PICO_FSKY / n_patches
 
-    # Log-spaced raw scales, then normalize so area-weighted mean = 1.0.
-    # Dynamic range ~0.3× to ~3× is typical for f_sky=0.6 on the real sky
-    # (cleanest high-lat regions to moderate-lat galactic plane margin).
+    # Dynamic ranges of 0.3-3 (dust) and 0.5-2 (synchrotron) before normalization.
     dust_raw = np.logspace(np.log10(0.3), np.log10(3.0), n_patches)
     dust_scales = (dust_raw / dust_raw.mean()).tolist()
 
@@ -298,7 +287,7 @@ def pico_sky_model(n_patches: int = 6) -> SkyModel:
 def run_multipatch(n_patches: int = 6, A_lens: float = 0.27,
                    fg_model_type: str = "gaussian",
                    bands=None) -> float:
-    """Run multi-patch Fisher forecast, return σ(r)."""
+    """sigma(r) from a multi-patch Fisher forecast."""
     if bands is None:
         bands = PICO_BASELINE_DEPTHS
     inst = make_pico_from_depths(bands, PICO_FSKY)
@@ -328,23 +317,21 @@ def run_multipatch(n_patches: int = 6, A_lens: float = 0.27,
 
 
 def _multipatch_worker(args):
-    """Worker for parallelized multi-patch runs."""
+    """Pool worker: ``run_multipatch`` on an argument tuple."""
     n_patches, A_lens, fg_type = args
     return run_multipatch(n_patches, A_lens, fg_type)
 
 
 # =========================================================================
-# Section 5: Runner
+# Runner
 # =========================================================================
 
 def run_single(case: Case) -> Result:
-    """Run a single validation case and return the result."""
-    # Select depth set
+    """Run one Case."""
     bands = PICO_BASELINE_DEPTHS if case.depth_set == "baseline" else PICO_CBE_DEPTHS
     inst = make_pico_from_depths(bands, PICO_FSKY)
     combined, _ = compute_combined_depth(inst, PICO_FSKY)
 
-    # Select foreground model and fiducial
     if case.fg_model == "moment":
         fg_model = MomentExpansionModel()
         fid = dict(FIDUCIAL_MOMENT)
@@ -353,18 +340,15 @@ def run_single(case: Case) -> Result:
         fid = dict(FIDUCIAL_BK15)
     fid["A_lens"] = case.A_lens
 
-    # Set up priors and fixed params
     if case.marginalize_fg:
         fixed = ["T_dust", "Delta_dust"]
         priors = {"beta_dust": 0.11, "beta_sync": 0.3}
     else:
-        # Fix all FG params at their fiducial values (do NOT zero them —
-        # changing the fiducial changes the covariance and makes the
-        # comparison unfair). Also fix A_lens.
+        # Fix the foregrounds at their fiducial values, not at zero: the covariance
+        # depends on the fiducial. A_lens is fixed too.
         fixed = [*list(fg_model.parameter_names), "A_lens"]
         priors = {}
 
-    # Build signal model
     cmb = CMBSpectra()
     signal = SignalModel(
         inst, fg_model, cmb,
@@ -372,11 +356,9 @@ def run_single(case: Case) -> Result:
         delta_ell=case.delta_ell, ell_per_bin_below=case.ell_per_bin_below,
     )
 
-    # Run Fisher
     ff = FisherForecast(signal, inst, fid, priors=priors, fixed_params=fixed)
     sigma_r = ff.sigma("r")
 
-    # Check against target
     passed = None
     ratio = None
     notes = ""
@@ -400,7 +382,7 @@ def run_single(case: Case) -> Result:
 
 
 def run_consistency_checks(results: list[Result]) -> list[tuple[str, bool, str]]:
-    """Post-hoc checks on relationships between results."""
+    """Checks on the ordering of results: (description, passed, detail) tuples."""
     checks = []
 
     def get(name):
@@ -425,14 +407,12 @@ def run_consistency_checks(results: list[Result]) -> list[tuple[str, bool, str]]
         checks.append(("CBE ≤ baseline [73% Gaussian]", ok,
                         f"{g_73_cbe.sigma_r:.2e} ≤ {g_73.sigma_r:.2e}"))
 
-    # Raw sensitivity ≤ FG-marginalized (at same A_lens, same fiducial).
-    # Note: the "raw" cases use A_dust~0 and fix A_lens, which changes
-    # the covariance — so this is NOT a fair apples-to-apples comparison.
-    # We flag it as informational, not a strict pass/fail.
+    # Fixing parameters cannot increase sigma(r): same fiducial, with the foregrounds and
+    # A_lens fixed in the "raw" case.
     raw_73 = get("raw_73pct")
     if raw_73 and g_73:
         ok = raw_73.sigma_r <= g_73.sigma_r
-        checks.append(("Raw ≤ FG-marg [73%] (diff. fiducial!)", ok,
+        checks.append(("Raw ≤ FG-marg [73%]", ok,
                         f"{raw_73.sigma_r:.2e} vs {g_73.sigma_r:.2e}"))
 
     # Moment ≥ Gaussian (more FG params = worse)
@@ -454,11 +434,11 @@ def run_consistency_checks(results: list[Result]) -> list[tuple[str, bool, str]]
 
 
 # =========================================================================
-# Section 5: Visualization
+# Plots
 # =========================================================================
 
 def make_plots(results: list[Result], outdir: str):
-    """Generate all validation plots."""
+    """Write all plots to ``outdir`` as PDF and PNG."""
     import matplotlib
     matplotlib.use("Agg")
 
@@ -472,27 +452,21 @@ def make_plots(results: list[Result], outdir: str):
                         dpi=200, bbox_inches="tight")
         plt.close(fig)
 
-    # ---- Plot 1: σ(r) comparison bar chart ----
     plot_sigma_r_comparison(results, savefig)
 
-    # ---- Plot 2: Noise spectrum ----
     plot_noise_spectrum(savefig)
 
-    # ---- Plot 3: Delensing sweep ----
     plot_delensing_sweep(savefig)
 
-    # ---- Plot 4: Reionization bump ----
     plot_reionization_bump(savefig)
 
-    # ---- Plot 5: Assumption comparison table ----
     plot_assumption_table(savefig)
 
 
 def plot_sigma_r_comparison(results: list[Result], savefig):
-    """Bar chart of σ(r) across configurations."""
+    """Bar chart of sigma(r) across configurations."""
     import matplotlib.pyplot as plt
 
-    # Group results for the bar chart
     groups = {
         "Raw\n(no FG)": ["raw_no_delens", "raw_73pct", "raw_85pct_cbe"],
         "Gaussian\nFG": ["gauss_no_delens", "gauss_73pct", "gauss_85pct",
@@ -505,8 +479,8 @@ def plot_sigma_r_comparison(results: list[Result], savefig):
     fig, ax = plt.subplots(figsize=(12, 6))
 
     colors = {
-        0.0: "#2196F3",   # no delens - blue (A_lens=1.0 mapped below)
-        1.0: "#2196F3",   # no delens
+        0.0: "#2196F3",   # no delensing
+        1.0: "#2196F3",   # no delensing
         0.27: "#4CAF50",  # 73%
         0.15: "#FF9800",  # 85%
     }
@@ -539,7 +513,7 @@ def plot_sigma_r_comparison(results: list[Result], savefig):
             xticklabels.append(lbl)
             x_pos += 1
         group_ends.append(x_pos - 1)
-        x_pos += 1.5  # wider gap between groups
+        x_pos += 1.5
 
     ax.set_yscale("log")
     ax.set_xticks(xticks)
@@ -578,7 +552,7 @@ def plot_sigma_r_comparison(results: list[Result], savefig):
 
 
 def plot_noise_spectrum(savefig):
-    """Per-channel noise N_ℓ curves with PICO depth markers."""
+    """Per-channel and combined N_ell with the published combined depth."""
     import matplotlib.cm as mcm
     import matplotlib.colors as mcolors
     import matplotlib.pyplot as plt
@@ -591,14 +565,14 @@ def plot_noise_spectrum(savefig):
 
     freqs = [b[0] for b in PICO_BASELINE_DEPTHS]
     norm = mcolors.Normalize(min(freqs), max(freqs))
-    cmap = mcm.get_cmap("viridis")
+    cmap = plt.get_cmap("viridis")
 
-    # Plot N_ℓ (C_ℓ convention, no ℓ(ℓ+1)/2π scaling) so white noise is flat.
+    # N_ℓ without the ℓ(ℓ+1)/2π factor, so white noise is flat.
     for ch in inst.channels:
         nl = noise_nl(ch, ells, inst.mission_duration_years, PICO_FSKY)
         color = cmap(norm(ch.nu_ghz))
         ax1.semilogy(ells, np.array(nl), color=color, alpha=0.7, linewidth=1.0)
-        # Mark white-noise level (flat line for N_ℓ)
+        # White-noise level
         w_inv = float(white_noise_power(ch, inst.mission_duration_years, PICO_FSKY))
         ax1.axhline(w_inv, color=color, alpha=0.3, linewidth=0.5, linestyle=":")
 
@@ -617,7 +591,7 @@ def plot_noise_spectrum(savefig):
     nl_combined = 1.0 / nl_combined
     ax2.semilogy(ells, nl_combined, "k-", linewidth=1.5)
 
-    # Mark combined depth (white-noise level = depth² in C_ℓ units)
+    # Combined depth as a white-noise level: depth² in C_ℓ units
     combined, _ = compute_combined_depth(inst, PICO_FSKY)
     combined_cl = (combined * float(ARCMIN_TO_RAD))**2
     ax2.axhline(combined_cl, color="red", linestyle="--", linewidth=2.0,
@@ -627,7 +601,6 @@ def plot_noise_spectrum(savefig):
     ax2.set_xlabel(r"Multipole $\ell$", fontsize=11)
     ax2.legend(fontsize=9)
     ax2.set_xlim(2, 300)
-    # Set y-limits to show the combined depth line clearly
     ax2.set_ylim(combined_cl * 0.5, np.max(nl_combined) * 2)
 
     fig.tight_layout()
@@ -635,7 +608,7 @@ def plot_noise_spectrum(savefig):
 
 
 def _delens_worker(args):
-    """Worker for parallelized delensing sweep."""
+    """Pool worker: sigma(r) for (A_lens, marginalize_fg, fg_type)."""
     A_l, marg_fg, fg_type = args
     if fg_type == "moment":
         fg_model = MomentExpansionModel()
@@ -660,7 +633,7 @@ def _delens_worker(args):
 
 
 def plot_delensing_sweep(savefig):
-    """σ(r) vs delensing fraction for multiple FG models."""
+    """sigma(r) against delensing fraction for three foreground treatments."""
     import matplotlib.pyplot as plt
 
     delens_fracs = np.array([0.0, 0.2, 0.4, 0.5, 0.6, 0.73, 0.80, 0.85, 0.90, 0.95])
@@ -672,7 +645,6 @@ def plot_delensing_sweep(savefig):
         ("Moment FG", True, "moment", "#E91E63", "-"),
     ]
 
-    # Build all jobs
     all_jobs = []
     job_map = {}  # (config_idx, A_idx) -> position in all_jobs
     for ci, (_label, marg_fg, fg_type, _color, _ls) in enumerate(configs):
@@ -691,7 +663,6 @@ def plot_delensing_sweep(savefig):
         ax.semilogy(delens_fracs * 100, sigmas, color=color, linestyle=ls,
                      linewidth=2, label=label, marker="o", markersize=4)
 
-    # Mark PICO values
     ax.axvline(73, color="gray", linestyle=":", alpha=0.7)
     ax.axvline(85, color="gray", linestyle=":", alpha=0.7)
     ax.text(73, ax.get_ylim()[1] * 0.7, "Baseline\n73%", ha="center",
@@ -699,7 +670,6 @@ def plot_delensing_sweep(savefig):
     ax.text(85, ax.get_ylim()[1] * 0.7, "CBE\n85%", ha="center",
             fontsize=9, color="gray")
 
-    # PICO published result
     ax.plot(73, PICO_SIGMA_R, "r*", markersize=15, zorder=5,
             label=f"PICO published: σ(r)={PICO_SIGMA_R:.0e}")
 
@@ -716,12 +686,10 @@ def plot_delensing_sweep(savefig):
 
 
 def plot_reionization_bump(savefig):
-    """Impact of including low-ℓ modes (reionization bump).
+    """Contribution of low multipoles to sigma(r).
 
-    Left panel: σ(r) at ℓ_min=2 vs ℓ_min=20 (just two key numbers).
-    Right panel: per-bin Fisher information F_b(r) showing where the
-    constraining power actually lives — computed from a single run with
-    fixed binning, avoiding the ℓ_min-sweep bin-boundary artifacts.
+    Left: marginalized sigma(r) as bins are added from high to low ell. Right: share of each
+    bin in 1/sigma(r)^2, from differences of the cumulative values.
     """
     import matplotlib.pyplot as plt
 
@@ -736,7 +704,6 @@ def plot_reionization_bump(savefig):
     fixed = ["T_dust", "Delta_dust"]
     priors = {"beta_dust": 0.11, "beta_sync": 0.3}
 
-    # Full run with ℓ_min=2 (our standard binning)
     signal = SignalModel(inst, fg_model, cmb,
                          ell_min=2, ell_max=300, delta_ell=30,
                          ell_per_bin_below=10)
@@ -744,7 +711,7 @@ def plot_reionization_bump(savefig):
                              fixed_params=fixed)
     sigma_2 = ff_full.sigma("r")
 
-    # Run with ℓ_min=20 (recombination only, uniform Δℓ=30 bins)
+    # ℓ_min = 20: recombination bump only
     signal_20 = SignalModel(inst, fg_model, cmb,
                             ell_min=20, ell_max=300, delta_ell=30,
                             ell_per_bin_below=20)
@@ -756,9 +723,7 @@ def plot_reionization_bump(savefig):
     print(f"    reion bump: ℓ≥2 σ(r)={sigma_2:.2e}, "
           f"ℓ≥20 σ(r)={sigma_20:.2e} ({ratio:.1f}×)")
 
-    # --- Per-bin Fisher information on r ---
-    # Extract per-bin F_b matrices from the ℓ_min=2 run, then compute
-    # the marginal Fisher info on r from cumulative sum of F_b.
+    # --- Marginalized σ(r) from the cumulative sum of the per-bin Fisher matrices ---
     all_names = list(signal.parameter_names)
     free_names = [n for n in all_names if n not in fixed]
     free_idx = jnp.array([all_names.index(n) for n in free_names])
@@ -772,19 +737,15 @@ def plot_reionization_bump(savefig):
     n_bins = signal.n_bins
     J_blocks = J.reshape(n_spec, n_bins, -1).transpose(1, 0, 2)
 
-    # Cumulative Fisher: add bins from high-ℓ down to low-ℓ, inverting
-    # at each step to get marginalized σ(r). This correctly accounts
-    # for parameter degeneracies at each cumulation step.
     bin_centers = np.array(signal.bin_centers)
     F_cumul = jnp.zeros((len(free_names), len(free_names)))
 
-    # Add prior contributions
     for name, sigma_prior in priors.items():
         if name in free_names:
             idx = free_names.index(name)
             F_cumul = F_cumul.at[idx, idx].add(1.0 / sigma_prior**2)
 
-    # Accumulate from highest ℓ-bin down
+    # From the highest ℓ bin down, inverting at each step to marginalize.
     cumul_sigmas = np.zeros(n_bins)
     for b in range(n_bins - 1, -1, -1):
         cov_b = cov_blocks[b]
@@ -799,8 +760,7 @@ def plot_reionization_bump(savefig):
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 5))
 
-    # Left: cumulative σ(r) as bins are added from high-ℓ downward.
-    # Zoom to ℓ < 60 where the action is (high-ℓ bins just flatten out).
+    # Left: cumulative σ(r), zoomed to ℓ < 60.
     mask = np.array(bin_centers) < 60
     ax1.semilogy(np.array(bin_centers)[mask], cumul_sigmas[mask],
                  "k-", linewidth=2, marker="o", markersize=4)
@@ -816,14 +776,12 @@ def plot_reionization_bump(savefig):
                   f"(Gaussian FG, 73% delensing, 21 bands)", fontsize=11)
     ax1.legend(fontsize=9)
 
-    # Right: fractional Fisher information by bin (log scale).
-    # F_total(r) = 1/σ²(r) from full run; per-bin fraction from
-    # difference in cumulative 1/σ².
+    # Right: share of each bin in 1/σ²(r).
     fisher_cumul = 1.0 / cumul_sigmas**2
     fisher_per_bin = np.diff(fisher_cumul[::-1])[::-1]
     fisher_per_bin = np.append(fisher_per_bin, fisher_cumul[-1])
     fisher_frac = fisher_per_bin / fisher_cumul[0] * 100
-    # Clamp tiny/negative values for log scale
+    # Floor for the log scale
     fisher_frac = np.maximum(fisher_frac, 1e-3)
 
     bin_widths = np.diff(np.append(bin_centers, bin_centers[-1] + 30))
@@ -834,7 +792,6 @@ def plot_reionization_bump(savefig):
     ax2.set_xlabel(r"$\ell_{\rm bin}$", fontsize=12)
     ax2.set_ylabel("% of total Fisher info on r", fontsize=12)
     ax2.set_title("Per-bin constraining power", fontsize=11)
-    # Label the reionization bins
     reion_pct = sum(f for c, f in zip(bin_centers, fisher_frac, strict=False) if c < 20)
     ax2.text(0.95, 0.95, f"ℓ < 20: {reion_pct:.0f}% of info",
              transform=ax2.transAxes, ha="right", va="top",
@@ -845,7 +802,7 @@ def plot_reionization_bump(savefig):
 
 
 def plot_assumption_table(savefig):
-    """Visual summary of assumption comparison for slides."""
+    """Table of the assumptions of PICO and augr."""
     import matplotlib.pyplot as plt
 
     fig, ax = plt.subplots(figsize=(12, 5))
@@ -874,7 +831,6 @@ def plot_assumption_table(savefig):
     table.set_fontsize(9)
     table.scale(1.0, 1.5)
 
-    # Bold header
     for key, cell in table.get_celld().items():
         if key[0] == 0:
             cell.set_text_props(fontweight="bold")
@@ -886,7 +842,7 @@ def plot_assumption_table(savefig):
 
 
 # =========================================================================
-# Section 6: Reporting and main
+# Reporting and main
 # =========================================================================
 
 def print_header():
@@ -962,9 +918,7 @@ class _Tee:
     """Write to both a file and the original stream."""
     def __init__(self, stream, path):
         self._stream = stream
-        # The file is closed via .close() at script exit; the stream-
-        # redirection lifetime spans the whole script so a `with` block
-        # isn't applicable here.
+        # Closed by close() at the end of the script.
         self._file = open(path, "w")  # noqa: SIM115
     def write(self, data):
         self._stream.write(data)
@@ -982,7 +936,6 @@ def main():
                         help="Skip plot generation")
     args = parser.parse_args()
 
-    # Save text output alongside plots
     log_dir = os.path.normpath(os.path.join(
         os.path.dirname(__file__), "..", "plots", "pico_validation"))
     os.makedirs(log_dir, exist_ok=True)
@@ -993,7 +946,6 @@ def main():
     print_header()
     print_assumptions()
 
-    # Verify combined depths
     print("\nDEPTH VERIFICATION")
     print("-" * 72)
     for label, bands, pico_ref in [
@@ -1007,7 +959,6 @@ def main():
     print("  Note: small residual difference from rounding in published tables.")
     print("-" * 72)
 
-    # Run all cases (parallelized with spawn context for JAX compatibility)
     N_WORKERS = min(4, len(CASES))
     print(f"\nRUNNING FORECASTS ({len(CASES)} cases on {N_WORKERS} workers)")
     print("-" * 72)
@@ -1019,14 +970,11 @@ def main():
         print(f"  {r.case.name:<28s} σ(r) = {r.sigma_r:.2e}")
     print(f"  Total: {dt:.1f}s")
 
-    # Print results
     print_results(results)
 
-    # Consistency checks
     checks = run_consistency_checks(results)
     print_consistency(checks)
 
-    # Multi-patch comparison: global vs per-patch FG
     print("\nMULTI-PATCH COMPARISON (global vs per-patch FG)")
     print("-" * 72)
     print("  PICO uses ~110 independent 15° patches with per-patch amplitudes.")
@@ -1043,7 +991,6 @@ def main():
         mp_results = pool.map(_multipatch_worker, mp_jobs)
     dt = time.time() - t0
 
-    # Find single-patch results for comparison
     g_73 = next((r for r in results if r.case.name == "gauss_73pct"), None)
     m_73 = next((r for r in results if r.case.name == "moment_73pct"), None)
 
@@ -1070,10 +1017,8 @@ def main():
     print(f"  ({dt:.1f}s)")
     print("-" * 72)
 
-    # Discrepancies
     print_discrepancies()
 
-    # Plots
     if not args.no_plots:
         plot_dir = os.path.join(os.path.dirname(__file__), "..", "plots",
                                 "pico_validation")
@@ -1083,7 +1028,6 @@ def main():
         make_plots(results, plot_dir)
         print("  Done.")
 
-    # Summary
     n_targeted = sum(1 for r in results if r.passed is not None)
     n_passed = sum(1 for r in results if r.passed is True)
     n_failed = sum(1 for r in results if r.passed is False)
@@ -1096,7 +1040,6 @@ def main():
     print(f"         {n_checks_passed}/{n_checks} consistency checks PASSED")
     print("=" * 72)
 
-    # Restore stdout and close log
     sys.stdout = tee._stream
     tee.close()
     print(f"\nLog saved to {log_path}")

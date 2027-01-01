@@ -1,11 +1,8 @@
-"""Gate for augr.noise_sims.correlated_noise_maps: 1/f spectral recovery, CRN, AD.
+"""Tests of augr.noise_sims.correlated_noise_maps, N_ell = w_inv * (1 + (ell_knee/ell)^alpha).
 
-The correlated draw adds a 1/f tilt N_ell = w_inv * (1 + (ell_knee/ell)^alpha) to the
-anisotropic noise, drawn in harmonic space. These tests pin: (a) the angular power
-spectrum is recovered (white limit and 1/f shape) in the uniform-hits case where the
-construction is exact; (b) the sqrt(w_inv) common-random-number scaling; (c)
-differentiability in w_inv and in ell_knee; (d) per-band independence. The SHT needs
-ducc0 (the [compsep] extra), so the whole file skips without it.
+Spectrum recovery (with uniform hits, where the construction is exact), sqrt(w_inv)
+common-random-number scaling, gradients in w_inv and ell_knee, and per-band independence.
+The module needs ducc0 (the [compsep] extra).
 """
 
 from __future__ import annotations
@@ -75,12 +72,11 @@ def _band_ratio(cl_mc: np.ndarray, target: np.ndarray, lo: int, hi: int) -> floa
 
 def test_one_over_f_factor_white_and_guards() -> None:
     ells = jnp.arange(LMAX + 1, dtype=float)
-    # knee=0 -> pure white (factor 0 everywhere)
     f0 = np.asarray(one_over_f_factor(ells, jnp.array(0.0), jnp.array(1.0)))
     np.testing.assert_array_equal(f0, 0.0)
     # knee>0: (knee/ell)^alpha, with ell=0 guarded to 0
     f = np.asarray(one_over_f_factor(ells, jnp.array(80.0), jnp.array(2.0)))
-    assert f[0] == 0.0  # ell=0 guard
+    assert f[0] == 0.0
     np.testing.assert_allclose(f[10], (80.0 / 10.0) ** 2, rtol=1e-12)
     np.testing.assert_allclose(f[80], 1.0, rtol=1e-12)
 
@@ -89,21 +85,20 @@ def test_one_over_f_factor_white_and_guards() -> None:
 
 
 def test_correlated_recovers_white_spectrum() -> None:
-    """knee=0 reproduces a flat N_ell = w_inv angular spectrum (the white limit)."""
+    """knee=0 gives a flat N_ell = w_inv to 5%."""
     cl = _mc_cl(_uniform_hits(), W_INV, 0.0, 1.0, n_real=40)
     target = _target_nl(W_INV, 0.0, 1.0)
     np.testing.assert_allclose(_band_ratio(cl, target, 10, 110), 1.0, rtol=0.05)
 
 
 def test_correlated_recovers_1f_shape() -> None:
-    """knee>0 recovers the 1/f shape at low ell AND the white floor at high ell."""
+    """knee>0 recovers the target N_ell at low ell (8%) and at high ell (6%)."""
     knee, alpha = 80.0, 2.0
     cl = _mc_cl(_uniform_hits(), W_INV, knee, alpha, n_real=40)
     target = _target_nl(W_INV, knee, alpha)
-    # low-ell band is strongly 1/f-tilted (N_ell ~ 65 w_inv at ell=10); high-ell ~ white
+    # N_ell = 65 w_inv at ell=10 and 2 w_inv at ell=80.
     np.testing.assert_allclose(_band_ratio(cl, target, 5, 20), 1.0, rtol=0.08)
     np.testing.assert_allclose(_band_ratio(cl, target, 80, 120), 1.0, rtol=0.06)
-    # sanity: the low-ell power really is well above the white floor
     assert cl[8] > 10.0 * W_INV
 
 
@@ -186,7 +181,6 @@ def test_correlated_per_band_knees() -> None:
     assert m.shape == (2, NPIX)
     cl0 = hp.alm2cl(hp.map2alm(m[0], lmax=LMAX, iter=3), lmax=LMAX)
     cl1 = hp.alm2cl(hp.map2alm(m[1], lmax=LMAX, iter=3), lmax=LMAX)
-    # Band 1 has far more low-ell power than band 0 (white); high-ell comparable.
     assert cl1[6] > 20.0 * cl0[6]
     # Independent realizations (split keys), not rescaled copies.
     assert abs(np.corrcoef(m[0], m[1])[0, 1]) < 0.1

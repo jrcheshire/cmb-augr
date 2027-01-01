@@ -1,30 +1,15 @@
-"""
-config.py — Fiducial parameters, priors, and instrument presets.
+"""config.py — Fiducial parameters, priors, and instrument presets.
 
 Fiducial foreground parameters match the BK15 maximum-likelihood values
 (Buza 2019 thesis, Sec. 6.3.2; BICEP2/Keck Array 2018, arXiv:1810.05216).
 
-Two flavors of instrument preset live in the package, and it's worth
-knowing which is which:
-
-  - **Published-numbers presets** (this module): hand-coded ``Channel``
-    tables drawn directly from each experiment's published sensitivity
-    figures. ``pico_like``, ``litebird_like``, ``so_like``,
-    ``cmbs4_like``, and ``cleaned_map_instrument`` reproduce specific
-    public forecasts and have no physics-derived counterpart.
-    ``simple_probe`` is a small hand-tuned demo / smoke-test fixture.
-
-  - **Physics-derived designs** (``augr.telescope``): aperture, f/#,
-    focal plane geometry → ``TelescopeDesign`` →
-    ``to_instrument()`` derives NETs from ``photon_noise_net`` and
-    detector counts from feedhorn packing. ``probe_design`` /
-    ``flagship_design`` (and their ``_idealized`` variants) are the
-    starting points for design-study work where you want to vary
-    optics rather than channel-level numbers.
+The presets here are ``Channel`` tables taken from published sensitivities,
+plus the ``simple_probe`` test fixture and the ``cleaned_map_instrument``
+placeholder. To derive NETs and detector counts from optics, use
+``augr.telescope`` (``probe_design``, ``flagship_design``, ``to_instrument``).
 
 References:
-    PICO: Hanany et al. 2019, arXiv:1902.10541 (50-page mission study
-          report; the 10-page whitepaper version is arXiv:1908.07495)
+    PICO: Hanany et al. 2019, arXiv:1902.10541 (mission study report)
     LiteBIRD: LiteBIRD Collaboration 2023, PTEP 2023, 042F01;
           arXiv:2202.02773
     Planck 2015 polarization: Planck Collaboration 2016, A&A 594, A10;
@@ -52,10 +37,8 @@ from augr.instrument import (
 # Foreground fiducial parameters
 # ---------------------------------------------------------------------------
 
-# flatten_params only reads keys that appear in SignalModel.parameter_names,
-# so A_res here is a harmless convenience for the post-CompSep workflow --
-# it is consumed only when a ResidualTemplateForegroundModel is in use, and
-# silently ignored otherwise. Delensed mode similarly ignores A_lens.
+# Entries absent from SignalModel.parameter_names are ignored: A_res without a
+# ResidualTemplateForegroundModel, A_lens in delensed mode.
 FIDUCIAL_BK15: dict[str, float] = {
     "r":           0.0,    # tensor-to-scalar ratio (target: r = 0)
     "A_lens":      1.0,    # lensing amplitude (1 = no delensing)
@@ -80,7 +63,7 @@ DEFAULT_PRIORS: dict[str, float] = {
     "beta_sync":  0.3,    # WMAP/Planck synchrotron index uncertainty
 }
 
-# Parameters commonly held fixed (not varied in Fisher matrix)
+# Parameters held fixed by default (removed from the Fisher matrix)
 DEFAULT_FIXED: list[str] = ["T_dust"]
 
 
@@ -88,19 +71,13 @@ DEFAULT_FIXED: list[str] = ["T_dust"]
 # Galactic optical-loading normalizations (photon-noise NET)
 # ---------------------------------------------------------------------------
 #
-# Absolute TOTAL-INTENSITY (Stokes-I) Galactic brightness feeding the
-# per-band ``extra_loading`` term in ``augr.telescope.photon_noise_net``.
-# Distinct from (and ~10-20x larger than) the polarized ``A_dust`` / ``A_sync``
-# amplitudes above, which set the C_ell foreground model.
+# Total-intensity (Stokes I) Galactic brightness for the ``extra_loading`` term of
+# ``augr.telescope.photon_noise_net``. Separate from the polarized ``A_dust`` /
+# ``A_sync`` above, which set the C_ell foreground model and are ~10-20x smaller.
 #
-# Region-mean over the Planck HFI GAL070 mask (f_sky = 0.7005, matching the
-# probe-study fiducial), from peer-reviewed Planck component-separation
-# products (the loading uses component-separated dust, not the CIB-contaminated
-# raw 353 GHz map):
-#   - dust: Planck GNILC dust model (Opacity / Temperature / Spectral-Index),
-#     the product PySM d10/d11/d12 are built on. NU_REF = 353 GHz.
-#   - sync: Planck 2015 Commander synchrotron amplitude I_ML [uK_RJ],
-#     NU_REF = 408 MHz, extrapolated with the FIDUCIAL_BK15 RJ index beta_sync.
+# Means over the Planck HFI GAL070 mask (f_sky = 0.7005):
+#   - dust: Planck GNILC dust model (opacity, temperature, spectral index)
+#   - sync: Planck 2015 Commander synchrotron amplitude at 408 MHz [uK_RJ]
 # Regenerate with scripts/calibrate_galactic_loading.py.
 GALACTIC_LOADING: dict[str, float] = {
     "tau_353":         3.6314e-06,  # GNILC Opacity, GAL070 mean
@@ -113,11 +90,10 @@ GALACTIC_LOADING: dict[str, float] = {
 
 
 def galactic_extra_loading():
-    """Build the default Galactic dust+sync ``extra_loading`` callable.
+    """Galactic dust + synchrotron ``extra_loading`` built from ``GALACTIC_LOADING``.
 
-    Convenience wrapper over ``augr.loading.make_galactic_extra_loading`` with
-    the calibrated ``GALACTIC_LOADING`` region-means. Returns a jnp-traceable
-    ``n_extra(nu_hz) -> occupation`` to attach to ``BandSpec.extra_loading``.
+    Returns a jnp-traceable ``n_extra(nu_hz) -> occupation`` for
+    ``BandSpec.extra_loading``.
     """
     from augr.loading import make_galactic_extra_loading
 
@@ -128,23 +104,13 @@ def galactic_extra_loading():
 # Post-component-separation priors
 # ---------------------------------------------------------------------------
 #
-# Used with a ResidualTemplateForegroundModel for forecasts that consume the
-# output of an external component-separation pipeline (NILC/GNILC via BROOM,
-# etc.). Keep separate from DEFAULT_PRIORS because A_res is only a meaningful
-# parameter when a residual template is in use -- otherwise it's silently
-# ignored and just adds noise to the prior dict for vanilla forecasts.
-#
-# Compose with the multifrequency priors when running a post-CompSep forecast
-# that still uses a parametric FG model (residual contamination on top of a
-# multi-frequency cleaning step, via
-# CompositeForegroundModel([GaussianForegroundModel(), ResidualTemplateForegroundModel(...)])):
-#
-#     priors = {**DEFAULT_PRIORS, **DEFAULT_PRIORS_POST_COMPSEP}
+# For use with a ResidualTemplateForegroundModel. With a parametric foreground
+# model underneath, merge: {**DEFAULT_PRIORS, **DEFAULT_PRIORS_POST_COMPSEP}.
 
 DEFAULT_PRIORS_POST_COMPSEP: dict[str, float] = {
     "A_res":      0.3,    # residual-template amplitude, conservative Gaussian.
                           # Carones 2025 (arXiv:2510.20785) uses a flat prior;
-                          # drop A_res from the dict to reproduce Carones.
+                          # drop A_res to reproduce it.
 }
 
 
@@ -177,24 +143,11 @@ DEFAULT_FIXED_MOMENT: list[str] = ["T_dust"]
 # ---------------------------------------------------------------------------
 
 def simple_probe() -> Instrument:
-    """Hand-tuned 6-band space probe; demo / smoke-test fixture.
+    """Small 6-band space instrument for demos and tests.
 
-    Covers the foreground minimum (150 GHz) plus two dust and two sync
-    channels and one cross-check band, with NETs / beams / detector
-    counts loosely PICO-like at reduced channel count. Used throughout
-    ``tests/`` and the introductory cells of ``notebooks/quickstart.ipynb``
-    as a small, fast Instrument that doesn't depend on any optics calc.
-
-    Despite the name, this is *not* a physics-derived probe-class design.
-    For that, build an Instrument from a ``TelescopeDesign``::
-
-        from augr.telescope import probe_design, to_instrument
-        inst = to_instrument(probe_design())
-
-    which goes through ``photon_noise_net`` and feedhorn packing. The two
-    paths are not interchangeable: ``simple_probe`` is a fixture with
-    fixed numbers, ``probe_design`` is a starting point for design-study
-    work where you want to vary aperture, f/#, focal plane size, etc.
+    Fixed, loosely PICO-like NETs, beams, and detector counts at 30-500 GHz;
+    5-year mission, f_sky = 0.7. For a physics-derived design use
+    ``to_instrument(probe_design())`` from ``augr.telescope``.
     """
     eff = L2_EFFICIENCY
     channels = (
@@ -214,37 +167,24 @@ _PICO_REFERENCE_APERTURE_M = 1.4
 def pico_like(aperture_m: float = _PICO_REFERENCE_APERTURE_M) -> Instrument:
     """PICO-like probe-class instrument (arXiv:1902.10541, Table 3.2).
 
-    21 frequency bands from 21 to 799 GHz, 12,996 TES bolometers at 0.1 K,
-    5-year L2 mission. Targets σ(r) ≈ 5×10⁻⁴ at 5σ.
+    21 bands from 21 to 799 GHz, 12,996 TES bolometers, 5-year L2 mission,
+    f_sky = 0.7. Reproduces PICO's published CBE polarization map depths per
+    band to ≤4% and in the inverse-variance aggregate (0.605 vs 0.612
+    µK·arcmin).
 
-    Reproduces PICO's published CBE polarization map depths (Table 1.2 /
-    3.2): per band to ≤4 % and the inverse-variance aggregate 0.605 vs
-    0.612 µK·arcmin (gated by ``tests/test_config.py``). Each channel is
-    anchored on the table's CBE *array* NET — the quantity that sets the
-    published depth — spread over its ``N_bolo`` with PICO's own efficiency
-    accounting (:data:`augr.instrument.PICO_EFFICIENCY`: 90 % operability ×
-    95 % survey efficiency; the 25 and 30 GHz bands lose a further 4 h/day to
-    Ka-band telecom). The table's per-bolometer NET column is kept for
-    reference but is NOT what ``net_per_detector`` carries: at 186–321 and
-    555–799 GHz ``bolo_NET / sqrt(0.9 N_bolo)`` is 1.2–1.4× worse than the
-    array NET printed beside it (the report counts multichroic pixels
-    differently in the two columns), and the array NET is the one that
-    combines to the published 0.61 µK·arcmin. cmb-augr #49 records the
-    previous hand-transcribed table, which was 1.8× too deep in aggregate.
+    ``net_per_detector`` is set so that each band gives the table's CBE
+    *array* NET under ``PICO_EFFICIENCY`` (90% operability × 95% survey
+    efficiency; 25 and 30 GHz lose a further 4 h/day to Ka-band telecom).
+    The table's per-bolometer NETs are not used: at 186-321 and 555-799 GHz
+    they imply array NETs 1.2-1.4× worse than the printed ones, which are
+    what combine to the published depth.
 
     Args:
-        aperture_m: Primary mirror diameter [m]. Default 1.4 m
-            (PICO baseline; preserves published beams). For other
-            apertures, beams scale as 1.4/D (FWHM ∝ λ/D); NET and
-            n_det are held fixed -- defensible at PICO-style
-            T_tel = 4.5 K + η_opt = 0.5 where NET is CMB-photon-
-            noise-dominated and largely aperture-independent. Used
-            by the BROOM-driven aperture sweep to isolate the
-            "does aperture give the low-ν channels enough resolution
-            to clean at r-relevant scales" axis.
+        aperture_m: Primary mirror diameter [m]. Beams scale as 1.4/D from
+            the published values; NET and detector counts are held fixed.
     """
     beam_scale = _PICO_REFERENCE_APERTURE_M / aperture_m
-    # arXiv:1902.10541 Table 3.2, transcribed verbatim (checked 2026-08-27):
+    # arXiv:1902.10541 Table 3.2:
     # (nu_c [GHz], FWHM [arcmin], CBE bolo NET [uK_CMB sqrt(s)], N_bolo,
     #  CBE array NET [uK_CMB sqrt(s)]).  N_bolo = tiles x pixels/tile x 2 pols.
     _bands = [
@@ -270,13 +210,13 @@ def pico_like(aperture_m: float = _PICO_REFERENCE_APERTURE_M) -> Instrument:
         (666.0,  1.3,  2210.0,  400,  89.0),
         (799.0,  1.1, 10400.0,  360, 526.0),
     ]
-    telecom_duty = 20.0 / 24.0  # 25 & 30 GHz excluded during 4 h/day Ka-band telecom
+    telecom_duty = 20.0 / 24.0
     channels = []
     for nu, fwhm, _bolo_net, n_bolo, array_net in _bands:
         eff = PICO_EFFICIENCY
         if nu in (25.0, 30.0):
             eff = replace(eff, observing_efficiency=eff.observing_efficiency * telecom_duty)
-        # effective per-bolometer NET such that array NET = NET / sqrt(yield * N_bolo)
+        # per-bolometer NET such that array NET = NET / sqrt(yield * N_bolo)
         net = array_net * math.sqrt(PICO_EFFICIENCY.detector_yield * n_bolo)
         channels.append(
             Channel(nu_ghz=nu, n_detectors=n_bolo, net_per_detector=net,
@@ -289,25 +229,18 @@ def litebird_like() -> Instrument:
     """LiteBIRD PTEP baseline (LiteBIRD Collaboration 2023, PTEP 2023,
     042F01; arXiv:2202.02773).
 
-    15 frequency bands from 40 to 402 GHz across three telescopes
-    (LFT 40-140 GHz, MFT 100-195 GHz, HFT 195-402 GHz); 4508 detectors
-    total; 3-year L2 mission; f_sky = 0.7.
+    15 bands from 40 to 402 GHz across three telescopes (LFT 40-140 GHz,
+    MFT 100-195 GHz, HFT 195-402 GHz); 4508 detectors; 3-year L2 mission;
+    f_sky = 0.7.
 
-    The PTEP paper lists each frequency as one or two sub-arrays
-    (LFT+MFT or MFT+HFT at shared frequencies; LFT mixed pixel sizes
-    at 68/78/89). We expose each sub-array as its own augr Channel
-    (22 total) so that augr's Fisher machinery handles the MV
-    combination per ℓ via the cross-frequency covariance, preserving
-    each sub-array's distinct FWHM rather than collapsing to a single
-    effective beam. Per-sub-array NET_det and FWHM come verbatim from
-    the PTEP channel-specification table; detector counts sum to 4508
-    across all 22 entries.
+    Bands observed by two sub-arrays (LFT+MFT, MFT+HFT, or two LFT pixel
+    sizes) appear as two Channels at the same frequency, 22 in total, so
+    each keeps its own beam and the Fisher matrix combines them optimally
+    per ℓ. NETs and FWHMs are the PTEP channel-specification table values.
 
-    Efficiency factors track PTEP Eq. 32: detector_yield=0.80,
-    observing_efficiency=0.85 (duty cycle), data_cut_fraction=0.95
-    (margin), cosmic_ray_deadtime=0.95, polarization_efficiency=0.90
-    (augr models finite HWP efficiency; PTEP Eq. 32 assumes 1.0 and
-    folds HWP losses into NET_det).
+    Efficiencies follow PTEP Eq. 32 (the 0.95 margin is
+    ``data_cut_fraction``), except ``polarization_efficiency`` = 0.90, where
+    Eq. 32 assumes 1.0 and folds HWP losses into NET_det.
     """
     eff = ScalarEfficiency(
         detector_yield=0.80,
@@ -317,9 +250,6 @@ def litebird_like() -> Instrument:
         polarization_efficiency=0.90,
     )
     # (nu_ghz, n_det, NET_det [μK√s], FWHM [arcmin])
-    # Values verbatim from the LiteBIRD PTEP channel-specification
-    # table (LiteBIRD Collaboration 2023; arXiv:2202.02773); bands 4-9
-    # and 11 are split into their contributing sub-arrays.
     _bands = [
         # --- LFT only, single-pixel bands ---
         ( 40.0,   48, 114.63, 70.5),   # LFT
@@ -361,28 +291,19 @@ def litebird_like() -> Instrument:
 def cleaned_map_instrument(f_sky: float,
                            mission_years: float = 3.0,
                            nu_ghz: float = 150.0) -> Instrument:
-    """Single-channel placeholder Instrument for post-CompSep forecasts.
+    """Single-channel placeholder Instrument for post-component-separation use.
 
-    Represents the cleaned CMB map produced by an external component-
-    separation pipeline (e.g. NILC). The Channel's frequency, NET, detector
-    count, and beam are all dummy values: in post-CompSep mode the actual
-    noise is expected to be passed via FisherForecast(external_noise_bb=...),
-    and the CMB / residual-template contributions to the Fisher are
-    evaluated on the SignalModel's internal ell grid without needing per-
-    channel SEDs (NullForegroundModel takes care of that).
-
-    The only field that meaningfully enters the Fisher is f_sky, which sets
-    the Knox mode count nu_b = (2 ell + 1) * delta_ell * f_sky. For a GAL60
-    validation run pass f_sky=0.6; for full-sky pass 1.0.
+    Represents a cleaned CMB map (e.g. NILC output). Only ``f_sky`` enters
+    the Fisher matrix, through the Knox mode count (2ℓ+1) Δℓ f_sky. NET,
+    detector count, and beam are dummies: pass the real beam-deconvolved
+    noise as ``FisherForecast(external_noise_bb=...)``, which is required
+    because ``requires_external_noise`` is set. Pair with
+    ``NullForegroundModel`` or ``ResidualTemplateForegroundModel``.
 
     Args:
-        f_sky:         Effective sky fraction (Knox mode weighting).
-        mission_years: Nominal mission duration; dummy but must be > 0.
-        nu_ghz:        Dummy band centre; any positive value is fine.
-
-    Returns:
-        Instrument with a single Channel carrying placeholder noise
-        parameters. Use with FisherForecast(external_noise_bb=...).
+        f_sky:         Effective sky fraction.
+        mission_years: Dummy; must be > 0.
+        nu_ghz:        Dummy band centre; any positive value.
     """
     dummy_channel = Channel(
         nu_ghz=nu_ghz,
@@ -403,26 +324,25 @@ def so_like() -> Instrument:
     """SO LAT-like ground-based wide survey (SO Collaboration 2019,
     JCAP 02, 056; arXiv:1808.07445, baseline).
 
-    6 frequency bands from 27–280 GHz, ~21k TES bolometers, 5-year survey
-    over f_sky=0.4. NET values are tuned to reproduce the SO baseline map
-    depths: 71/36/8/10/22/54 μK-arcmin at 27/39/93/145/225/280 GHz.
+    6 bands from 27-280 GHz, ~21k TES bolometers, 5-year survey, f_sky = 0.4.
+    NETs are tuned to the baseline LAT depths of Table 1, which are for
+    temperature: 71/36/8/10/22/54 μK-arcmin at 27/39/93/145/225/280 GHz, to 2%.
+    Polarization depths are √2 higher. This is the large telescope's wide
+    survey, not the small telescopes' deep one that targets r.
 
-    Notes:
-        - 1/f atmospheric noise is NOT included (set knee_ell > 0 for detailed
-          modeling).  Forecasts are therefore optimistic at ℓ ≲ 30.
-        - Effective ground ℓ_min is ~30 after common-mode filtering.
-        - No frequency coverage above 280 GHz (atmosphere opaque).
+    Atmospheric 1/f noise is not included (``knee_ell`` = 0), so forecasts
+    are optimistic at ℓ ≲ 30; use ``ell_min`` ≈ 30.
     """
     eff = GROUND_EFFICIENCY
     # (nu_ghz, n_det, NET [μK√s], FWHM [arcmin])
-    # FWHM scaled as 1.4' × (145/ν) for a ~6 m aperture (SO LAT).
+    # FWHM from Table 1.
     _bands = [
-        ( 27.0,   36,  190.0, 7.4),
-        ( 39.0,   36,   95.0, 5.1),
-        ( 93.0, 7600,  305.0, 2.2),
-        (145.0, 9800,  433.0, 1.4),
-        (225.0, 2500,  481.0, 0.9),
-        (280.0, 1000,  747.0, 0.7),
+        ( 27.0,   36,  269.0, 7.4),
+        ( 39.0,   36,  134.0, 5.1),
+        ( 93.0, 7600,  431.0, 2.2),
+        (145.0, 9800,  612.0, 1.4),
+        (225.0, 2500,  680.0, 1.0),
+        (280.0, 1000, 1056.0, 0.9),
     ]
     channels = tuple(
         Channel(nu_ghz=nu, n_detectors=nd, net_per_detector=net,
@@ -436,15 +356,13 @@ def cmbs4_like() -> Instrument:
     """CMB-S4-like ground-based wide survey (Abazajian et al. 2022,
     arXiv:2203.08024).
 
-    7 frequency bands from 30–270 GHz, ~343k TES bolometers, 7-year survey
-    over f_sky=0.4. NET values reproduce approximate CMB-S4 wide-survey target
-    depths: ~50/30/3.5/3.0/1.7/5.0/10 μK-arcmin at 30/40/85/95/150/220/270 GHz.
+    7 bands from 30-270 GHz, ~343k TES bolometers, 7-year survey,
+    f_sky = 0.4. NETs are tuned so the polarization depths from
+    ``white_noise_power`` are ~50/30/3.5/3.0/1.7/5.0/10 μK-arcmin at
+    30/40/85/95/150/220/270 GHz. The deep delensing patch is not modelled.
 
-    Notes:
-        - 1/f atmospheric noise NOT included; effective ℓ_min ≈ 30 from ground.
-        - No frequency coverage above 270 GHz.
-        - Deep delensing patch (f_sky~0.03, ~0.5 μK-arcmin at 150 GHz) not
-          modelled here; this is the wide-survey configuration only.
+    Atmospheric 1/f noise is not included (``knee_ell`` = 0), so forecasts
+    are optimistic at ℓ ≲ 30; use ``ell_min`` ≈ 30.
     """
     eff = GROUND_EFFICIENCY
     # (nu_ghz, n_det, NET [μK√s], FWHM [arcmin])

@@ -1,9 +1,7 @@
-"""Gate for the public geometry-agnostic GNILC core (augr.gnilc, no [compsep] extra).
+"""Tests of the GNILC core (``gnilc_fg_estimator``, ``aic_dimension``, ``matsqrt_pair``).
 
-The core — ``gnilc_fg_estimator`` / ``aic_dimension`` / ``matsqrt_pair`` — consumes only
-channel-space covariance matrices, so unlike test_gnilc.py this file is NOT gated on
-ducc0: it locks that other-geometry consumers (flat-sky patch pipelines) can import and
-drive the core without the SHT stack installed.
+The core takes only channel-space covariance matrices and must import without the SHT
+stack, so this file does not skip when ducc0 is missing.
 """
 
 from __future__ import annotations
@@ -62,10 +60,8 @@ def test_aic_dimension_counts_super_unity_eigenvalues() -> None:
 
 
 def test_aic_dimension_ignores_sub_unity_eigenvalues() -> None:
-    """λ < 1 = nuisance over-modeled in that direction (e.g. a regularization floor
-    against a rank-deficient noiseless total): no foreground content — must not be
-    penalized into the subspace via −ln λ (pre-clamp this saturated m = n and W
-    degenerated to the identity)."""
+    """λ < 1 (e.g. a regularization floor against a rank-deficient total) carries no
+    foreground and is not counted, although −ln λ is large there."""
     lam_desc = jnp.asarray([50.0, 20.0, 1.0, 1e-8, 1e-12])
     assert int(aic_dimension(lam_desc)) == 2
 

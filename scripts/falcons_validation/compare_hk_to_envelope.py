@@ -1,26 +1,25 @@
 #!/usr/bin/env python
-"""Compare Falcons.jl h_k maps to the augr closed-form envelope prediction.
+"""Compare Falcons.jl h_k maps with the single-cycle envelope approximation.
 
-Agent's derivation (single-precession-cycle envelope, fast-spin-rate asymptotic):
+The envelope holds the spin axis at a fixed colatitude beta from the ecliptic pole:
+
     cos(A) = (cos beta - cos(theta_ecl) cos(alpha)) / (sin(theta_ecl) sin(alpha))
-    h_k(theta) = cos[k (A - pi/2)]   on the observed band [|beta - alpha|, beta + alpha]
+    h_k(theta) = cos[k (A - pi/2)]   on the band [|beta - alpha|, beta + alpha]
 
-with agent (= Wallis / augr l2_hit_map) naming:
-    alpha_agent = boresight-to-spin opening   = Falcons-beta
-    beta_agent  = anti-sun-to-spin opening    = Falcons-alpha
+with alpha the spin axis to boresight opening (Falcons beta) and beta the anti-sun to spin
+axis opening (Falcons alpha), the Wallis et al. 2017 naming also used by augr.hit_maps. It
+leaves out the average over precession and orbit, so it does not meet the threshold; the
+year-averaged form of compare_yearavg.py and augr.crosslinks does, away from the poles.
 
-Falcons convention (verified against Falcons.jl source: scanfields.jl, line 48):
-    h(n, m, psi, phi) = exp(-i * (n*psi + m*phi))   (Takase / e^{-ik psi})
+Falcons.jl defines h(n, m, psi, phi) = exp(-i (n psi + m phi)). The test is
+max ||h_k_Falcons| - |h_k_envelope|| < 0.02 over observed pixels more than 1 deg inside the
+band, for k = 1, 2, 4. Exits with status 1 if it fails.
 
-The envelope is purely real; year-averaging makes the two scan-circle
-crossings at a given colatitude complex conjugates that sum to a cosine.
-We therefore expect:
-    Re(h_k_Falcons) ≈ cos[k(A - pi/2)]
-    Im(h_k_Falcons) ≈ 0
+Reads h{k}_litebird_nside128.fits and hitmap_litebird_nside128.fits from validate_hk.jl and
+writes compare_h{k}.png, all in data/falcons_validation/. No options.
 
-Pass criterion (frozen pre-run): max-abs(|h_k_Falcons| - |h_k_pred|) < 0.02
-across the observed sky for k ∈ {1,2,4}, ignoring pixels within 1° of the
-band edges (where the envelope discontinuity lives).
+Usage:
+    pixi run python scripts/falcons_validation/compare_hk_to_envelope.py
 """
 from __future__ import annotations
 
@@ -40,38 +39,36 @@ from astropy.io import fits
 
 NSIDE = 128
 
-# Falcons LiteBIRD config (must match validate_hk.jl)
+# Falcons.jl LiteBIRD configuration; must match validate_hk.jl
 ALPHA_FALCONS_DEG = 45.0  # precession opening (anti-sun to spin axis)
 BETA_FALCONS_DEG = 50.0   # spin opening (spin axis to boresight)
 
-# Agent / augr naming swap
+# The same angles in Wallis / augr naming
 ALPHA_AGENT_RAD = np.radians(BETA_FALCONS_DEG)
 BETA_AGENT_RAD = np.radians(ALPHA_FALCONS_DEG)
 
-# Observed band [|beta - alpha|, beta + alpha] in agent-naming
+# Band covered by the envelope
 THETA_LO = abs(BETA_AGENT_RAD - ALPHA_AGENT_RAD)
 THETA_HI = BETA_AGENT_RAD + ALPHA_AGENT_RAD
 
-# Edge buffer for pass-criterion mask (1°)
+# Pixels this close to the band edges are excluded from the test
 EDGE_BUFFER_RAD = np.radians(1.0)
 
-# Pass threshold (frozen)
+# Maximum allowed amplitude error
 PASS_THRESHOLD = 0.02
 
 DATADIR = Path(__file__).parent.parent.parent / "data" / "falcons_validation"
-PLOTDIR = DATADIR  # same dir; gitignored
+PLOTDIR = DATADIR
 
 
 def load_hk(path: Path) -> np.ndarray:
+    """Complex h_k map from a FITS file with the real and imaginary parts in two HDUs."""
     with fits.open(path) as hdul:
         return hdul[0].data + 1j * hdul[1].data
 
 
 def envelope_h_k(theta_ecl: np.ndarray, k: int) -> np.ndarray:
-    """Closed-form envelope prediction.
-
-    Returns NaN outside the observed band [|beta - alpha|, beta + alpha].
-    """
+    """Single-cycle envelope at colatitudes ``theta_ecl`` [rad]; NaN outside the band."""
     cos_a = (np.cos(BETA_AGENT_RAD) - np.cos(theta_ecl) * np.cos(ALPHA_AGENT_RAD)) / (
         np.sin(theta_ecl) * np.sin(ALPHA_AGENT_RAD)
     )
@@ -83,7 +80,7 @@ def envelope_h_k(theta_ecl: np.ndarray, k: int) -> np.ndarray:
 
 
 def report_stats(label: str, falcons: np.ndarray, pred: np.ndarray, mask: np.ndarray) -> dict:
-    """Return + print summary stats for a single k."""
+    """Print and return the error statistics for one k."""
     diff_abs = np.abs(np.abs(falcons[mask]) - np.abs(pred[mask]))
     diff_signed_real = (falcons[mask].real - pred[mask].real)  # pred is real
     imag_residual = falcons[mask].imag
@@ -112,10 +109,11 @@ def report_stats(label: str, falcons: np.ndarray, pred: np.ndarray, mask: np.nda
 
 def plot_panels(theta_ecl: np.ndarray, falcons: np.ndarray, pred: np.ndarray, mask: np.ndarray,
                 k: int, outpath: Path) -> None:
+    """Plot h_k against colatitude, and maps of Falcons, envelope and difference."""
     fig = plt.figure(figsize=(14, 9), constrained_layout=True)
     gs = fig.add_gridspec(2, 3)
 
-    # --- top row: 1D collapse over the FULL theta range (not just the formula band)
+    # --- top row: average in colatitude bins over the full sky
     ax_1d = fig.add_subplot(gs[0, :])
     nbins = 90
     edges = np.linspace(0, np.pi, nbins + 1)
@@ -154,7 +152,7 @@ def plot_panels(theta_ecl: np.ndarray, falcons: np.ndarray, pred: np.ndarray, ma
     ax_1d.legend(loc="upper right", fontsize=9)
     ax_1d.grid(alpha=0.3)
 
-    # --- bottom row: full-sky maps with sensible scales
+    # --- bottom row: maps
     abs_falcons_max = float(np.nanpercentile(np.abs(falcons.real), 99))
     float(np.nanpercentile(np.abs(falcons.imag), 99))
 
@@ -170,7 +168,7 @@ def plot_panels(theta_ecl: np.ndarray, falcons: np.ndarray, pred: np.ndarray, ma
                 title="closed-form prediction (NaN = grey, formula band only)",
                 unit="", cbar=True, notext=True)
 
-    # Diff only where prediction is defined; show actual signed error.
+    # Signed error where the envelope is defined
     diff = falcons.real - pred
     diff_for_plot = np.where(np.isfinite(diff), diff, hp.UNSEEN)
     diff_max = float(np.nanpercentile(np.abs(diff), 99))
@@ -194,7 +192,7 @@ def main() -> int:
     hits = fits.getdata(str(hits_path))
     theta_ecl, _ = hp.pix2ang(NSIDE, np.arange(len(hits)))
 
-    # Pass-criterion mask: observed pixels, away from band edges
+    # Observed pixels away from the band edges
     in_band = (theta_ecl >= THETA_LO + EDGE_BUFFER_RAD) & (theta_ecl <= THETA_HI - EDGE_BUFFER_RAD)
     mask = (hits > 0) & in_band
     print(f"Observed pixels:               {(hits > 0).sum()} / {len(hits)}")

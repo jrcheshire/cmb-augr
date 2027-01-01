@@ -1,26 +1,20 @@
 #!/usr/bin/env python
-"""Year-averaged closed form for h_k(theta_ecl), compared against Falcons.jl.
+"""Compare the year-averaged closed form of h_k(theta_ecl) with Falcons.jl.
 
-Geometry: ecliptic frame, anti-sun rotates around ecliptic, spin axis precesses
-around anti-sun at opening alpha_F, boresight at angle beta_F from spin axis.
+The anti-sun moves along the ecliptic, the spin axis precesses around it at opening
+alpha_F, and the boresight is at beta_F from the spin axis (Falcons.jl naming). Averaged
+over a year the map is symmetric about the ecliptic pole, and :func:`yearavg_h_k` gives h_k
+at colatitude theta_ecl as an integral over the spin-axis colatitude theta_S. This is an
+independent scipy implementation of the formula in augr.crosslinks; see
+derivation_and_lit_search.md.
 
-Year-averaging makes the map azimuthally symmetric around the ecliptic pole
-(verified empirically). The remaining 1-D dependence on theta_ecl is:
+Averages the Falcons.jl maps in 90 colatitude bins and tests max |h_Falcons - h_closed| < 0.02
+for k = 1, 2, 4 at the LiteBIRD scan; exits with status 1 if it fails. Reads
+h{k}_litebird_nside128.fits and hitmap_litebird_nside128.fits from validate_hk.jl and writes
+compare_yearavg_1D.png, all in data/falcons_validation/. No options.
 
-    h_k(theta_ecl) = <cos[k (A(theta_S, theta_ecl) - pi/2)]>
-                     averaged over theta_S with weight w(theta_S, theta_ecl)
-
-where:
-    cos A    = (cos theta_S - cos theta_ecl cos beta_F) / (sin theta_ecl sin beta_F)
-    w        = sin theta_S / sqrt(D_alpha * D_beta)
-    D_alpha  = sin^2 alpha_F - cos^2 theta_S    (precession time-density Jacobian)
-    D_beta   = (sin theta_S sin beta_F)^2 - (cos theta_ecl - cos theta_S cos beta_F)^2
-                                              (spin-circle to colatitude theta_ecl Jacobian)
-
-Support: D_alpha > 0  AND  D_beta > 0  AND  spherical-triangle inequalities.
-
-The single-precession-cycle envelope (agent's original) is the alpha_F -> 0
-limit, where theta_S collapses to pi/2 and the integral is trivial.
+Usage:
+    pixi run python scripts/falcons_validation/compare_yearavg.py
 """
 from __future__ import annotations
 
@@ -45,26 +39,21 @@ DATADIR = Path(__file__).parent.parent.parent / "data" / "falcons_validation"
 
 
 def yearavg_h_k(theta_ecl: float, k: int) -> complex:
-    """Year-averaged h_k(theta_ecl) via 1-D adaptive quadrature over theta_S.
+    """Year-averaged h_k at colatitude theta_ecl [rad], by adaptive quadrature over theta_S.
 
-    Closed form:
-        h_k = (i)^k * <cos(kA)>_w
-    where A is the spherical-triangle vertex angle at the boresight,
-        cos A = (cos theta_S - cos theta_ecl cos beta_F) / (sin theta_ecl sin beta_F)
-    and the weight is the joint precession-x-spin Jacobian:
-        w(theta_S) = sin theta_S / sqrt(D_alpha * D_beta)
-        D_alpha    = sin^2(alpha_F) - cos^2(theta_S)        [precession Jacobian]
-        D_beta     = (sin theta_S sin beta_F)^2
-                     - (cos theta_ecl - cos theta_S cos beta_F)^2
-                                                            [spin-circle to colat Jacobian]
+        h_k      = i^k <cos(k A)>_w
+        cos A    = (cos theta_S - cos theta_ecl cos beta_F) / (sin theta_ecl sin beta_F)
+        w        = sin theta_S / sqrt(D_alpha D_beta)
+        D_alpha  = sin^2(alpha_F) - cos^2(theta_S)                    [precession density]
+        D_beta   = (sin theta_S sin beta_F)^2
+                   - (cos theta_ecl - cos theta_S cos beta_F)^2       [spin-circle density]
 
-    Both D_alpha and D_beta vanish linearly at the support endpoints, giving
-    1/sqrt(boundary distance) integrable singularities. scipy.quad handles
-    these correctly; trapezoid does not (by ~10% in worst cases) -- verified
-    against direct (phi_p, phi_s) Monte Carlo on T^2.
+    A is the angle at the boresight of the triangle (ecliptic pole, spin axis, boresight).
+    The support is where both D are positive and the triangle closes; NaN if it is empty.
+    Both D vanish linearly at its ends, which leaves integrable 1/sqrt singularities that
+    scipy.quad handles and a uniform trapezoid rule does not (errors up to ~10%).
     """
-    # Allowed support for theta_S (intersection of precession band and
-    # spherical-triangle inequality).
+    # Support in theta_S: precession band intersected with the triangle inequality.
     theta_S_lo_prec = 0.5 * np.pi - ALPHA_F
     theta_S_hi_prec = 0.5 * np.pi + ALPHA_F
     theta_S_lo_tri = max(0.0, abs(theta_ecl - BETA_F))
@@ -100,13 +89,13 @@ def yearavg_h_k(theta_ecl: float, k: int) -> complex:
         return np.sin(ts) / np.sqrt(Da * Db) * np.cos(k * np.arccos(C))
 
     with warnings.catch_warnings():
-        warnings.simplefilter("ignore")  # IntegrationWarning is OK; result is converged
+        warnings.simplefilter("ignore")  # IntegrationWarning at the end-point singularities
         norm, _ = quad(w, lo, hi, limit=400)
         num, _ = quad(integrand, lo, hi, limit=400)
     if norm == 0:
         return np.nan + 0j
     avg = num / norm
-    # Falcons psi convention is the conjugate of our derivation; (i)^k handles both.
+    # i^k matches the Falcons.jl sign of psi, the conjugate of an east-of-north angle.
     return ((1j) ** k) * avg
 
 
@@ -114,15 +103,13 @@ def main():
     hits = fits.getdata(str(DATADIR / f"hitmap_litebird_nside{NSIDE}.fits"))
     theta_ecl_pix, _ = hp.pix2ang(NSIDE, np.arange(len(hits)))
 
-    # Bin Falcons over 90 colatitude bins for clean shape comparison
     edges = np.linspace(0, np.pi, 91)
     mids = 0.5 * (edges[:-1] + edges[1:])
 
-    # Predict (complex) on the bin centers
     print(f"Evaluating year-averaged integral at {len(mids)} colatitudes...")
     pred = {k: np.array([yearavg_h_k(t, k) for t in mids]) for k in (1, 2, 4)}
 
-    # Load Falcons and bin (Re and Im separately)
+    # Falcons.jl maps averaged in colatitude bins
     falcons_re = {}
     falcons_im = {}
     for k in (1, 2, 4):
@@ -137,7 +124,6 @@ def main():
             for lo, hi in itertools.pairwise(edges)
         ])
 
-    # Stats: complex-valued comparison.
     print(f"\n{'k':>3} {'N(finite)':>10} {'max|Δh|':>10} {'RMS|Δh|':>10}")
     pass_threshold = 0.02
     pass_overall = True
@@ -152,7 +138,6 @@ def main():
         print(f"{k:>3} {valid.sum():>10} {mxe:>10.4f} {rms:>10.4f}  [{flag}]")
     print(f"\nOverall: {'PASS' if pass_overall else 'FAIL'} (threshold {pass_threshold} on |Δh|)")
 
-    # Plot: 1D collapse for each k — show Re and Im separately
     fig, axes = plt.subplots(2, 3, figsize=(15, 8), constrained_layout=True)
     for col, k in enumerate((1, 2, 4)):
         ax_re = axes[0, col]

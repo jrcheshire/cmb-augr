@@ -1,41 +1,25 @@
-"""JAX-native MASTER pseudo-Cl for cut-sky BB bandpowers.
+"""MASTER pseudo-C_l BB bandpowers in JAX, differentiable in the mask.
 
-The differentiable counterpart to :mod:`augr.pseudo_cl`. That module wraps
-NaMaster, which is C code behind an opaque ``NmtWorkspace`` handle -- correct,
-well-tested, and impossible to put inside a ``jax.grad``. This one rebuilds the
-same estimator out of pieces augr already owns, so the sky mask can be a
-continuous design parameter rather than a fixed choice::
+The same estimator as :mod:`augr.pseudo_cl`, without NaMaster, so the mask can be a design
+parameter::
 
-    mask (traced)  --map2alm(spin=0)--> W_l
-                   --Wigner 3j sum-->   M+, M-        [this module, S1]
-                   --bin + 2x2 solve--> C_b^BB        [S2]
+    mask --map2alm(spin=0)--> W_l --Wigner 3j sum--> M+, M- --bin, 2x2 solve--> C_b^BB
 
-**The EE/BB sector closes on itself.** For a spin-2 field the mask couples the
-four pseudo-spectra (EE, EB, BE, BB), but the 4x4 system is block diagonal as
-{EE, BB} + {EB, BE} -- verified against ``NmtWorkspace.get_coupling_matrix()``,
-whose cross blocks are identically zero. Within the closed block
+For a spin-2 field the mask coupling is block diagonal in {EE, BB} and {EB, BE}:
 
     <C~_EE> = M+ C_EE + M- C_BB
     <C~_BB> = M- C_EE + M+ C_BB
 
-so BB recovery needs both parities and both pseudo-spectra. (The {EB, BE} block
-reuses the same two matrices, with ``EB<-BE = -M-``.)
-
-**Conventions.** ``M+-`` follow Hivon et al. 2002 / Brown, Castro & Taylor 2005:
+so BB needs both matrices and both pseudo-spectra. They are (Hivon et al. 2002; Brown, Castro &
+Taylor 2005)
 
     M+-(l1,l2) = (2 l2 + 1)/(4 pi)
                  * sum_l3 (2 l3 + 1) W_l3 [3j(l1,l2,l3; 2,-2,0)]^2
                  * [1 +- (-1)^(l1+l2+l3)] / 2
 
-No beam and no pixel window are folded in here: the surrounding pipeline already
-absorbs the common-resolution beam ``B_c^2`` into the multiplicative transfer
-``F_b`` (see :func:`augr.spectrum_stages.beamed_prior`), so applying it twice
-would double-count.
-
-**The l3 grid runs to ``2 * lmax``, not to ``lmax_mask``.** The sum over l3
-is physically supported out to ``l1 + l2 = 2 lmax``; ``W_l`` is zero-padded
-above ``lmax_mask`` rather than the grid being cut there. The extra columns
-cost 0.6 MB at lmax=192.
+The l3 sum runs to ``2 lmax``, the largest multipole that couples, with ``W_l`` zero above
+``lmax_mask``. There is no pixel window, and a beam enters only through ``beam_bl``.
+See ``docs/cut_sky.md``.
 """
 
 from __future__ import annotations
@@ -71,23 +55,14 @@ def _parity(x: jnp.ndarray) -> jnp.ndarray:
 
 def mask_power_spectrum(mask, *, nside: int, lmax_mask: int,
                         n_iter: int = 3) -> jnp.ndarray:
-    """``W_l`` of the mask, differentiable in ``mask``.
+    """Power spectrum ``W_l`` of the mask, ``(lmax_mask + 1,)``, differentiable in ``mask``.
 
-    ``n_iter`` is load-bearing, not a tuning knob: it must match the Jacobi
-    iteration count NaMaster's ``NmtField`` uses, which is 3. Measured error
-    against ``healpy.anafast`` runs 2.2e-3 at ``n_iter=0`` and 3.0e-16 at 3.
+    Keep ``n_iter = 3``, the Jacobi iteration count of NaMaster's ``NmtField``; without iterations
+    the error is ~2e-3.
 
-    Returns ``(lmax_mask + 1,)``.
-
-    ``MasterBBJax.build`` calls this at ``lmax_mask = 3 * nside - 1``, which is
-    twice jht's validated band-limit ceiling of ``1.5 * nside``, so the jht
-    backend emits a UserWarning on every GPU run. Measured and benign for a
-    ``|b|``-cut mask: jht and ducc agree to 6e-20 of peak above the ceiling, the
-    ``(2l+1)`` sum rule to 2e-16, and the coupling matrices the estimator actually
-    consumes to 6e-16 -- fp64 round-off, not a band-limit error. A mask with real
-    small-scale structure (point-source holes, apodization near the pixel scale)
-    would put power where jht is unvalidated and the measurement would need
-    redoing; see the gate in ``tests/test_pseudo_cl_jax.py``.
+    At ``lmax_mask`` above ``1.5 nside`` the jht backend warns that it is past its validated band
+    limit. For a smooth cut in latitude it agrees with ducc there to round-off. Check again for
+    masks with structure near the pixel scale, such as point-source holes.
     """
     m = jnp.asarray(mask)[None, :]
     alm = map2alm(m, spin=0, lmax=int(lmax_mask), nside=int(nside),
@@ -97,44 +72,24 @@ def mask_power_spectrum(mask, *, nside: int, lmax_mask: int,
 
 def coupling_matrices(w_ell, *, lmax: int, beam_bl=None,
                       remat: bool = True) -> tuple[jnp.ndarray, jnp.ndarray]:
-    """Parity-split spin-2 mode-coupling matrices ``(M+, M-)``.
+    """Parity-split spin-2 coupling matrices ``(M+, M-)``, each ``(lmax+1, lmax+1)``.
 
-    Both are ``(lmax + 1, lmax + 1)`` indexed ``[l1, l2]``. Rows and columns
-    below l=2 are identically zero -- the ``|m1| <= l1`` and ``|m2| <= l2``
-    constraints on the 3j symbol -- matching NaMaster.
+    Indexed ``[l1, l2]``. Rows and columns below l = 2 are zero, as in NaMaster. Linear in
+    ``w_ell``.
 
-    ``w_ell`` is the mask power spectrum from :func:`mask_power_spectrum`; it is
-    zero-padded (or truncated) onto the internal ``[0, 2*lmax]`` l3 grid.
-
-    Linear in ``w_ell``, and the Wigner symbols carry no mask dependence, so the
-    whole mask gradient flows through that argument.
-
-    ``beam_bl`` is the transfer ``B_l`` of the map being analysed, on
-    ``[0, lmax]``. It enters as ``B_l2^2`` on the **column** axis, so the
-    resulting windows map a *beam-free* ``C_l`` to the bandpowers of the
-    *beamed* map -- verified against ``NmtField(beam=...)`` to 1.1e-15.
-
-    **Supply it.** The masked-Wiener path this replaces hides the beam inside its
-    MC transfer ``F_b`` (see :func:`augr.spectrum_stages.beamed_prior`), so it
-    never appears explicitly. MASTER has no ``F_b`` -- being unbiased by
-    construction is the whole point -- so an omitted beam is not absorbed
-    anywhere and silently biases the recovered spectrum low.
-
-    ``remat`` (default True) checkpoints the per-l2 body. ``w3j_sq`` depends on
-    no traced input, but the transpose of ``w3j_sq @ pre3`` w.r.t. ``pre3`` needs
-    it, so scan partial-evaluation stacks the whole table as a residual --
-    ``8 (lmax+1)^2 (2 lmax+1)`` bytes, measured. That is 115 MB at lmax=192 and
-    invisible, but 58 GB at lmax=1536 and 464 GB at lmax=3072, which is what
-    makes it a wall rather than an overhead. Checkpointing trades one extra
-    Wigner forward on the backward pass for a tape that no longer grows with
-    lmax: values are **bit-identical**, and ``jax.grad`` moves by 1-2 ulp
-    (measured 2.6e-16 relative at lmax=64) from XLA re-fusing the recomputed
-    forward -- the same signature the delensing remat has. Pass ``remat=False``
-    to recover the previous trace.
-
-    Deliberately *not* batched or device-sharded, unlike the delensing per-L map
-    it otherwise resembles: ``l_batch`` was a measured negative there, and this
-    map runs once per design evaluation rather than per sim.
+    Parameters
+    ----------
+    w_ell
+        Mask power spectrum from :func:`mask_power_spectrum`; zero-padded or cut to ``2 lmax``.
+    lmax
+        Largest multipole (static).
+    beam_bl
+        Beam transfer ``B_l`` of the analysed map on ``[0, lmax]``, applied as ``B_l2^2`` to the
+        columns so that the bandpowers are beam-free. Omitting it for a beamed map biases them low.
+    remat
+        Checkpoint the body of the l2 loop (static). Without it, reverse mode stores
+        ``8 (lmax+1)^2 (2 lmax+1)`` bytes (58 GB at lmax 1536). Costs one extra Wigner evaluation
+        in the backward pass; values are identical and gradients agree to round-off.
     """
     lmax = int(lmax)
     l3_max = 2 * lmax
@@ -149,14 +104,11 @@ def coupling_matrices(w_ell, *, lmax: int, beam_bl=None,
     pre3 = (2.0 * l3 + 1.0) * w
     pre3_signed = pre3 * _parity(l3)
 
-    # pre3 / pre3_signed are the only traced inputs, so they are passed in
-    # rather than closed over -- the discipline the delensing map documents,
-    # and the precondition for ever sharding this body.
+    # Traced inputs are arguments, not closed over, so that the body can be sharded.
     def body(l2, pre_tot, pre_sgn):
-        # 3j(l1[i], l2, l3[j]; 2, -2, 0) -- the m=0 slot is the MASK multipole.
+        # 3j(l1[i], l2, l3[j]; 2, -2, 0); l3 is the mask multipole.
         w3j_sq = spin2_body(l2, l1, 2, -2, 0, 0, l3_max) ** 2
-        # One pass, two reductions: (-1)^(l1+l2+l3) factorizes as
-        # (-1)^(l1+l2) * (-1)^l3, so the l3 sum is done once for each parity.
+        # (-1)^(l1+l2+l3) = (-1)^(l1+l2) (-1)^l3, so two l3 sums give both parities.
         s_tot = w3j_sq @ pre_tot
         s_sgn = (w3j_sq @ pre_sgn) * _parity(l1 + l2)
         pref = (2.0 * l2 + 1.0) / (4.0 * jnp.pi)
@@ -164,9 +116,7 @@ def coupling_matrices(w_ell, *, lmax: int, beam_bl=None,
 
     step = jax.checkpoint(body, prevent_cse=False) if remat else body
 
-    # lax.map stacks over l2, giving [l2, l1]; transpose to the [l1, l2] the
-    # MASTER convention wants. Sequential by construction -- one Wigner table
-    # is live at a time, 0.6 MB at lmax=192.
+    # Stacked as [l2, l1]; transposed to [l1, l2]. One Wigner table is live at a time.
     m_plus, m_minus = lax.map(
         lambda l2: step(l2, pre3, pre3_signed), jnp.arange(lmax + 1, dtype=float)
     )
@@ -184,17 +134,15 @@ def coupling_matrices(w_ell, *, lmax: int, beam_bl=None,
 
 
 class DecoupleOperators(NamedTuple):
-    """Binned coupling operators for the closed {EE, BB} sector.
+    """Binned coupling operators of the {EE, BB} block.
 
-    ``s = B_w (M+ + M-) B_s^T`` and ``d = B_w (M+ - M-) B_s^T`` are the sum and
-    difference combinations that diagonalize the 2x2 block system. Working with
-    these instead of ``P = B_w M+ B_s^T`` and ``Q = B_w M- B_s^T`` separately
-    turns the block inverse
+    With ``P = B_w M+ B_s^T`` and ``Q = B_w M- B_s^T``, the sum ``s = P + Q`` and difference
+    ``d = P - Q`` diagonalize the 2x2 block system:
 
         [P Q]^-1   [A C]              A = (s^-1 + d^-1)/2
         [Q P]    = [C A]      with    C = (s^-1 - d^-1)/2
 
-    into two ordinary solves, so no matrix is ever explicitly inverted.
+    so decoupling takes two linear solves and no explicit inverse.
     """
 
     s: jnp.ndarray          # (n_bins, n_bins)
@@ -205,14 +153,11 @@ class DecoupleOperators(NamedTuple):
 
 
 def bin_matrices(bin_edges, lmax: int) -> tuple[jnp.ndarray, jnp.ndarray]:
-    """``(B_w, B_s)``: the binning and the piecewise-constant unbinning.
+    """Binning and unbinning matrices ``(B_w, B_s)``, each ``(n_bins, lmax+1)``.
 
-    ``B_w`` averages over each inclusive ``(lo, hi)`` bin with uniform weight --
-    NaMaster's convention with ``weights=ones``. ``B_s`` is its 0/1 support,
-    which is what un-bins a bandpower back onto the l grid (the same
-    piecewise-constant choice as
-    :func:`augr.bandpower_windows.unbin_bandpower_template`, and for the same
-    reason: it is the unique reconstruction that round-trips).
+    ``B_w`` averages uniformly over each inclusive ``(lo, hi)`` bin. ``B_s`` is its 0/1 support,
+    which unbins as piecewise constant (as :func:`augr.bandpower_windows.unbin_bandpower_template`
+    does). Raises ``ValueError`` if a bin runs past ``lmax``.
     """
     lmax = int(lmax)
     edges = [(int(lo), int(hi)) for lo, hi in bin_edges]
@@ -227,7 +172,7 @@ def bin_matrices(bin_edges, lmax: int) -> tuple[jnp.ndarray, jnp.ndarray]:
 
 
 def decouple_operators(m_plus, m_minus, bin_weight, bin_select) -> DecoupleOperators:
-    """Assemble the binned sum/difference operators from the coupling matrices."""
+    """Build :class:`DecoupleOperators` from the coupling matrices and :func:`bin_matrices`."""
     g_plus = bin_weight @ (m_plus + m_minus)
     g_minus = bin_weight @ (m_plus - m_minus)
     return DecoupleOperators(
@@ -240,17 +185,10 @@ def decouple_operators(m_plus, m_minus, bin_weight, bin_select) -> DecoupleOpera
 
 
 def bandpower_windows_bb(ops: DecoupleOperators) -> tuple[jnp.ndarray, jnp.ndarray]:
-    """``(W_BB<-BB, W_BB<-EE)``, each ``(n_bins, lmax+1)``.
+    """Bandpower windows ``(W_BB<-BB, W_BB<-EE)``, each ``(n_bins, lmax+1)``.
 
-    **There are two windows, and dropping the second is a real error.** For a
-    B-only sky the mask still produces a nonzero pseudo-EE through ``M-``, so
-    the truth a recovery test compares against is
-
-        C_b^truth = W_BB<-BB @ C_l^BB + W_BB<-EE @ C_l^EE
-
-    ``MasterBB.window`` is ``W_BB<-BB`` alone, which is the whole story only
-    when C_l^EE is identically zero. Measured on an apodized 25 deg cut at
-    nside=32: ``max|W_BB<-EE| / max|W_BB<-BB| = 0.169``.
+    The expected bandpower is ``W_BB<-BB @ C_l^BB + W_BB<-EE @ C_l^EE``. Inside a wide bin the
+    decoupling leaves some EE, so the second term matters whenever the map contains E.
     """
     x = jnp.linalg.solve(ops.s, ops.g_plus)
     y = jnp.linalg.solve(ops.d, ops.g_minus)
@@ -258,12 +196,9 @@ def bandpower_windows_bb(ops: DecoupleOperators) -> tuple[jnp.ndarray, jnp.ndarr
 
 
 def decouple_bb(ops: DecoupleOperators, ctilde_ee, ctilde_bb) -> jnp.ndarray:
-    """Decoupled ``C_b^BB`` from the two coupled pseudo-spectra.
+    """Decoupled ``C_b^BB`` ``(n_bins,)`` from the pseudo-spectra ``(lmax+1,)``.
 
-    Needs pseudo-EE as well as pseudo-BB: the {EE, BB} block is 2x2, and
-    treating it as ``solve(P, ...)`` on BB alone is wrong by 3.5% of the
-    bandpower-window peak (measured at nside=32; pinned by
-    ``test_naive_single_block_inverse_is_insufficient``).
+    Both EE and BB are required: solving with the BB block alone is biased.
     """
     u = ops.bin_weight @ (jnp.asarray(ctilde_ee) + jnp.asarray(ctilde_bb))
     v = ops.bin_weight @ (jnp.asarray(ctilde_bb) - jnp.asarray(ctilde_ee))
@@ -272,10 +207,9 @@ def decouple_bb(ops: DecoupleOperators, ctilde_ee, ctilde_bb) -> jnp.ndarray:
 
 def pseudo_cl_eb(mask, qu, *, nside: int, lmax: int,
                  n_iter: int = 3) -> tuple[jnp.ndarray, jnp.ndarray]:
-    """Coupled pseudo-spectra ``(C~_EE, C~_BB)`` of a masked Q/U map.
+    """Pseudo-spectra ``(C~_EE, C~_BB)``, each ``(lmax+1,)``, of ``mask * (Q, U)``.
 
-    The spin-2 analysis of ``mask * (Q, U)``; both spectra come from the single
-    transform, so pseudo-EE costs nothing extra.
+    ``mask`` is ``(npix,)`` and ``qu`` is ``(2, npix)``.
     """
     masked = jnp.asarray(mask)[None, :] * jnp.asarray(qu)
     eb = map2alm(masked, spin=2, lmax=int(lmax), nside=int(nside),
@@ -289,23 +223,14 @@ def pseudo_cl_eb(mask, qu, *, nside: int, lmax: int,
 
 
 class MasterBBJax(eqx.Module):
-    """MASTER BB estimator on a traced mask.
+    """MASTER BB estimator whose mask can be traced.
 
-    Mirrors :class:`augr.pseudo_cl.MasterBB`'s property names so it is a drop-in
-    wherever that object's outputs are consumed, with one addition
-    (:attr:`window_ee`) and one deliberate reversal.
+    Has the :meth:`bb`, :meth:`bb_from_b_alm`, :attr:`window` and bin properties of
+    :class:`augr.pseudo_cl.MasterBB`, and adds :attr:`window_ee`. It is a pytree, so unlike
+    ``MasterBB`` it can be pickled and passed through JAX transformations. ``mask`` is a
+    differentiable leaf; the bins, ``nside``, ``lmax``, ``lmax_mask`` and ``n_iter`` are static.
 
-    **It is a pytree, unlike MasterBB.** ``MasterBB`` documents itself as an
-    exception to the frozen-dataclass rule because it owns an ``NmtWorkspace`` C
-    handle: not hashable, not picklable, must be rebuilt inside every pool
-    worker. Nothing here is opaque, so this one is an ordinary ``eqx.Module`` --
-    picklable, poolable, and usable as a traced argument. ``mask`` is a leaf, so
-    ``jax.grad`` reaches it; ``bin_edges``, ``nside``, ``lmax`` and ``lmax_mask``
-    are static.
-
-    ``purify_b`` has no analogue here. For a NILC-cleaned map there is nothing to
-    purify (the cleaner discards E), and the cost of omitting it elsewhere is
-    variance, not bias -- which the MC covariance measures rather than assumes.
+    There is no ``purify_b``: omitting it adds variance but no bias.
     """
 
     mask: jax.Array
@@ -322,15 +247,12 @@ class MasterBBJax(eqx.Module):
     def build(cls, mask, *, bin_edges, nside: int, lmax: int,
               lmax_mask: int | None = None, n_iter: int = 3,
               beam_bl=None, remat: bool = True) -> MasterBBJax:
-        """Compute W_l, the coupling matrices and both windows for ``mask``.
+        """Compute ``W_l``, the coupling matrices and both windows for ``mask`` ``(npix,)``.
 
-        ``beam_bl`` is the transfer of the map that will be passed to
-        :meth:`bb`; see :func:`coupling_matrices` for why leaving it out is a
-        silent low bias rather than a harmless omission.
-
-        ``remat`` forwards to :func:`coupling_matrices`; it is what keeps this
-        build's reverse-mode tape from growing as ``lmax^3``. This runs inside
-        the differentiated forward whenever the mask is a design coordinate.
+        ``bin_edges`` are inclusive ``(lo, hi)`` pairs. ``lmax_mask`` defaults to ``3 nside - 1``.
+        ``beam_bl`` must be the beam transfer of the maps passed to :meth:`bb`; omitting it for a
+        beamed map biases the bandpowers low. ``beam_bl`` and ``remat`` go to
+        :func:`coupling_matrices`, and ``n_iter`` to :func:`mask_power_spectrum`.
         """
         nside, lmax = int(nside), int(lmax)
         lmax_mask = 3 * nside - 1 if lmax_mask is None else int(lmax_mask)
@@ -352,6 +274,7 @@ class MasterBBJax(eqx.Module):
     # --- geometry -------------------------------------------------------
     @property
     def bin_edges(self) -> list[tuple[int, int]]:
+        """Inclusive ``(lo, hi)`` bin edges."""
         return [tuple(e) for e in self._bin_edges]
 
     @property
@@ -372,32 +295,24 @@ class MasterBBJax(eqx.Module):
 
     @property
     def window_ells(self) -> np.ndarray:
+        """Multipoles of the windows, ``0 .. lmax``."""
         return np.arange(self._lmax + 1)
 
     @property
     def window(self) -> jax.Array:
-        """``W_BB<-BB``, ``(n_bins, lmax+1)`` -- the MasterBB.window analogue."""
+        """``W_BB<-BB``, ``(n_bins, lmax+1)``."""
         return self._window
 
     @property
     def window_ee(self) -> jax.Array:
-        """``W_BB<-EE``. No MasterBB analogue; see :func:`bandpower_windows_bb`."""
+        """``W_BB<-EE``, ``(n_bins, lmax+1)``; see :func:`bandpower_windows_bb`."""
         return self._window_ee
 
     @property
     def bin_centers(self) -> jax.Array:
-        """Effective centres, matching ``NmtBin.get_effective_ells()``.
+        """Mean multipole of each bin with uniform weights, as ``NmtBin.get_effective_ells()``.
 
-        The mean of l over the **bin weights** -- for the uniform weights used
-        here, exactly the bin midpoint (verified against NaMaster). Note this is
-        *not* the bandpower-window centroid ``sum_l l W_b(l) / sum_l W_b(l)``,
-        which is a different and slightly shifted quantity (0.13 apart at
-        nside=32/lmax=48). The window is right there in :attr:`window` if a
-        caller wants the centroid instead.
-
-        Kept faithful to NaMaster because these values get handed to template
-        consumers, where a mis-stated bin coordinate is a known, expensive
-        failure mode (see ``augr.bandpower_windows.unbin_bandpower_template``).
+        This is the bin midpoint. It differs slightly from the centroid of :attr:`window`.
         """
         ell = jnp.arange(self._lmax + 1, dtype=float)
         b_w = self._ops.bin_weight
@@ -406,27 +321,24 @@ class MasterBBJax(eqx.Module):
     # --- mask moments ---------------------------------------------------
     @property
     def f_sky_eff(self) -> jax.Array:
-        """``<w^2>^2 / <w^4>`` -- the Knox mode count for an apodized mask.
-
-        Differentiable, unlike ``masking.f_sky_of``'s bare ``<w>`` (which is only
-        correct for a binary mask anyway).
-        """
+        """``<w^2>^2 / <w^4>``, the sky fraction to use for a Knox mode count; differentiable."""
         w2 = jnp.mean(self.mask ** 2)
         w4 = jnp.mean(self.mask ** 4)
         return w2 ** 2 / w4
 
     # --- estimation -----------------------------------------------------
     def decouple(self, ctilde_ee, ctilde_bb) -> jax.Array:
+        """``C_b^BB`` from the two pseudo-spectra; see :func:`decouple_bb`."""
         return decouple_bb(self._ops, ctilde_ee, ctilde_bb)
 
     def bb(self, qu) -> jax.Array:
-        """Decoupled ``C_b^BB`` of a Q/U map ``(2, npix)``."""
+        """Decoupled ``C_b^BB`` ``(n_bins,)`` of a ``(2, npix)`` Q/U map."""
         c_ee, c_bb = pseudo_cl_eb(self.mask, qu, nside=self._nside,
                                   lmax=self._lmax, n_iter=self._n_iter)
         return self.decouple(c_ee, c_bb)
 
     def bb_from_b_alm(self, b_alm) -> jax.Array:
-        """Decoupled ``C_b^BB`` of a B-only alm, mirroring MasterBB."""
+        """Decoupled ``C_b^BB`` ``(n_bins,)`` of a B-only alm."""
         b_alm = jnp.asarray(b_alm)
         zero = jnp.zeros_like(b_alm)
         _t, q, u = synthesis_pol(zero, zero, b_alm, lmax=self._lmax,
@@ -435,21 +347,10 @@ class MasterBBJax(eqx.Module):
 
     # --- diagnostics ----------------------------------------------------
     def summary(self) -> dict:
-        """Conditioning of the two decoupling solves.
+        """Condition numbers of the two decoupling solves, ``f_sky_eff`` and warnings (host only).
 
-        Bin width and sky fraction **interact**; neither alone tells the story.
-        Measured at nside=32/lmax=48 on a sigmoid mask (cond(s)):
-
-            f_sky     dl=1     dl=5    dl=10    dl=20
-            0.654     1.45     1.30     1.11     1.09
-            0.143     4.4e2    3.7      1.4      1.3
-            0.048     2.3e4    1.0e1    2.0      1.7
-
-        At generous f_sky even per-l bins are fine; the blow-up is a small-f_sky
-        phenomenon that narrow bins expose. Operationally ``delta_l >= 5`` is
-        safe across this whole range and ``delta_l >= 10`` has wide margin, so
-        bound the bin width and let the mask move -- but do not read that as
-        "f_sky does not matter", because at dl=1 it moves cond by four orders.
+        Conditioning degrades when narrow bins meet a small sky fraction. Bins with ``delta_l >= 5``
+        are well conditioned down to ``f_sky`` ~ 0.05 (measured at nside 32); single-l bins are not.
         """
         cond_s = float(jnp.linalg.cond(self._ops.s))
         cond_d = float(jnp.linalg.cond(self._ops.d))

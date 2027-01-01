@@ -1,24 +1,18 @@
-"""Consume BROOM-produced residual-template spectra via augr Fisher.
+"""Forecast sigma(r) from the component-separation spectra of broom_residual_template.py.
 
-Loads the (ell_center, C_ell^BB) npy pairs written by
-`broom_residual_template.py`, plugs the post-NILC noise spectrum into
-FisherForecast via external_noise_bb, and the Eq. 3.7 debiased
-residual-template spectrum into SignalModel as a known shape with a
-nuisance amplitude A_res.
+Reads ``data/broom_outputs/{tag}_nl_bb.npy`` (post-NILC noise, used as the noise
+spectrum) and ``{tag}_tres_bb.npy`` (residual template, scaled by a free A_res). Prints
+sigma(r) without a template, with a flat A_res prior (the choice of Carones 2025,
+arXiv:2510.20785) and with a Gaussian prior of width ``--a-res-prior``, plus sigma(A_res)
+and the condition number of the marginalized (r, A_res) block.
 
-Two Fisher runs are performed:
-
-  (1) Carones-faithful: flat A_res prior (no entry in priors dict).
-  (2) augr default:     Gaussian prior sigma(A_res) = 0.3.
-
-Diagnostics printed:
-  - sigma(r) for baseline (no template), (1), and (2).
-  - 2x2 (r, A_res) Fisher-submatrix condition number, as a
-    sanity check that the (r, A_res) sub-block is well-conditioned.
+Carones 2025 fixes the lensing amplitude and quotes r = 0.004; here A_lens is free and
+r_fid = 0, so sigma(r) is not directly comparable with their Table 1.
 
 Usage:
-    pixi run python scripts/validate_carones.py \\
-        --tag litebird_ptep_d1s1_nilc_gal60_020sims
+    pixi run python scripts/validate_carones.py --tag litebird_ptep_d1s1_nilc_gal60_020sims
+    pixi run python scripts/validate_carones.py --tag litebird_ptep_d1s1_nilc_gal40_020sims \\
+        --fsky 0.4 --a-res-prior 0.1
 """
 
 from __future__ import annotations
@@ -41,15 +35,15 @@ OUTPUTS_DIR = HERE.parent / "data" / "broom_outputs"
 
 
 # ---------------------------------------------------------------------------
-# Analysis setup (defaults; any override via CLI)
+# Analysis setup
 # ---------------------------------------------------------------------------
 
-F_SKY_DEFAULT = 0.6       # matches GAL60
+F_SKY_DEFAULT = 0.6       # GAL60
 ELL_MIN = 2
 ELL_MAX = 180
 DELTA_ELL = 5
 ELL_PER_BIN_BELOW = 30
-A_RES_PRIOR_DEFAULT = DEFAULT_PRIORS_POST_COMPSEP["A_res"]  # augr default
+A_RES_PRIOR_DEFAULT = DEFAULT_PRIORS_POST_COMPSEP["A_res"]
 
 
 # ---------------------------------------------------------------------------
@@ -75,22 +69,12 @@ def run_fisher_variants(tres_ells: np.ndarray, tres_bb: np.ndarray,
                         a_res_prior: float,
                         delensed_bb: np.ndarray | None = None,
                         delensed_bb_ells: np.ndarray | None = None) -> dict:
-    """Three Fisher runs: baseline (no template) and with-template under
-    flat and Gaussian A_res priors. Returns a dict of printable scalars.
+    """sigma(r) without a template and with one, under flat and Gaussian A_res priors.
 
-    With ``delensed_bb`` / ``delensed_bb_ells`` provided, both
-    SignalModel instances replace ``A_lens * cl_bb_lensed`` with the
-    supplied residual BB (typically the output of
-    ``iterate_delensing``); ``A_lens`` is then dropped from the
-    parameter vector and the lensing-B variance contribution to
-    ``sigma(r)`` shrinks accordingly. The supplied range must span
-    ``[ELL_MIN, ELL_MAX]``; ``iterate_delensing``'s default
-    ``ls=[2, 300]`` covers ELL_MAX = 180.
-
-    Thin wrapper over :func:`augr.forecast.forecast_from_spectra` (the shared
-    post-separation forecast core): the noise lives on ``nl_ells`` and the residual
-    template on ``tres_ells`` (different bandpower grids). Returns the original
-    (smaller) key set this script's report and ``plot_broom_showcase`` expect.
+    Wraps :func:`augr.forecast.forecast_from_spectra` at r_fid = 0 and returns a dict of scalars.
+    The noise and the template may be on different ell grids. ``delensed_bb`` on
+    ``delensed_bb_ells``, which must span ``[ELL_MIN, ELL_MAX]``, replaces the lensed BB
+    spectrum and removes ``A_lens`` from the parameters.
     """
     res = forecast_from_spectra(
         nl_ells=nl_ells,

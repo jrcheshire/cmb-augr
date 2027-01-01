@@ -1,16 +1,11 @@
-"""Gate for augr.masking: cut-sky B-mode estimation via jht's masked Wiener filter.
+"""Tests for augr.masking: cut-sky B-mode estimation via jht's masked Wiener filter.
 
-Fast tests cover the mask / inverse-noise / binning / debias algebra and an
-estimator shape-smoke. Slow tests are the science checkpoints (require the
-heavier nside): the **purity null** (E-only input → B leakage ≪ the lensing-BB
-floor, on ≥2 masks, per-sim), the **fidelity** companion (B-only input recovered
-post-debias), and a **NaMaster** cross-check of the mean bandpower normalization.
+Fast tests cover the mask, inverse-noise, binning and debias algebra, the exact
+bandpower window and the dense solve. Slow tests check the estimator on simulated skies:
+E->B leakage far below the lensing-BB floor on two masks, unbiased recovery of a B-only
+input after the transfer + leakage debias, and a NaMaster normalization check.
 
-The acceptance bar (per the design): the Wiener filter must control E→B leakage
-to well below the lensing-BB level (so the leaked-E cosmic variance does not
-dominate σ(r)), and the multiplicative transfer + additive leakage-template
-debias must recover an unbiased B bandpower. Map work needs jht (the [masking]
-extra); the NaMaster cross-check additionally needs pymaster.
+Requires jht (the [masking] extra); the NaMaster check also needs pymaster.
 """
 
 from __future__ import annotations
@@ -76,7 +71,6 @@ def test_inv_noise_map_mask_and_hits():
     mask = mk.gal_cut_mask(nside, 30.0)
     var_pix = 2.0
     inv = mk.inv_noise_map(hits, var_pix, mask=mask)
-    # off-mask pixels are exactly zero
     assert float(jnp.max(jnp.where(jnp.asarray(mask) > 0, 0.0, inv))) == 0.0
     # on-mask: inv = hits / (var_pix * max_hits)
     expect = np.asarray(hits) / (var_pix * float(jnp.max(hits)))
@@ -90,7 +84,7 @@ def test_inv_noise_map_mask_and_hits():
 
 
 def test_var_pix_ref_uniform_hits_is_the_plain_mean():
-    """Uniform hits: bitwise the observed-pixel mean of (Q² + U²)/2 (pre-hits behaviour)."""
+    """Uniform hits: bitwise the observed-pixel mean of (Q² + U²)/2."""
     nside = 16
     npix = hp.nside2npix(nside)
     mask = mk.gal_cut_mask(nside, 30.0)
@@ -103,10 +97,9 @@ def test_var_pix_ref_uniform_hits_is_the_plain_mean():
 def test_var_pix_ref_recovers_the_max_exposure_level():
     """Noise drawn at ``σ²(p) = v · max(H)/H(p)`` on the L2 envelope returns ``v``.
 
-    That is :func:`inv_noise_map`'s convention, so the filter's ``N⁻¹`` matches the noise.
-    Measured at nside 32 / 30° cut (6272 pixels) over 200 seeds: estimate/v mean 0.9997,
-    std 0.013, max |dev| 0.036. The observed-pixel mean (the pre-fix estimate) gives
-    4.6-4.8x. Gate |estimate/v - 1| < 0.07 (~5 sigma).
+    This is :func:`inv_noise_map`'s convention, so the filter's ``N⁻¹`` matches the noise.
+    Measured at nside 32 / 30° cut over 200 seeds: estimate/v mean 0.9997, std 0.013,
+    max |dev| 0.036; gate 0.07 (~5 sigma). The plain observed-pixel mean gives 4.6-4.8.
     """
     from augr.hit_maps import l2_hit_map
 
@@ -138,10 +131,8 @@ def test_bin_spectrum_matches_manual():
 
 
 def test_debias_inverts_model_nondegenerate():
-    """debias recovers C_true from C_rec = F·C_true + leak with distinct per-bin F, leak.
-
-    Non-degenerate inputs (distinct F_b, leak_b, C_true_b per bin) so the test is
-    not measure-zero — cf. feedback_controlled_tests_measure_zero.
+    """debias recovers C_true from C_rec = F·C_true + leak, with F, leak and C_true all
+    distinct per bin.
     """
     F = jnp.asarray([0.6, 0.7, 0.8, 0.9, 0.95])
     leak = jnp.asarray([3.0, 2.0, 1.0, 0.5, 0.2])
@@ -157,7 +148,6 @@ def test_debias_inverts_model_nondegenerate():
     leak_rec = mk.leakage_template(rec_e_only)
     np.testing.assert_allclose(np.asarray(leak_rec), np.asarray(leak), rtol=1e-12)
 
-    # full model and inversion
     c_rec = F * c_true + leak
     recovered = mk.debias_bandpower(c_rec, F_rec, leak_rec)
     np.testing.assert_allclose(np.asarray(recovered), np.asarray(c_true), rtol=1e-12)
@@ -204,7 +194,7 @@ def test_masked_wiener_default_call_is_the_stock_jht_solve():
 
 
 def test_masked_wiener_return_info_reports_a_truncated_solve():
-    """``max_iter=3`` stops unconverged and says so; the jht stopping rule is ``rel <= tol``."""
+    """``max_iter=3`` reports an unconverged solve; the default budget reaches ``rel <= 1e-8``."""
     qu, invn, cl_ee, cl_bb, kw = _small_wiener_problem()
     _alm, info = mk.masked_wiener_eb_alm(qu, invn, cl_ee, cl_bb, max_iter=3,
                                          return_info=True, **kw)
@@ -234,9 +224,9 @@ def test_wiener_preconditioner_low_block_size():
 # exact bandpower window (dense B→B response)
 # ---------------------------------------------------------------------------
 # nside 16 / lmax 24 (n_dof 1242), lensing priors, non-uniform hits, binary f_sky 0.6
-# mask. var_pix 1e-5 puts the filter mid-way between noise- and signal-dominated
-# (diag K 0.03-0.29 at l = 2..7, off-diagonal mass ~0.4 of the diagonal), so the
-# l-coupling the window exists for is large. Margins measured 2026-10-13.
+# mask. var_pix 1e-5 puts the filter between noise- and signal-dominated (diag K
+# 0.03-0.29 at l = 2..7), where the l-coupling is large: off-diagonal mass ~0.4 of the
+# diagonal.
 
 _WNS, _WLMAX, _WVAR = 16, 24, 1e-5
 
@@ -256,8 +246,8 @@ def dense_window():
 def test_wiener_normal_matrix_reproduces_the_jht_wiener_mean(dense_window):
     """``P (P A P + I)⁻¹ P b`` from the dense ``A`` == ``jht.wiener`` on a random map.
 
-    Checks the operator, the DOF layout and the per-DOF ℓ index at once. Measured
-    4.4e-12 (max|Δx| / max|x|) against a tol-1e-13 CG solve; gate 1e-10.
+    Checks the operator, the DOF layout and the per-DOF ℓ index. Measured 4.4e-12
+    (max|Δx| / max|x|) against a tol-1e-13 CG solve; gate 1e-10.
     """
     import jht
 
@@ -280,8 +270,8 @@ def test_wiener_normal_matrix_reproduces_the_jht_wiener_mean(dense_window):
 def test_wiener_bb_response_matches_direct_cg_solves(dense_window, l0):
     """``K[:, l0]`` == output B power summed over CG solves of every unit B DOF at ``l0``.
 
-    An independent path: no dense algebra, no prior-ratio formula. Measured 2.0e-11
-    (l0=2) and 3.5e-13 (l0=9), max|ΔK| / max|K[:, l0]|; gate 1e-9.
+    Independent of the dense algebra and the prior-ratio formula. Measured 2.0e-11 (l0=2)
+    and 3.5e-13 (l0=9), max|ΔK| / max|K[:, l0]|; gate 1e-9.
     """
     import jht
 
@@ -316,8 +306,8 @@ def test_wiener_bb_response_scale_matches_scaled_noise(dense_window):
 def test_debiased_window_reproduces_its_calibration_spectrum(dense_window):
     """With ``transfer`` = the analytic ``F_b`` at ``C``, ``W @ C`` == ``bin(C)``.
 
-    Algebra, but it pins the ℓ offsets between ``bin_matrix`` (from ``ell_min``), ``K``
-    (from 0) and ``W`` (from ``ell_min`` to lmax). Measured 2e-16; gate 1e-12.
+    Fixes the ℓ offsets between ``bin_matrix`` (from ``ell_min``), ``K`` (from 0) and ``W``
+    (``ell_min`` to lmax). Measured 2e-16; gate 1e-12.
     """
     _invn, _ee, cl_bb, _normal, K = dense_window
     edges = _make_bin_edges(2, 20, 2, 5)
@@ -341,12 +331,10 @@ def test_wiener_bb_response_rejects_a_zero_bb_prior(dense_window):
 def test_wiener_bb_response_predicts_the_mc_mean(dense_window):
     """Mean raw Wiener BB of noise-free B-only sims == ``K @ C`` for a non-lensing ``C``.
 
-    The truth is a power law (not the lensing shape the prior carries), drawn with
-    ``healpy.synalm``, so neither the DOF-variance convention nor the spectrum comes
-    from ``K``'s own construction. Every solve is checked converged: at higher S/N
-    (var 1e-7, cond(M+I) 4.6e7) plain CG needs ~15,500 iterations and a silently
-    truncated solve fails this test. Measured over ℓ = 2..24 with 48 sims: χ²/dof 1.07
-    with ``K``, 36.5 with ``K``'s diagonal (the mutation); gates < 2 and > 10.
+    The truth is a power law drawn with ``healpy.synalm``, so neither the DOF-variance
+    convention nor the spectrum comes from ``K``'s construction. Every solve is checked
+    converged, since a truncated one changes the mean. Measured over ℓ = 2..24 with 48 sims:
+    χ²/dof 1.07 with ``K``, 36.5 with ``K``'s diagonal alone; gates < 2 and > 10.
     """
     import jax
     import jht
@@ -380,8 +368,7 @@ def test_wiener_bb_response_predicts_the_mc_mean(dense_window):
 # ---------------------------------------------------------------------------
 # dense direct solve (wiener_factor / masked_wiener_eb_alm_dense)
 # ---------------------------------------------------------------------------
-# Same problem as the window fixture, but A at UNIT noise (the factor's input).
-# Margins measured 2026-10-25 (dense vs CG and the copy gate 2026-10-27).
+# Same problem as the window fixture, but A at unit noise (the factor's input).
 
 
 @pytest.fixture(scope="module")
@@ -412,7 +399,7 @@ def test_dense_wiener_matches_the_jht_wiener_mean(dense_solve, on_device):
     """The direct solve == ``jht.wiener`` (tol 1e-13) on a stack of maps, both factor routes.
 
     Measured 4.0e-12 (host LAPACK) / 3.6e-12 (device) as max|Δx| / max|x|; gate 1e-10. A
-    factor cut to its diagonal (the mutation) is off by 1.0.
+    factor cut to its diagonal is off by 1.0 (gate > 0.1).
     """
     import jht
 
@@ -433,13 +420,12 @@ def test_dense_wiener_matches_the_jht_wiener_mean(dense_solve, on_device):
 
 
 def test_dense_solve_does_not_copy_the_factor(dense_solve):
-    """The compiled solve's scratch is far below one copy of the factor (``8 n_dof²``).
+    """The compiled solve's scratch is far below one copy of the factor (``8 n_dof²`` bytes).
 
-    A copy is 41 GiB at nside 128 / lmax 192 and ran a GB200 out of memory. Gated on
-    ``memory_analysis().temp_size_in_bytes`` as a fraction of ``8 n_dof²`` at n_dof 1242,
-    bare and in the forms the sim map uses; the compiler can copy in a loop or a gradient
-    while the bare call is clean. Measured 0.05-0.09; gate 0.15. The control, one
-    triangular solve on the whole row-major ``L``, is at 1.005.
+    A copy is 41 GiB at lmax 192. Gated on ``memory_analysis().temp_size_in_bytes`` at n_dof
+    1242, for the bare solve and inside the loops, batches and gradients the sim map uses:
+    the compiler can copy in those while the bare call is clean. Measured 0.05-0.09 of a
+    copy; gate 0.15. The control, a triangular solve on the whole row-major ``L``, is 1.005.
     """
     import jax
     from jax.scipy.linalg import solve_triangular
@@ -500,8 +486,9 @@ def test_dense_solve_block_edges(n):
 
 
 def test_dense_wiener_single_map_and_bandpower_shapes(dense_solve):
-    """One ``(2, npix)`` map gives the stacked row (to 8.5e-15, not bitwise: a different
-    solve shape); ``masked_wiener_bb_dense`` returns ``(n, lmax+1)`` / ``(lmax+1,)``."""
+    """One ``(2, npix)`` map gives the stacked row to 1e-12 (a different solve shape, so not
+    bitwise); ``masked_wiener_bb_dense`` returns ``(n, lmax+1)`` / ``(lmax+1,)``.
+    """
     d = dense_solve
     f = mk.wiener_factor(d["normal"], d["cl_ee"], d["cl_bb"], lmax=_WLMAX, var_pix_ref=_WVAR)
     many = mk.masked_wiener_eb_alm_dense(d["qu"], d["invn"], f, nside=_WNS, lmax=_WLMAX)
@@ -542,8 +529,10 @@ def test_dense_wiener_residual_flags_a_factor_for_another_filter(dense_solve):
 
 
 def test_normal_matrix_mismatch_tells_the_right_matrix_from_a_wrong_one(dense_solve):
-    """4.3e-16 for the matrix's own operator; 0.50 at 2x the noise, 0.32 on a GAL50 mask.
-    Gates 1e-12 and 0.1."""
+    """normal_matrix_mismatch is ~0 for the matrix's own operator and O(1) for another.
+
+    Measured 4.3e-16 (gate 1e-12); 0.50 at 2x the noise and 0.32 on a GAL50 mask (gate 0.1).
+    """
     d = dense_solve
     kw = dict(nside=_WNS, lmax=_WLMAX)
     assert mk.normal_matrix_mismatch(d["normal"], d["unit"], **kw) < 1e-12
@@ -553,13 +542,10 @@ def test_normal_matrix_mismatch_tells_the_right_matrix_from_a_wrong_one(dense_so
 
 
 # ---------------------------------------------------------------------------
-# slow: science checkpoints  (tolerances set from the nside=256 validation run)
+# slow: leakage, recovery and normalization on simulated skies
 # ---------------------------------------------------------------------------
 
-# Validation config. nside=128/lmax=192 keeps the reion (ℓ≲10) and recombination
-# (ℓ~80) bumps where the r-information lives while keeping the heavy spin-2 Wiener
-# solves affordable for a `slow` test. The science was cross-checked at
-# nside=256/lmax=300 during development (same conclusions, ~4× slower).
+# nside=128 / lmax=192 covers the reionization (ℓ≲10) and recombination (ℓ~80) bumps.
 _NS, _LMAX, _FWHM = 128, 192, 30.0
 _ELL_MIN, _ELL_MAX = 2, 150
 
@@ -598,12 +584,10 @@ def _e_only_qu(cl_ee, seed):
 
 @pytest.mark.slow
 def test_purity_null_multimask():
-    """E-only (B=0) input → recovered B ≪ the lensing-BB floor, per-sim, ≥2 masks.
+    """E-only (B=0) input leaves recovered B below 5% of the lensing-BB floor.
 
-    The signal-dominated limit isolates the estimator's E→B leakage. Asserts the
-    per-sim leakage/lensing-BB ratio (not just the mean) stays small on every
-    mask — cf. feedback_distribution_comparison_rigor. Validation runs show
-    ~2–7e-4; the 0.05 bound is a loose robustness gate, not a tuned tolerance.
+    Asserted per bin and per sim, on two masks, in the signal-dominated limit. Measured
+    ~2-7e-4; the 0.05 gate is a loose robustness bound.
     """
     _ls, _ell, _bl, cl_ee, cl_bb_len, cl_ee_p, cl_bb_p, _spec, bm, _c = _validation_setup()
     npix = hp.nside2npix(_NS)
@@ -625,21 +609,17 @@ def test_purity_null_multimask():
                 seed=s + 50,
             )
             ratio = np.asarray(rec) / np.asarray(true_bb_floor)
-            # leakage is everywhere well below 5% of the lensing-BB floor
             assert np.max(np.abs(ratio)) < 0.05, (f_sky, s, np.max(np.abs(ratio)))
 
 
 @pytest.mark.slow
 def test_fidelity_recovers_input_bb():
-    """B-only input → transfer+leakage debias recovers the input BB (unbiased in the mean).
+    """B-only input: the transfer + leakage debias recovers the input BB in the mean.
 
-    Smooth-non-constant companion to the purity null. The multiplicative transfer
-    F_b must be sane (0 < F_b ≲ 1; it absorbs the beam B_ℓ² and the Wiener gain),
-    and the debias must be unbiased. Recovery is asserted on the **mean over
-    held-out sims** rather than a single realization: at the reion band (lowest
-    bin, ~few modes) a single realization scatters ±40% by cosmic variance, so a
-    single-sim assertion would test cosmic variance, not the debias. Averaging
-    isolates the (multiplicative + additive) bias the debias is meant to remove.
+    The transfer F_b absorbs the beam B_ℓ² and the Wiener gain (0 < F_b < 1.2). Recovery is
+    asserted on the mean over sims independent of those that calibrated F_b, because in the
+    lowest, few-mode bin one realization scatters ±40% by cosmic variance. Gates: 15%, and
+    25% in the lowest bins (center <= 21).
     """
     _ls, ell, _bl, cl_ee, _cl_bb_len, cl_ee_p, cl_bb_p, spec, bm, centers = _validation_setup()
     npix = hp.nside2npix(_NS)
@@ -686,7 +666,6 @@ def test_fidelity_recovers_input_bb():
         )
     )
 
-    # mean debiased recovery over held-out B-only sims (cosmic variance averaged down)
     deb = jnp.stack(
         [
             mk.debias_bandpower(
@@ -707,8 +686,7 @@ def test_fidelity_recovers_input_bb():
         ]
     )
     ratio = np.asarray(jnp.mean(deb, axis=0)) / np.asarray(true_b)
-    # mean recovery is unbiased to ~15% across the band; the lowest bin keeps
-    # the most residual cosmic variance even after averaging 4 sims → 25% there.
+    # The lowest bin keeps the most cosmic variance after averaging 3 sims.
     lowest = np.asarray(centers) <= 21
     assert np.all(np.abs(ratio[~lowest] - 1.0) < 0.15), ratio
     assert np.all(np.abs(ratio[lowest] - 1.0) < 0.25), ratio
@@ -716,26 +694,15 @@ def test_fidelity_recovers_input_bb():
 
 @pytest.mark.slow
 def test_namaster_mean_bandpower_crosscheck():
-    """Cross-check the masked-Wiener BB normalization against NaMaster (MASTER).
+    """NaMaster's decoupled BB matches the analytic input to 30% in the median above ℓ=40.
 
-    NaMaster's mode-coupling-corrected pseudo-Cℓ is a non-differentiable,
-    independent estimator; this validates the *mean bandpower normalization* (a
-    different axis from purity). A **B-only** input sim is used, so there is no
-    E→B mixing and ``purify_b=False`` (plain MASTER) is the right, robust choice
-    — purification on a sharp binary mask is both unnecessary here and
-    numerically fragile. Skips if pymaster is not installed.
+    A B-only sim on a sharp mask, so plain MASTER (``purify_b=False``) applies.
 
     .. warning::
-       **CIRCULAR AS WRITTEN — do not trust this as a masked-Wiener gate.**
-       ``transfer_function(rec[None, :], true_b)`` returns ``rec / true_b``, so
-       ``debiased`` below equals ``true_b`` *identically* for a single sim. What is
-       actually asserted is "NaMaster's decoupled BB matches the analytic input BB
-       to 30% in the median above ℓ=40" — a NaMaster-vs-truth check with the
-       masked-Wiener estimator algebraically cancelled out of it. A real gate needs
-       a transfer frozen on an *independent* B-only ensemble, as
-       :func:`test_fidelity_recovers_input_bb` does. Left in place (it is a valid,
-       if weak, NaMaster sanity check) rather than silently "fixed"; the
-       non-circular pattern lives in ``tests/test_pseudo_cl.py``.
+       This does not test the masked-Wiener estimator.
+       ``transfer_function(rec[None, :], true_b)`` is ``rec / true_b`` for a single sim, so
+       ``debiased`` equals ``true_b`` identically. The Wiener normalization is tested by
+       :func:`test_fidelity_recovers_input_bb`, with a transfer from independent sims.
     """
     pymaster = pytest.importorskip("pymaster")
     _ls, ell, _bl, _cl_ee, _cl_bb_len, cl_ee_p, cl_bb_p, spec, bm, centers = _validation_setup()
@@ -744,13 +711,11 @@ def test_namaster_mean_bandpower_crosscheck():
     mask = mk.galactic_mask(_NS, 0.6)
     invn = mk.inv_noise_map(jnp.ones(npix), var_pix, mask=mask)
 
-    # one B-only sim (no E → no leakage; purification unnecessary)
     b = cmb_b_alm(spec, 0.05, _LMAX, seed=7)
     qu = np.asarray(cmb_eb_qu(jnp.zeros_like(b), b, _FWHM, _LMAX, _NS))
     qu = qu + np.random.default_rng(7).standard_normal((2, npix)) * np.sqrt(var_pix)
 
-    # NaMaster MASTER BB on the same mask + binning
-    # field lmax must match the bin lmax (NmtField defaults to 3·nside−1)
+    # NmtField's lmax must match the bin lmax (it defaults to 3·nside−1).
     fld = pymaster.NmtField(np.asarray(mask), [qu[0], qu[1]], spin=2, purify_b=False, lmax=_LMAX)
     edges = _make_bin_edges(_ELL_MIN, _ELL_MAX, 2, 20)
     bpws = np.full(_LMAX + 1, -1, dtype=int)
@@ -763,7 +728,7 @@ def test_namaster_mean_bandpower_crosscheck():
     cl_nmt = wsp.decouple_cell(pymaster.compute_coupled_cell(fld, fld))[3]  # BB
     nmt_b = cl_nmt[: len(centers)]
 
-    # masked-Wiener debiased (transfer-only; B-only so no E leakage to subtract)
+    # Equal to true_b by construction (see the warning above).
     cl_bb_true = jnp.clip(spec.cl_bb(jnp.asarray(ell, dtype=float), 0.05), 0.0, None)
     true_b = mk.bin_spectrum(cl_bb_true, bm, _ELL_MIN)
     rec = mk.bin_spectrum(
@@ -773,8 +738,7 @@ def test_namaster_mean_bandpower_crosscheck():
     )
     debiased = np.asarray(rec / mk.transfer_function(rec[None, :], true_b))
 
-    # both estimate the same sky BB → agree in the mean over the well-measured
-    # band (skip the lowest, few-mode bins where single-sim scatter is large)
+    # Skip the lowest, few-mode bins, where single-sim scatter is large.
     sel = np.asarray(centers) > 40
     ratio = debiased[sel] / nmt_b[sel]
     assert np.all(np.isfinite(ratio))
@@ -787,11 +751,9 @@ def test_namaster_mean_bandpower_crosscheck():
 
 
 def test_smooth_gal_cut_mask_is_differentiable_in_both_parameters():
-    """The whole point: gal_cut_mask/galactic_mask carry no gradient at all.
+    """The sigmoid mask's f_sky has finite gradients in the cut latitude and the width.
 
-    Both threshold with a numpy comparison, so ``d f_sky / d b_cut`` does not
-    exist for them. The sigmoid family is smooth in the cut latitude *and* in
-    the width, which is what lets sky coverage be a design coordinate.
+    gal_cut_mask / galactic_mask threshold with a comparison and carry no gradient.
     """
     import jax
 
@@ -814,14 +776,11 @@ def test_smooth_gal_cut_mask_f_sky_is_monotone_and_bounded():
 
 
 def test_smooth_mask_approaches_the_sharp_cut_as_width_shrinks():
-    """The family really is a smoothing of gal_cut_mask -- but pixelization floors it.
+    """The sigmoid mask tends to gal_cut_mask as the width shrinks, in f_sky.
 
-    Measured |f_sky - sharp| at nside=32, cut 25 deg: 9.1e-3 / 4.7e-3 / 4.5e-3 /
-    1.1e-5 at width = 5 / 1 / 0.5 / 0.05 deg. Note the **plateau** near 4.5e-3
-    between widths 1 and 0.5: once the taper is narrower than the HEALPix ring
-    spacing it stops being resolved, and only below that does it collapse onto
-    the sharp cut. That floor is pixelization, not an implementation defect, and
-    it is the other half of why width_deg should stay at or above a pixel scale.
+    Measured |f_sky - sharp| at nside=32, cut 25 deg: 9.1e-3 / 4.7e-3 / 4.5e-3 / 1.1e-5 at
+    width 5 / 1 / 0.5 / 0.05 deg. It plateaus once the taper is narrower than the HEALPix
+    ring spacing, so width_deg should stay at or above a pixel scale.
     """
     nside = 32
     sharp = np.asarray(mk.gal_cut_mask(nside, 25.0)).mean()
@@ -848,7 +807,7 @@ def test_admission_rank_and_level_sets_reproduce_a_nested_family():
 
 
 def test_level_set_mask_f_sky_is_monotone_in_t():
-    """No folds along the design coordinate for an optimizer to catch on."""
+    """f_sky does not increase with t, so the design coordinate has no folds."""
     nside = 32
     rank = mk.admission_rank(
         jnp.stack([mk.gal_cut_mask(nside, c) for c in (10.0, 20.0, 30.0, 40.0)]))
@@ -857,17 +816,13 @@ def test_level_set_mask_f_sky_is_monotone_in_t():
 
 
 def test_admission_rank_rejects_a_non_nested_family():
-    """A non-nested stack still sums to a plausible-looking field -- so it raises.
+    """A non-nested stack raises, unless check=False.
 
-    This is the silent-wrong-answer case: without the check the rank field is a
-    well-formed array and level_set_mask returns a well-formed mask, but the
-    level sets are no longer the input masks and interpolating between them
-    means nothing.
+    Its rank field would look well-formed, but the level sets would not be the input masks.
     """
     nside = 32
     overlapping = jnp.stack([mk.gal_cut_mask(nside, 20.0),
                              1.0 - mk.gal_cut_mask(nside, 40.0)])
     with pytest.raises(ValueError, match="not nested"):
         mk.admission_rank(overlapping)
-    # ...and is computable when the caller takes responsibility
     assert mk.admission_rank(overlapping, check=False).shape == (hp.nside2npix(nside),)

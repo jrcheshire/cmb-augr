@@ -1,33 +1,28 @@
 """Calibrate the Galactic dust + synchrotron optical-loading normalizations.
 
-One-time, offline. Computes the science-region (GAL070, f_sky ≈ 0.70) mean of
-the Planck component-separated Galactic emission products and prints a
-config-ready block of constants for ``augr.config.GALACTIC_LOADING``. The
-runtime ``extra_loading`` (``augr.loading.make_galactic_extra_loading``) then
-reads those baked constants only — it never touches a map.
+Averages Planck component-separated maps over the region allowed by a Galactic mask and
+prints the constants held in ``augr.config.GALACTIC_LOADING``, which
+``augr.loading.make_galactic_extra_loading`` uses. The inputs are total-intensity
+brightness, distinct from the polarized C_ell foreground amplitudes:
 
-Sources (all peer-reviewed Planck products; the loading uses TOTAL-INTENSITY
-brightness, distinct from the polarized C_ℓ foreground amplitudes):
+- Dust: Planck GNILC dust model tau_353 (at 353 GHz, dimensionless), T_d [K] and beta_d,
+  nside 2048, RING.
+- Synchrotron: Planck 2015 Commander amplitude I_ML [uK_RJ] at 408 MHz, nside 256, NESTED;
+  extrapolated to the band with ``--sync-beta``.
+- Region: Planck HFI Galactic-plane mask, column ``--gal-col`` (default 3 = GAL070,
+  f_sky 0.70), nside 2048, NESTED.
 
-- **Dust** — Planck GNILC dust model (the product PySM d10/d11/d12 are built
-  on): τ_353 (Opacity), T_d (Temperature), β_d (Spectral-Index) maps, NSIDE
-  2048, RING. τ_353 is dimensionless at NU_REF = 353 GHz.
-- **Synchrotron** — Planck 2015 Commander synchrotron amplitude I_ML [µK_RJ]
-  at NU_REF = 408 MHz, NSIDE 256, NESTED. Extrapolated to band with
-  β_s = −3.1 (a long lever arm, but the term is negligible in-band).
-- **Region** — Planck HFI galactic-plane mask, GAL070 column (f_sky 0.7005),
-  matching the probe-study fiducial f_sky = 0.7.
-
-None of the maps ship with augr; fetch them once from the Planck Legacy Archive
-and pass their paths.
+The maps do not ship with augr. Download them from the Planck Legacy Archive under the
+default file names listed below and run from that directory, or pass their paths.
 
 Usage:
+    pixi run python scripts/calibrate_galactic_loading.py
     pixi run python scripts/calibrate_galactic_loading.py \\
-        --tau  <...>/planck/COM_CompMap_Dust-GNILC-Model-Opacity_2048_R2.01.fits \\
-        --tdust <...>/COM_CompMap_Dust-GNILC-Model-Temperature_2048_R2.01.fits \\
-        --beta  <...>/COM_CompMap_Dust-GNILC-Model-Spectral-Index_2048_R2.01.fits \\
-        --sync  <...>/COM_CompMap_Synchrotron-commander_0256_R2.00.fits \\
-        --mask  <...>/HFI_Mask_GalPlane-apo0_2048_R2.00.fits
+        --tau maps/COM_CompMap_Dust-GNILC-Model-Opacity_2048_R2.01.fits \\
+        --tdust maps/COM_CompMap_Dust-GNILC-Model-Temperature_2048_R2.01.fits \\
+        --beta maps/COM_CompMap_Dust-GNILC-Model-Spectral-Index_2048_R2.01.fits \\
+        --sync maps/COM_CompMap_Synchrotron-commander_0256_R2.00.fits \\
+        --mask maps/HFI_Mask_GalPlane-apo0_2048_R2.00.fits
 """
 
 from __future__ import annotations
@@ -38,7 +33,7 @@ import healpy as hp
 import numpy as np
 from astropy.io import fits
 
-# File names in the working directory; download each once from the PLA:
+# Default file names. Download URL:
 #   https://pla.esac.esa.int/pla/aio/product-action?MAP.MAP_ID=<filename>
 DEF_TAU = "COM_CompMap_Dust-GNILC-Model-Opacity_2048_R2.01.fits"
 DEF_SYNC = "COM_CompMap_Synchrotron-commander_0256_R2.00.fits"
@@ -50,8 +45,10 @@ BAD = -1.6375e30  # Planck BAD_DATA sentinel
 
 
 def _read_field(path: str, candidates: tuple[str, ...], nest_out: bool):
-    """Read the first matching named column, else column 0; return RING/NESTED
-    as requested. Prints the resolved field name for provenance."""
+    """Read the first column named in ``candidates`` (else column 0), as NESTED if ``nest_out``.
+
+    Prints the column used.
+    """
     names = [c.name.upper() for c in fits.open(path)[1].columns]
     field = 0
     resolved = names[0]
@@ -66,7 +63,7 @@ def _read_field(path: str, candidates: tuple[str, ...], nest_out: bool):
 
 
 def _region_mean(vals: np.ndarray, mask: np.ndarray) -> float:
-    """Mean over mask==1 pixels, dropping BAD_DATA / non-finite."""
+    """Mean over pixels with mask > 0, dropping BAD_DATA and non-finite values."""
     keep = (mask > 0) & np.isfinite(vals) & (vals > BAD * 0.5)
     return float(np.mean(vals[keep]))
 
@@ -85,7 +82,7 @@ def main() -> None:
     args = p.parse_args()
 
     print("Reading maps (field resolution shown for provenance):")
-    # GNILC dust products: RING, NSIDE 2048.
+    # GNILC dust products, RING.
     tau = _read_field(args.tau, ("TAU353",), nest_out=False)
     tdust = _read_field(args.tdust, ("TEMP", "TEMPERATURE"), nest_out=False)
     beta = _read_field(args.beta, ("BETA", "SPECTRAL-INDEX"), nest_out=False)
@@ -99,7 +96,7 @@ def main() -> None:
     mask_ring = (mask_ring > 0.5).astype(float)
     fsky = float(np.mean(mask_ring))
 
-    # Commander synchrotron I_ML [µK_RJ], NESTED NSIDE 256 -> RING, mask ud_grade.
+    # Commander synchrotron I_ML [µK_RJ], read as RING; mask degraded to its nside.
     sync_uK = _read_field(args.sync, ("I_ML", "I_MEAN"), nest_out=False)
     nside_sync = hp.npix2nside(sync_uK.size)
     mask_sync = hp.ud_grade(mask_ring, nside_sync, order_in="RING", order_out="RING")
@@ -110,7 +107,7 @@ def main() -> None:
     dust_T = _region_mean(tdust, mask_ring)
     sync_T_ref_K = _region_mean(sync_uK, mask_sync) * 1e-6  # µK -> K
 
-    # Provenance / cross-checks.
+    # Cross-checks.
     print(f"\nRegion: GAL{args.gal_col}-col, f_sky = {fsky:.4f}")
     print(
         f"  tau_353  full-sky mean/median = "
@@ -121,12 +118,12 @@ def main() -> None:
     print("  (Planck Int. XLVIII 2016 high-lat diffuse τ_353 ~ 1e-6..1e-5)")
 
     print("\n# --- paste into augr/config.py: GALACTIC_LOADING ---")
-    print(f"TAU_353         = {tau_353:.4e}   # GNILC Opacity, GAL070 mean")
-    print(f"DUST_BETA       = {dust_beta:.4f}     # GNILC Spectral-Index, GAL070 mean")
-    print(f"DUST_T_K        = {dust_T:.4f}    # GNILC Temperature [K], GAL070 mean")
-    print(f"SYNC_T_REF_K    = {sync_T_ref_K:.4e}   # Commander I_ML [K_RJ], GAL070 mean")
-    print("SYNC_NU_REF_GHZ = 0.408      # Commander NU_REF = 408 MHz")
-    print(f"SYNC_BETA       = {args.sync_beta}       # RJ index (FIDUCIAL_BK15 beta_sync)")
+    print(f'    "tau_353":         {tau_353:.4e},  # GNILC Opacity, GAL070 mean')
+    print(f'    "beta_d":          {dust_beta:.4f},  # GNILC Spectral-Index, GAL070 mean')
+    print(f'    "T_d":             {dust_T:.3f},  # GNILC Temperature [K], GAL070 mean')
+    print(f'    "T_sync_ref_K":    {sync_T_ref_K:.3f},  # Commander I_ML [K_RJ], GAL070 mean')
+    print(f'    "beta_s":          {args.sync_beta},  # RJ index (FIDUCIAL_BK15 beta_sync)')
+    print('    "sync_nu_ref_ghz": 0.408,  # Commander NU_REF = 408 MHz')
 
 
 if __name__ == "__main__":

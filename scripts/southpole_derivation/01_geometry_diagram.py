@@ -1,11 +1,10 @@
-"""Stop 1 geometry diagram: celestial sphere from the South Pole observer.
+"""Diagram of the sky seen from the South Pole.
 
-Polar projection: r = 90 deg + dec = altitude. The BICEP CMB field is
-shown as a shaded arc. A representative diurnal circle (dec=-55 deg,
-elevation=55 deg) is highlighted, with a boresight star and a deck-angle
-rotation arc at the boresight.
+Polar projection with r = 90 deg + dec = altitude. Shows the BICEP CMB field, a diurnal
+circle at dec = -55 deg, a boresight pointing on it and the sense of deck rotation. Writes
+01_pole_sky.png next to this script, for 01_geometry.md. No options.
 
-Run from the augr pixi env:
+Usage:
     pixi run python scripts/southpole_derivation/01_geometry_diagram.py
 """
 from __future__ import annotations
@@ -60,7 +59,6 @@ def main() -> None:
     arc_r_polar = np.sqrt(arc_x ** 2 + arc_y ** 2)
     arc_theta_polar = np.arctan2(arc_y, arc_x)
     ax.plot(arc_theta_polar, arc_r_polar, color="k", lw=1.2)
-    # Arrow head at the end of the arc.
     head_idx = -1
     tail_idx = -8
     ax.annotate(

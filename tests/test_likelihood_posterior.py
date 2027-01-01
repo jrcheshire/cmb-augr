@@ -1,4 +1,4 @@
-"""Fast tests for the Phase B prior + posterior assembly (no sampling)."""
+"""Tests of the likelihood priors, parameter transforms and posterior (no sampling)."""
 
 from __future__ import annotations
 
@@ -142,9 +142,8 @@ class TestPosterior:
     def test_hl_grad_nan_at_fiducial_finite_off(
         self, signal_model, instrument, model, fid_vec, free_names
     ):
-        # The pinned Phase B property: the HL gradient is NaN exactly at the Asimov
-        # fiducial (degenerate per-bin eigh) but finite once the chain is off it,
-        # which is why the NUTS sampler must init off-fiducial.
+        # The HL gradient is NaN exactly at the fiducial (degenerate per-bin eigh) and finite
+        # off it, so samplers must start off the fiducial.
         hl = HLLikelihood.from_forecast(signal_model, instrument, fid_vec)
         prior = GaussianPrior.from_priors(free_names, FIDUCIAL, {})
         t = PositivityTransform.from_names(free_names, positive_params=frozenset())
@@ -153,7 +152,6 @@ class TestPosterior:
         assert np.all(np.isnan(np.asarray(jax.grad(post.log_prob)(u_fid))))
         g_off = jax.grad(post.log_prob)(u_fid + 0.3)
         assert np.all(np.isfinite(np.asarray(g_off)))
-        # log_prob value is finite at the fiducial (only the gradient degenerates).
         assert np.isfinite(float(post.log_prob(u_fid)))
 
 

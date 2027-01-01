@@ -1,31 +1,10 @@
-"""nilc_forecast.py — turn NILC cleaned maps into σ(r) and the FG-leakage bias Δr.
+"""nilc_forecast.py — from cleaned maps to σ(r) and the foreground bias Δr.
 
-Bridges :mod:`augr.nilc` to the Fisher forecast. Two steps:
-
-1. :func:`nilc_spectra` projects the FG-only / noise-only / CMB-only map sets
-   through the *same* ILC weights (:meth:`augr.nilc.NILCResult.project`) and forms
-   their B-mode auto/cross spectra:
-
-   * ``nl_post``        — post-NILC noise ``N_ℓ^{BB}`` (noise-only projection),
-   * ``cl_residual_fg`` — residual foreground ``ΔC_ℓ`` (FG-only projection),
-   * ``cl_cleaned``     — the cleaned total BB (diagnostic),
-   * ``transfer``       — cleaned-CMB / common-resolution-CMB (signal-loss check).
-
-   The cleaned map lives at the common resolution ``B_c``, so the spectra are
-   deconvolved by ``B_c²`` to the beam-free form that
-   :class:`augr.fisher.FisherForecast` (and ``SignalModel``) assume.
-
-2. :func:`nilc_forecast` mirrors ``scripts/validate_carones.run_fisher_variants``:
-   ``cleaned_map_instrument`` + ``NullForegroundModel`` + ``SignalModel`` with the
-   residual template, feeding ``nl_post`` as ``external_noise_bb``. It returns σ(r)
-   under (baseline / flat-A_res / Gaussian-A_res), and the FG-leakage bias **Δr**
-   from :meth:`FisherForecast.bias_from_truth_model` — the debias-OFF primary bias
-   (the residual is left unmodelled in the fit), with the A_res runs as the
-   debias-ON companion.
-
-f_sky correction: the B-mode spectra are divided by ``f_sky`` (= 1 full-sky in v1).
-The signal-loss transfer is validated ≈ 1 by Stage 3; it is reported here and only
-applied (dividing through ``nl_post`` / ``cl_residual_fg``) if ``apply_transfer``.
+:func:`nilc_spectra` projects the noise-only, foreground-only and CMB-only map
+sets through the weights of a completed cleaning and forms beam-free B-mode
+spectra. :func:`nilc_forecast` passes them to
+:func:`augr.forecast.forecast_from_spectra`. Works for any
+:class:`augr.cleaning.CleanerResult`.
 """
 
 from __future__ import annotations
@@ -42,7 +21,7 @@ from .nilc import common_resolution_b_alm
 
 
 def cl_bb(b_alm, lmax: int, b_alm2=None, f_sky: float = 1.0) -> np.ndarray:
-    """B-mode auto (or cross) ``C_ℓ`` from B-only alm, with a 1/f_sky correction."""
+    """B-mode auto (or cross) ``C_ℓ / f_sky``, ``ℓ = 0..lmax``, from healpy-ordered B alm."""
     import healpy as hp
 
     a1 = np.asarray(b_alm)
@@ -52,7 +31,7 @@ def cl_bb(b_alm, lmax: int, b_alm2=None, f_sky: float = 1.0) -> np.ndarray:
 
 @dataclass(frozen=True)
 class NILCSpectra:
-    """B-mode spectra extracted from a NILC run, beam-deconvolved to ``B_c``-free.
+    """B-mode spectra of a cleaned map, deconvolved by the common beam.
 
     Attributes
     ----------
@@ -61,11 +40,11 @@ class NILCSpectra:
     cl_cleaned
         Cleaned total BB (diagnostic).
     nl_post
-        Post-NILC noise ``N_ℓ^{BB}`` → ``external_noise_bb``.
+        Post-separation noise ``N_ℓ^{BB}``.
     cl_residual_fg
-        Residual foreground ``ΔC_ℓ`` → A_res template and Δr source.
+        Residual foreground ``C_ℓ^{BB}``, the ``A_res`` template and Δr source.
     transfer
-        Cleaned-CMB / common-resolution-CMB transfer (≈ 1 if no signal loss).
+        Cleaned-CMB / input-CMB transfer (≈ 1 if no signal loss).
     common_fwhm_arcmin
         Common resolution the maps were brought to (the deconvolved beam).
     f_sky
@@ -91,21 +70,23 @@ def nilc_spectra(
     f_sky: float = 1.0,
     deconvolve_common_beam: bool = True,
 ) -> NILCSpectra:
-    """Project FG/noise/CMB-only maps through the NILC weights → beam-free BB spectra.
+    """Project noise/FG/CMB-only maps through the cleaning weights → beam-free BB spectra.
 
     Parameters
     ----------
     result
-        A completed :class:`augr.nilc.NILCResult` (weights derived from the total).
-    total_qu, noise_qu, fg_qu, cmb_qu
-        The matched ``(n_band, 2, npix)`` map sets: full data, noise-only, FG-only,
-        CMB-only. ``total_qu`` is only used for the diagnostic ``cl_cleaned``.
+        A completed cleaning (weights derived from the total maps).
+    total_qu
+        Full-data maps. Unused: ``cl_cleaned`` comes from
+        ``result.cleaned_b_alm``.
+    noise_qu, fg_qu, cmb_qu
+        Matching noise-only, FG-only and CMB-only maps, ``(n_band, 2, npix)``.
     f_sky
         Observed sky fraction (1/f_sky correction on every spectrum).
     deconvolve_common_beam
-        Divide ``nl_post`` / ``cl_residual_fg`` / ``cl_cleaned`` by ``B_c²`` so they
-        are beam-free (required by ``FisherForecast``). Leave on unless the caller
-        wants the at-resolution spectra.
+        Divide the spectra by the common beam squared, as ``FisherForecast``
+        requires. ``B_ℓ²`` is floored at 1e-8, so the spectra are too low at ℓ
+        where the beam is smaller than that.
     """
     lmax = result.lmax
     ells = np.arange(lmax + 1)
@@ -115,7 +96,7 @@ def nilc_spectra(
     cleaned_fg = result.project(fg_qu)
     cleaned_cmb = result.project(cmb_qu)
 
-    # Reference: the CMB brought to common resolution but NOT ILC-combined.
+    # Reference: the CMB at common resolution, not ILC-combined.
     cmb_common, _ = common_resolution_b_alm(
         cmb_qu,
         result.beam_fwhm_arcmin,
@@ -152,21 +133,13 @@ def nilc_spectra(
 
 
 def nilc_leakage_correlation(result: CleanerResult, fg_qu, *, f_sky: float = 1.0):
-    """Cross-correlation ρ_ℓ between the cleaned FG residual and the input FG.
+    """Correlation ρ_ℓ between the cleaned FG residual and the input FG.
 
-    Projects the FG-only maps through the ILC weights, then correlates the cleaned
-    residual against the common-resolution input foreground at the lowest-frequency
-    (most FG-dominated) band. Characterizes the *morphology* of the residual:
-
-    * ``ρ → 1`` would indicate a single-component leakage that is essentially a
-      rescaling of one band (e.g. resolution-limited under-cleaning of one FG).
-    * ``ρ → 0`` is the usual multi-band-ILC case: with enough channels the ILC nulls
-      the dominant FG components, so the surviving residual is the *spatial-SED-
-      variation* leakage, which is decorrelated from any single input band (it is
-      not noise — it is FG, just not coherent with one band's morphology).
-
-    Diagnostic only (the bias-relevant quantity is the residual auto-spectrum that
-    feeds Δr). Returns ``(ells, rho)`` with ``ells = 0..lmax``.
+    The reference is the first band (``fg_qu[0]``, the lowest frequency by
+    convention) at the common resolution. ρ near 1 means the residual is a
+    rescaled copy of that band; ρ near 0 is typical with many bands, where the
+    residual comes from spatial variation of the SEDs. Returns ``(ells, rho)``
+    with ``ells = 0..lmax``.
     """
     lmax = result.lmax
     cleaned_fg = result.project(fg_qu)
@@ -184,11 +157,10 @@ def nilc_leakage_correlation(result: CleanerResult, fg_qu, *, f_sky: float = 1.0
 
 
 def analytic_mv_noise_floor(w_inv, beam_fwhm_arcmin, lmax: int) -> np.ndarray:
-    """Beam-deconvolved inverse-variance ILC noise floor ``1/Σ_b B_b²/w_inv_b``.
+    """Beam-deconvolved inverse-variance noise floor ``1/Σ_b B_b²/w_inv_b``, ``ℓ = 0..lmax``.
 
-    The best a (per-ℓ, a=1) ILC can do against independent per-band white noise
-    ``w_inv_b`` with Gaussian beams. Post-NILC noise approaches this in the
-    noise-dominated regime; needlet banding makes the match piecewise.
+    The lowest noise a unit-response ILC can reach for independent per-band white
+    noise power ``w_inv_b`` [μK²] and Gaussian beams of FWHM ``beam_fwhm_arcmin``.
     """
     ells = jnp.arange(lmax + 1, dtype=float)
     inv = jnp.zeros_like(ells)
@@ -211,25 +183,15 @@ def nilc_forecast(
     delensed_bb=None,
     delensed_bb_ells=None,
 ) -> dict:
-    """σ(r) variants + the FG-leakage bias Δr from a :class:`NILCSpectra`.
+    """σ(r) variants and the foreground bias Δr from a :class:`NILCSpectra`.
 
-    A thin shim over :func:`augr.forecast.forecast_from_spectra`: unpacks the
-    ``NILCSpectra`` (``nl_post`` → beam-free ``external_noise_bb``,
-    ``cl_residual_fg`` → the ``A_res`` template, ``transfer`` reported / optionally
-    applied) and returns the legacy dict via :meth:`ForecastResult.as_dict`.
+    Passes the spectra to :func:`augr.forecast.forecast_from_spectra`, which
+    documents the options, and returns its
+    :class:`~augr.forecast.ForecastResult` as a dict.
 
-    ``delta_r`` is the linear bias on the *baseline* fit's r induced by the
-    unmodelled residual (debias-OFF, primary). The flat / Gaussian-A_res σ(r) are
-    the debias-ON companion (residual fit with a nuisance amplitude).
-
-    ``delensed_bb`` / ``delensed_bb_ells`` (optional): a self-consistent residual
-    lensing ``C_ℓ^{BB}`` (e.g. ``iterate_delensing(...).cl_bb_res`` on its ``ls``
-    grid) to use in place of the ``A_lens`` lensing multiplier. ``delensed_bb_ells``
-    must span ``[ell_min, ell_max]``. Without it the forecast sits on the full
-    lensing-B floor (fine for the lensing-independent Δr, but it inflates σ(r)).
-
-    Returns a dict of printable scalars (σ(r) baseline/flat/gauss, σ(A_res),
-    delta_r, transfer_mean, the (r, A_res) condition number, and the inputs used).
+    Without ``delensed_bb`` / ``delensed_bb_ells`` (e.g. ``cl_bb_res`` and ``ls``
+    from ``iterate_delensing``) the forecast includes the full lensing B-mode
+    variance, which inflates σ(r).
     """
     return forecast_from_spectra(
         nl_ells=spectra.ells,

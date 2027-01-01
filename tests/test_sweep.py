@@ -1,4 +1,4 @@
-"""Tests for augr.sweep -- jax.vmap wrappers over the differentiable forward."""
+"""Tests for augr.sweep: vmapped sweeps match a serial loop over sigma(r) calls."""
 
 from __future__ import annotations
 
@@ -65,9 +65,9 @@ def design_args(ctx):
 
 class TestChannelSweeps:
     def test_n_det_vmap_matches_serial_loop(self, ctx):
-        """sigma_r_over_n_det == [sigma_r_from_channels(scale * n_det, ...) for scale]."""
+        """sigma_r_over_n_det equals a loop over sigma_r_from_channels (rtol 1e-12)."""
         scales = jnp.array([0.5, 1.0, 1.5, 2.0])
-        n_det_grid = scales[:, None] * ctx.n_det  # shape (4, n_chan)
+        n_det_grid = scales[:, None] * ctx.n_det  # (4, n_chan)
 
         vmap_result = sigma_r_over_n_det(
             n_det_grid, ctx.net, ctx.beam, ctx.eta, ctx,
@@ -134,8 +134,8 @@ class TestDesignSweeps:
     def test_aperture_vmap_matches_serial_loop(self, ctx, design_args):
         apertures = jnp.array([1.0, 1.5, 2.0, 3.0, 5.0])
 
-        # Bind the array kwargs (net_override, eta_total) before vmap so they
-        # aren't themselves vmapped along their leading channel axis.
+        # net_override and eta_total are bound here because jax.vmap would
+        # otherwise map over their leading channel axis.
         sweep = vmap_design(
             "aperture_m",
             net_override=design_args["net_override"],
@@ -175,7 +175,7 @@ class TestDesignSweeps:
             eta_total=design_args["eta_total"],
         )
         vmap_result = sweep(
-            jnp.asarray(1.5),  # aperture scalar
+            jnp.asarray(1.5),  # aperture_m
             f_grid,
             design_args["fp_diameter_m"],
             design_args["area_fractions"],
@@ -206,7 +206,7 @@ class TestDesignSweeps:
 
 class TestGradComposition:
     def test_jax_grad_through_aperture_sweep(self, ctx, design_args):
-        """jax.grad of a reduction of vmap'd sigma_r_over_aperture is finite."""
+        """jax.grad of the summed aperture sweep is finite and nonzero."""
         apertures = jnp.array([1.0, 2.0, 3.0])
         sweep = vmap_design(
             "aperture_m",
@@ -241,4 +241,4 @@ class TestFactoryErrors:
 
     def test_vmap_design_rejects_unknown_axis(self):
         with pytest.raises(ValueError, match="axis must be one of"):
-            vmap_design("aperture")  # close, but the right name is aperture_m
+            vmap_design("aperture")  # the axis name is aperture_m

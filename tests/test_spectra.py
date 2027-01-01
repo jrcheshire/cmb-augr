@@ -50,7 +50,7 @@ def test_cl_bb_positive(spectra):
 
 
 def test_lensing_peak_ell(spectra):
-    """Lensing BB peaks around ell ~ 100-200 (recombination)."""
+    """The lensing C_ell^BB below ell = 400 peaks between 80 and 250."""
     ells = jnp.arange(2, 400)
     cl = spectra.cl_lensing(ells)
     peak_ell = int(ells[jnp.argmax(cl)])
@@ -77,10 +77,9 @@ def test_out_of_range_returns_zero(spectra):
 
 
 def test_interpolation_at_integer_ells(spectra):
-    """Interpolation at exact integer ells matches stored values."""
+    """Interpolation at integer ells matches the values in the template file."""
     ells = jnp.array([50.0, 100.0, 150.0])
     cl_lens_interp = spectra.cl_lensing(ells)
-    # Load raw data to cross-check
     raw = np.loadtxt(DEFAULT_LENS_FILE, comments="#")
     for i, ell in enumerate([50, 100, 150]):
         raw_val = raw[raw[:, 0] == ell, 1][0]
@@ -88,11 +87,23 @@ def test_interpolation_at_integer_ells(spectra):
 
 
 def test_lensing_template_matches_delensing_lensed_bb(spectra):
-    """The signal-model lensing template and the delensing set's lensed BB are one
-    spectrum (both CAMB at set_for_lmax(5000)). A template run at lmax 500 was 8-10%
-    low at l <= 300. Measured 6.4e-7 (6-digit file precision)."""
+    """The signal-model lensing template equals the delensing set's lensed BB.
+
+    Both are CAMB at set_for_lmax(5000); lmax 500 would be 8-10% low at l <= 300.
+    Measured 6.4e-7 (6-digit file precision), gate 5e-6.
+    """
     from augr.delensing import _interp_at, load_lensing_spectra
 
     ells = jnp.arange(2, 501, dtype=float)
     ref = _interp_at(load_lensing_spectra().cl_bb_len, ells)
     np.testing.assert_allclose(np.asarray(spectra.cl_lensing(ells)), np.asarray(ref), rtol=5e-6)
+
+
+@pytest.mark.slow
+def test_generate_with_camb_reproduces_the_shipped_templates(spectra, tmp_path):
+    """CAMB at the default cosmology gives the packaged lensing and tensor BB (rtol 1e-3)."""
+    pytest.importorskip("camb")
+    made = CMBSpectra.generate_with_camb(str(tmp_path))
+    ells = jnp.arange(2, 501, dtype=float)
+    np.testing.assert_allclose(made.cl_lensing(ells), spectra.cl_lensing(ells), rtol=1e-3)
+    np.testing.assert_allclose(made.cl_tensor_r1(ells), spectra.cl_tensor_r1(ells), rtol=1e-3)

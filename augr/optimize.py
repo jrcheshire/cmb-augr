@@ -1,31 +1,17 @@
-"""
-optimize.py — Differentiable Fisher forecast for gradient-based instrument optimization.
+"""Differentiable sigma(r) for gradient-based instrument optimization.
 
-Provides a functional interface where sigma(r) is a differentiable function
-of continuous instrument parameters (detector counts, NETs, beam sizes,
-telescope geometry). This enables gradient-based optimization of telescope
-designs via jax.grad.
+Instrument parameters enter the Fisher matrix only through the noise covariance; the
+Jacobian depends on the foreground and cosmological parameters and the channel
+frequencies. It is computed once (:func:`make_optimization_context`), and only the
+noise -> covariance -> Fisher path is traced.
 
-The key insight: instrument parameters enter the Fisher calculation only
-through the noise covariance. The data vector and Jacobian depend on
-foreground/cosmological parameters and channel frequencies (structural),
-not on detector counts, NETs, or beams. So the Jacobian can be pre-computed
-once, and only the noise → covariance → Fisher path needs to be traced.
-
-Two tiers:
-  - **Tier 1** (sigma_r_from_channels): Optimize channel-level parameters
-    directly — n_det (float), NET, beam FWHM. Fastest for "given these
-    frequencies, how should I allocate detectors?"
-  - **Tier 2** (sigma_r_from_design): Optimize telescope design parameters
-    — aperture, f_number, focal plane diameter, area fractions — that
-    derive channel parameters via the physics.
+- :func:`sigma_r_from_channels`: detector counts, NETs, beams and efficiencies.
+- :func:`sigma_r_from_design`: aperture, f-number, focal-plane diameter, area fractions.
+- :func:`sigma_r_from_external_cov`: a given bandpower covariance.
 
 Usage:
-    from augr.optimize import make_optimization_context, sigma_r_from_channels
-
     ctx = make_optimization_context(instrument, fg_model, cmb, fiducial,
                                     priors, fixed_params)
-    # Gradient of sigma(r) w.r.t. detector counts:
     grad_fn = jax.grad(sigma_r_from_channels, argnums=0)
     d_sigma_d_ndet = grad_fn(ctx.n_det, ctx.net, ctx.beam, ctx.eta,
                              ctx, mission_years=5.0, f_sky=0.7)
@@ -61,7 +47,7 @@ from augr.telescope import (
     photon_noise_net_jax,
 )
 
-# Backward-compat alias; new code should use _fisher_from_blocks directly.
+# Alias of fisher._fisher_from_blocks.
 _fisher_from_blocks_solve = _fisher_from_blocks
 
 
@@ -72,27 +58,21 @@ def _combined_white_nl_bb(n_det: jnp.ndarray,
                           ells: jnp.ndarray,
                           mission_years: float,
                           f_sky: float) -> jnp.ndarray:
-    """Inverse-variance-combined *white* polarization noise N_l^BB.
+    """Inverse-variance-combined white polarization noise N_l^BB [uK^2 sr] on ``ells``.
 
-    White (no 1/f) by design: the QE reconstruction is dominated by the E/B lensing
-    peak (l ~ 500-2000) where 1/f is negligible, and it keeps the context-build
-    reference solve consistent with the per-design eval regardless of the
-    covariance-side ``knee_ell``.
+    1/f is left out: the QE reconstruction is dominated by the E/B lensing peak
+    (l ~ 500-2000), where it is negligible. ``net`` / ``beam`` / ``eta`` may be scalars,
+    broadcast across the channels of ``n_det``.
 
-    ``net`` / ``beam`` / ``eta`` may each be a scalar, broadcast across the channels
-    ``n_det`` defines.
-
-    Accumulate the per-channel inverse weight as ``b_l**2 / w_inv``, never as
-    ``1 / (w_inv / b_l**2)``: the latter overflows to ``+inf`` for a large-beam
-    channel on the delensing ell grid, and while the value is still correct the
-    backward pass then evaluates ``0 * inf`` -> NaN.
+    Accumulate the inverse weight as ``b_l**2 / w_inv``, never as ``1 / (w_inv / b_l**2)``:
+    for a wide beam the latter overflows to ``inf``, and the backward pass then evaluates
+    ``0 * inf`` = NaN.
     """
     n_chan = n_det.shape[0]
     net, beam, eta = (jnp.broadcast_to(jnp.asarray(x, dtype=float), (n_chan,))
                       for x in (net, beam, eta))
     inv = jnp.zeros_like(ells, dtype=float)
     for i in range(n_chan):
-        # 1 / nl_i, formed without ever materializing nl_i = w_inv / b_l**2.
         w_inv_i = white_noise_power_continuous(
             net[i], n_det[i], eta[i], mission_years, f_sky)
         inv = inv + beam_bl(ells, beam[i]) ** 2 / w_inv_i
@@ -108,14 +88,10 @@ def _delens_from_combined_bb(spectra: LensingSpectra,
                              fullsky: bool = True,
                              n_L_sample: int | str | None = AUTO_N_L_SAMPLE,
                              l_batch: int = 1) -> jnp.ndarray:
-    """Residual lensing BB from the single combined polarization noise.
+    """Residual lensing BB on ``ls`` from the combined polarization noise alone.
 
-    In the design forward the inverse-variance-combined noise obeys the
-    pol/temperature relation ``nl_ee = nl_bb`` and ``nl_tt = nl_bb / 2``, so
-    the iterative-QE residual is a function of ``nl_bb`` alone. ``nl_bb`` is
-    indexed on ``spectra.ells`` (the LensingSpectra grid).  Differentiable
-    (``delens_residual_bb``, flat-sky or full-sky), so this composes into
-    ``jax.grad``.
+    ``nl_bb`` is on ``spectra.ells``; the other noise spectra follow from it as
+    ``nl_ee = nl_bb`` and ``nl_tt = nl_bb / 2``. Differentiable in ``nl_bb``.
     """
     return delens_residual_bb(
         spectra, nl_bb / 2.0, nl_bb, nl_bb,
@@ -128,15 +104,13 @@ def _delens_from_combined_bb(spectra: LensingSpectra,
 class DelensCoupling:
     """Design-dependent residual lensing BB from an iterative-QE solve.
 
-    Build it with :meth:`build` at a reference design; call :meth:`residual` per
-    design. The residual is a full solve at each evaluation, so its value is exact
-    at every design, not an expansion about the reference. For the cheaper
-    first-order alternative see ``make_optimization_context(delens='linearized')``.
+    Build with :meth:`build` at a reference design and call :meth:`residual` per design.
+    Every evaluation is a full solve, exact at every design; for a first-order
+    approximation see ``make_optimization_context(delens='linearized')``.
 
-    ``jax.grad`` through the solve agrees with finite differences on both backends
-    (verified along a single-multipole noise direction and against a global noise
-    rescale; the AD-vs-FD gates in ``tests/test_optimize.py`` cover the design
-    directions).
+    The solver settings (``remat``, ``fullsky``, ``n_L_sample``, ``l_batch``) must enter
+    both :meth:`build` and :meth:`residual`, so that the residual at the reference design
+    reproduces ``cl_bb_res0`` and both solves are checkpointed.
     """
 
     spectra: LensingSpectra
@@ -147,17 +121,9 @@ class DelensCoupling:
     nl_bb0: jnp.ndarray        # reference combined white nl_bb (on ells)
     cl_bb_res0: jnp.ndarray    # reference residual (on ls)
     remat: bool = True         # gradient-checkpoint the QE scans
-    #: ``remat`` must be read by BOTH :meth:`build` and :meth:`residual`; it is
-    #: forward-transparent, so setting it on one side only passes every value
-    #: test while leaving the other on the O(l_max_qe**2) tape.
     fullsky: bool = True       # full-sky Wigner-3j QE (JAX backend); False = flat-sky
     n_L_sample: int | str | None = AUTO_N_L_SAMPLE  # full-sky N_0 L grid; None = every L
     l_batch: int = 1           # full-sky only: L values vmapped per map step
-    #: ``fullsky`` / ``n_L_sample`` / ``l_batch`` must enter BOTH solves: the
-    #: reference residual and the per-design one have to be the same
-    #: approximation, or the "reproduces cl_bb_res0 at the reference" contract
-    #: breaks silently. This includes ``l_batch``, whose values are bit-identical
-    #: today but need not stay so across XLA versions.
 
     @classmethod
     def build(
@@ -178,17 +144,26 @@ class DelensCoupling:
         n_L_sample: int | str | None = AUTO_N_L_SAMPLE,
         l_batch: int = 1,
     ) -> DelensCoupling:
-        """Precompute the coupling at a reference design (one delensing solve).
+        """Solve the delensing once at a reference design.
 
-        ``fullsky=True`` (default) runs the full-sky Wigner-3j QE on the sampled N_0 L
-        grid ``n_L_sample`` (``"auto"`` = :func:`augr.delensing.default_n_L_sample`,
-        ``None`` = every L); ``fullsky=False`` is the flat-sky Gauss-Legendre QE.
+        Args:
+            lensing_spectra: LensingSpectra for the QE.
+            n_det, net, beam, eta: Per-channel arrays of the reference design, as returned by
+                :func:`design_to_channels` (NET [μK√s], beam FWHM [arcmin]).
+            mission_years, f_sky: Integration time [years] and the sky fraction it covers.
+            l_max_qe:   Maximum QE multipole (also the maximum reconstructed L).
+            n_iter:     Delensing iterations.
+            ls:         Multipoles of the residual (default 2..300).
+            remat:      Gradient-checkpoint the QE scans: same values, and the memory
+                of the backward pass stays bounded at large ``l_max_qe``.
+            fullsky:    True: full-sky Wigner-3j QE. False: flat-sky Gauss-Legendre QE.
+            n_L_sample: Full-sky N_0 L grid: ``"auto"`` =
+                :func:`augr.delensing.default_n_L_sample`, ``None`` = every L.
+            l_batch:    Full-sky only; L values vmapped per map step.
 
-        ``n_det`` / ``net`` / ``beam`` / ``eta`` are the reference design's per-channel
-        arrays (as :func:`design_to_channels` produces); ``f_sky`` / ``mission_years``
-        set the noise normalization. :attr:`cl_bb_res0` is the residual there -- hand it
-        to the forecast's ``SignalModel`` as ``delensed_bb`` so the model half of the
-        coupling matches the sims at the reference.
+        Pass the resulting :attr:`cl_bb_res0` (on :attr:`ls`) to the forecast's
+        ``SignalModel`` as ``delensed_bb``, so that the model matches the simulations at the
+        reference design.
         """
         ells = lensing_spectra.ells
         ls_arr = jnp.arange(2, 301, dtype=float) if ls is None else jnp.asarray(ls)
@@ -214,10 +189,9 @@ class DelensCoupling:
         )
 
     def residual(self, n_det, net, beam, eta, mission_years, f_sky):
-        """Residual lensing ``C_ell^BB`` on :attr:`ls` for this design.
+        """Residual lensing ``C_ell^BB`` on :attr:`ls` for this design (arguments as :meth:`build`).
 
-        Exact at every design (a full solve, not an expansion), and reproduces
-        :attr:`cl_bb_res0` at the reference. Traceable in ``jax.grad``.
+        Differentiable in the design arguments; equals :attr:`cl_bb_res0` at the reference.
         """
         nl_bb = _combined_white_nl_bb(
             jnp.asarray(n_det), jnp.asarray(net), jnp.asarray(beam), jnp.asarray(eta),
@@ -230,27 +204,26 @@ class DelensCoupling:
 
 @dataclass(frozen=True)
 class OptimizationContext:
-    """Pre-computed quantities that are static during instrument optimization.
+    """Quantities that stay fixed during instrument optimization.
 
-    Built once by make_optimization_context(). Holds the signal model,
-    pre-computed Jacobian blocks, prior structure, and initial channel
-    parameters extracted from the reference instrument.
+    Built by :func:`make_optimization_context`.
 
     Attributes:
-        signal_model: Pre-built SignalModel (defines frequencies, binning).
+        signal_model: SignalModel (defines frequencies and binning).
         J_blocks:     Jacobian reshaped to (n_bins, n_spec, n_free).
-        J:            Full Jacobian (n_data, n_free), n_data = n_spec * n_bins
-                      (the un-blocked form for the dense external-covariance solve
-                      in sigma_r_from_external_cov).
+        J:            Full Jacobian (n_data, n_free), n_data = n_spec * n_bins, for the
+                      dense solve in :func:`sigma_r_from_external_cov`.
         fiducial_params: Flat parameter array for signal evaluation.
         prior_diag:   1/sigma^2 for each free parameter (0 = no prior).
         r_idx:        Index of 'r' in the free parameter list.
         ells:         Multipole grid from the signal model.
         n_det:        Initial detector counts, shape (n_chan,).
-        net:          Initial NETs per detector, shape (n_chan,).
+        net:          Initial NETs per detector [μK√s], shape (n_chan,).
         beam:         Initial beam FWHM [arcmin], shape (n_chan,).
         eta:          Initial total efficiency per channel, shape (n_chan,).
         freqs:        Channel frequencies [GHz], tuple of floats.
+        delens_*:     Delensing settings and reference solve; unused when
+                      ``delens_mode`` is None.
     """
 
     signal_model: SignalModel
@@ -266,9 +239,7 @@ class OptimizationContext:
     eta: jnp.ndarray
     freqs: tuple[float, ...]
 
-    # Self-consistent delensing coupling (issue #45 Stage 2). All None when
-    # delens is off -> the forward is byte-identical to the frozen-A_lens /
-    # frozen-delensed_bb path. See make_optimization_context(delens=...).
+    # Design-dependent delensing; see make_optimization_context(delens=...).
     delens_mode: str | None = None            # None | 'recompute' | 'linearized'
     lensing_spectra: LensingSpectra | None = None
     delens_ls: jnp.ndarray | None = None      # ell grid of cl_bb_res
@@ -278,7 +249,7 @@ class OptimizationContext:
     delens_cl_bb_res0: jnp.ndarray | None = None  # reference residual (on delens_ls)
     delens_nl_bb0: jnp.ndarray | None = None      # reference combined nl_bb (on delens_ells)
     delens_jac: jnp.ndarray | None = None         # d(cl_bb_res)/d(nl_bb), linearized mode
-    delens_remat: bool = True                     # checkpoint the QE scans (see delensing._scan)
+    delens_remat: bool = True                     # gradient-checkpoint the QE scans
     delens_fullsky: bool = True                   # full-sky Wigner-3j QE (JAX); False = flat-sky
     delens_n_L_sample: int | str | None = AUTO_N_L_SAMPLE  # full-sky N_0 L grid; None = every L
     delens_l_batch: int = 1                       # full-sky only: L values vmapped per map step
@@ -306,55 +277,41 @@ def make_optimization_context(
 ) -> OptimizationContext:
     """One-time setup for differentiable sigma(r) optimization.
 
-    Builds the SignalModel, pre-computes the Jacobian, assembles the prior
-    structure, and extracts channel parameters as JAX arrays. The returned context
-    is passed to sigma_r_from_channels or sigma_r_from_design.
+    Builds the SignalModel, its Jacobian, the prior diagonal and the initial channel
+    arrays.
 
     Args:
         instrument:      Reference instrument (defines frequencies, structure).
         foreground_model: ForegroundModel (Gaussian or Moment).
         cmb_spectra:     CMBSpectra instance.
         fiducial_params: Dict of fiducial parameter values.
-        priors:          Dict mapping param name -> prior sigma.
+        priors:          Dict mapping param name -> prior sigma. Names that are not free
+                         parameters are ignored.
         fixed_params:    List of params to hold fixed.
-        delens:          None (off), 'recompute', or 'linearized' -- design-dependent
-                         delensing in the forward; requires ``lensing_spectra`` and
-                         owns ``delensed_bb``. 'recompute' re-runs the QE residual
-                         every eval (exact, seconds per solve); 'linearized'
-                         precomputes d(cl_bb_res)/d(nl_bb) once and applies it
-                         linearly (near-free per eval, first-order accurate).
+        delens:          Design-dependent delensing: None (off), 'recompute' (a QE solve
+                         per evaluation, exact) or 'linearized' (d(cl_bb_res)/d(nl_bb)
+                         computed once by reverse mode, O(n_ls) solves, then applied
+                         linearly). Requires ``lensing_spectra`` and sets ``delensed_bb``.
         lensing_spectra: LensingSpectra for the QE delensing (delens only).
-        delens_l_max_qe: Max QE multipole for the delensing (delens only).
-        delens_n_iter:   Delensing iterations (delens only).
-        delens_remat:    Gradient-checkpoint the QE scans (delens only, default
-                         True). Forward-transparent; required to keep the backward
-                         tape bounded at production l_max_qe.
-        delens_ls:       ell grid for the residual (delens only; default 2..300,
-                         must span the SignalModel [ell_min, ell_max]).
-        delens_fullsky:  True (default): full-sky Wigner-3j QE on the sampled N_0
-                         grid -- exact low-L geometry, and the parallel path.
-                         False: flat-sky Gauss-Legendre QE, whose l1 scan is serial.
-        delens_n_L_sample: full-sky only; N_0 L-sample grid (``"auto"`` =
-                         ``delensing.default_n_L_sample``, ``None`` = every L).
-        delens_l_batch:  full-sky only; L values vmapped into each step of the
-                         per-L map (default 1). Wall-clock knob only; trace-time
-                         constant, like ``delens_remat``.
-        depth_f_sky:     Sky fraction the integration time is spread over for the
-                         delensing reference noise (delens only). Default ``None`` =
-                         ``instrument.f_sky``. Pass the same value given to
-                         :func:`sigma_r_from_channels` so the reference matches the
-                         per-eval noise (e.g. 1.0 for a full-sky L2 survey analysed
-                         on a smaller mask).
+        delens_ls:       ell grid for the residual (default 2..300; must span the
+                         SignalModel [ell_min, ell_max]).
+        delens_l_max_qe, delens_n_iter, delens_remat, delens_fullsky,
+            delens_n_L_sample, delens_l_batch: Solver settings, static; see
+                         :meth:`DelensCoupling.build`.
+        depth_f_sky:     Sky fraction the integration time covers in the reference
+                         delensing noise (delens only; default ``instrument.f_sky``). Pass
+                         the value given to :func:`sigma_r_from_channels`, so that the
+                         reference matches the per-evaluation noise.
         **signal_kwargs: Passed to SignalModel (ell_min, ell_max, delta_ell,
                          ell_per_bin_below, delensed_bb, etc.)
 
     Returns:
-        OptimizationContext for use with sigma_r_from_channels.
+        OptimizationContext.
     """
     priors = priors or {}
     fixed_params = fixed_params or []
 
-    # Channel parameters as JAX arrays (also the reference point for delensing).
+    # Reference channel parameters, also the reference point for delensing.
     channels = instrument.channels
     n_det = jnp.array([float(ch.n_detectors) for ch in channels])
     net = jnp.array([ch.net_per_detector for ch in channels])
@@ -362,11 +319,9 @@ def make_optimization_context(
     eta = jnp.array([ch.efficiency.total for ch in channels])
     freqs = tuple(ch.nu_ghz for ch in channels)
 
-    # Reference delensing solve at the supplied instrument: it puts the
-    # SignalModel in delensed mode (A_lens drops out; the residual is additive
-    # in r, so the Jacobian stays structural) and serves as the linearization
-    # point. Same white-noise combine as the per-eval path, so recompute at the
-    # reference reproduces this residual when mission_years / f_sky match.
+    # Reference delensing solve. It puts the SignalModel in delensed mode (A_lens
+    # drops out; the residual does not depend on r, so the Jacobian is fixed) and is
+    # the linearization point.
     if delens not in (None, "recompute", "linearized"):
         raise ValueError(
             f"delens must be None, 'recompute', or 'linearized'; got {delens!r}")
@@ -393,8 +348,7 @@ def make_optimization_context(
             fullsky=delens_fullsky, n_L_sample=delens_n_L_sample,
             l_batch=delens_l_batch)
         if delens == "linearized":
-            # d(cl_bb_res)/d(nl_bb) at the reference; O(n_ls) solves, amortized
-            # over many cheap evals.
+            # d(cl_bb_res)/d(nl_bb) at the reference; O(n_ls) solves.
             delens_jac = jax.jacrev(
                 lambda nlbb: _delens_from_combined_bb(
                     lensing_spectra, nlbb, delens_ls_arr,
@@ -402,12 +356,10 @@ def make_optimization_context(
                     delens_remat, fullsky=delens_fullsky,
                     n_L_sample=delens_n_L_sample,
                     l_batch=delens_l_batch))(delens_nl_bb0)
-        # Put the SignalModel in delensed mode at the reference residual.
         signal_kwargs = dict(signal_kwargs)
         signal_kwargs["delensed_bb"] = delens_cl_bb_res0
         signal_kwargs["delensed_bb_ells"] = delens_ls_arr
 
-    # Build signal model (defines data vector structure, Jacobian)
     sig = SignalModel(instrument, foreground_model, cmb_spectra, **signal_kwargs)
 
     # Parameter bookkeeping
@@ -415,11 +367,8 @@ def make_optimization_context(
     free_names = [n for n in all_names if n not in set(fixed_params)]
     free_idx = jnp.array([all_names.index(n) for n in free_names])
 
-    # Flatten fiducial params
     params = flatten_params(fiducial_params, all_names)
 
-    # Pre-compute Jacobian (depends on foreground params + frequencies, not
-    # on instrument noise/beam/n_det)
     J_full = sig.jacobian(params)  # (n_data, n_all_params)
     J = J_full[:, free_idx]  # (n_data, n_free)
 
@@ -434,7 +383,6 @@ def make_optimization_context(
             idx = free_names.index(name)
             prior_diag = prior_diag.at[idx].set(1.0 / sigma_prior**2)
 
-    # Index of r in free params
     r_idx = free_names.index("r")
 
     return OptimizationContext(
@@ -478,45 +426,37 @@ def sigma_r_from_channels(
     alpha_knee: jnp.ndarray | float = 1.0,
     depth_f_sky: float | None = None,
 ) -> jnp.ndarray:
-    """Differentiable sigma(r) as a function of channel-level instrument params.
+    """Differentiable marginalized sigma(r) from channel-level instrument parameters.
 
-    Tier 1 optimization: directly optimize detector counts (as floats),
-    NETs, and beam sizes. Channel frequencies are fixed (structural).
-
-    All four positional arrays can be differentiated via jax.grad.
+    The four positional arrays are differentiable; channel frequencies are fixed by
+    ``ctx``. Shares ``fisher._fisher_from_M_blocks`` with ``FisherForecast.sigma``, and the
+    two agree to fp64 precision.
 
     Args:
-        n_det:       Effective detector counts per channel, shape (n_chan,).
-                     Float (continuous relaxation of integer counts).
+        n_det:       Detector counts per channel (continuous), shape (n_chan,).
         net:         NET per detector [μK√s], shape (n_chan,).
         beam_fwhm:   Beam FWHM [arcmin], shape (n_chan,).
         eta_total:   Total efficiency per channel, shape (n_chan,).
-        ctx:         Pre-computed OptimizationContext.
+        ctx:         OptimizationContext.
         mission_years: Mission duration [years].
         f_sky:       Sky fraction of the analysis (Knox mode count).
-        knee_ell:    1/f knee multipole (scalar or per-channel).
+        knee_ell:    1/f knee multipole (scalar or per-channel; 0 = white).
         alpha_knee:  1/f spectral index (scalar or per-channel).
-        depth_f_sky: Sky fraction the integration time is spread over (map depth,
-                     including the delensing noise). Default ``None`` = ``f_sky``.
-                     A full-sky L2 survey analysed on a mask takes ``1.0`` here and
-                     the mask's fraction in ``f_sky``.
+        depth_f_sky: Sky fraction the integration time covers, for map depth and
+                     delensing noise (default ``f_sky``). A full-sky survey analysed on a
+                     mask takes ``1.0`` here and the mask's fraction in ``f_sky``.
 
     Returns:
-        Scalar sigma(r) -- marginalized Fisher constraint on r.
-
-    Note:
-        Uses ``fisher._fisher_from_M_blocks``, the same primitive as
-        ``FisherForecast.sigma``; the two paths agree to fp64 precision.
+        Scalar sigma(r).
     """
     ells = ctx.ells
     n_chan = n_det.shape[0]
     f_depth = f_sky if depth_f_sky is None else depth_f_sky
 
-    # Broadcast scalar knee_ell / alpha_knee to per-channel arrays
     knee_arr = jnp.broadcast_to(jnp.asarray(knee_ell), (n_chan,))
     alpha_arr = jnp.broadcast_to(jnp.asarray(alpha_knee), (n_chan,))
 
-    # Compute noise N_ell per channel: (n_chan, n_ells)
+    # (n_chan, n_ells)
     noise_nls = jnp.stack(
         [
             noise_nl_continuous(
@@ -534,12 +474,9 @@ def sigma_r_from_channels(
         ]
     )
 
-    # Residual lensing BB for this design, fed to the covariance as a
-    # delensed_bb override. None when delens is off.
+    # Residual lensing BB of this design, which replaces delensed_bb in the covariance.
     delensed_override = None
     if ctx.delens_mode is not None:
-        # Combined *white* pol noise on the delensing ell grid; nl_ee = nl_bb
-        # and nl_tt = nl_bb/2 are applied inside _delens_from_combined_bb.
         nl_bb_del = _combined_white_nl_bb(
             n_det, net, beam_fwhm, eta_total, ctx.delens_ells,
             mission_years, f_depth)
@@ -552,7 +489,6 @@ def sigma_r_from_channels(
         else:  # 'linearized': cl_bb_res0 + J (nl_bb - nl_bb0)
             cl_res = ctx.delens_cl_bb_res0 + ctx.delens_jac @ (
                 nl_bb_del - ctx.delens_nl_bb0)
-        # Interpolate onto the signal ell grid used by cmb_bb_unbinned.
         delensed_override = jnp.interp(ells, ctx.delens_ls, cl_res)
 
     # Per-bin channel covariance M_b = S_b + N_b: (n_bins, n_chan, n_chan)
@@ -562,16 +498,13 @@ def sigma_r_from_channels(
     )
     nu = f_sky * jnp.asarray(bin_mode_counts(ctx.signal_model))
 
-    # Fisher matrix: Σ_b J_bᵀ Σ_b⁻¹ J_b in channel space (same primitive as
-    # FisherForecast.compute).
+    # Fisher matrix Σ_b J_bᵀ Σ_b⁻¹ J_b, evaluated in channel space.
     dM_blocks = spectra_to_channel_matrix(
         ctx.J_blocks.transpose(0, 2, 1), ctx.signal_model.freq_pairs, n_chan)
     F = _fisher_from_M_blocks(dM_blocks, M_blocks, nu)
 
-    # Add priors
     F = F + jnp.diag(ctx.prior_diag)
 
-    # Invert and extract sigma(r)
     F_inv = jnp.linalg.inv(F)
     return jnp.sqrt(F_inv[ctx.r_idx, ctx.r_idx])
 
@@ -580,25 +513,16 @@ def sigma_r_from_external_cov(
     external_covariance: jnp.ndarray,
     ctx: OptimizationContext,
 ) -> jnp.ndarray:
-    """Differentiable sigma(r) from a full bandpower covariance (cut-sky / MC path).
+    """Differentiable sigma(r) from a full bandpower covariance.
 
-    jnp-returning analogue of ``FisherForecast(external_covariance=...).sigma("r")``:
-    ``F = J^T C^-1 J`` via ``fisher._fisher_from_full``, Gaussian priors on the
-    diagonal, inverted for ``sqrt((F^-1)_rr)``. No ``float()`` boundary, so it is
-    differentiable in ``external_covariance``. The analytic block-diagonal
-    counterpart is :func:`sigma_r_from_channels`.
-
-    ``ctx.J`` is structural -- it depends on the cleaned-map ``SignalModel``, not on
-    the covariance -- so it is fixed here and only the noise -> covariance path
-    carries the design dependence.
+    ``F = J^T C^-1 J`` plus the prior diagonal, inverted for ``sqrt((F^-1)_rr)``: the
+    traceable equivalent of ``FisherForecast(external_covariance=...).sigma("r")``.
 
     Args:
-        external_covariance: full ``(n_data, n_data)`` bandpower covariance,
-            ``n_data = n_spec x n_bins`` (just ``n_bins`` for a single cleaned map),
-            on the same binning as ``ctx.signal_model``. E.g.
-            ``mc_cutsky_bandpowers(...).covariance``.
-        ctx: ``OptimizationContext`` built on the cleaned-map ``SignalModel``;
-            supplies ``J``, ``prior_diag`` and ``r_idx``.
+        external_covariance: ``(n_data, n_data)`` bandpower covariance,
+            ``n_data = n_spec x n_bins`` (``n_bins`` for a single cleaned map), on the
+            binning of ``ctx.signal_model``, e.g. ``mc_cutsky_bandpowers(...).covariance``.
+        ctx: OptimizationContext built on the cleaned-map ``SignalModel``.
 
     Returns:
         Scalar sigma(r).
@@ -625,48 +549,35 @@ def design_to_channels(
 ):
     """Differentiable telescope design -> per-channel ``(n_det, net, beam)``.
 
-    The focal-plane packing physics shared by the analytic (:func:`sigma_r_from_design`)
-    and map-based (:func:`augr.eig.physical_design_objective`) forecasts:
-
-    - horn diameter set by the lowest band in each pixel group (Griffin 2002,
-      ``d = 2 F lambda``);
-    - hex cell area + continuous pixel count over the group's allocated focal-plane area
-      ``area_fractions[g] * pi (fp_diameter / 2)^2``;
-    - dichroic groups share a horn, so ``n_det = 2 * n_pixels`` (dual-pol) at *each* band
-      in the group;
-    - NET per channel from photon noise (:func:`augr.telescope.photon_noise_net_jax`)
-      unless ``net_override`` is supplied;
-    - beam per channel from the single physical aperture (:func:`beam_fwhm_arcmin`).
+    - Horn diameter ``d = 2 F lambda`` at the lowest band of each pixel group (Griffin 2002).
+    - Pixel count (continuous) from the hex cell area and the group's share
+      ``area_fractions[g] * pi (fp_diameter / 2)^2`` of the focal plane.
+    - Bands of a dichroic group share the horn: ``n_det = 2 * n_pixels`` (dual-pol) in each.
+    - NET from photon noise (:func:`augr.telescope.photon_noise_net_jax`).
+    - Beam FWHM from the single aperture (:func:`augr.telescope.beam_fwhm_arcmin`).
 
     Args:
         aperture_m:      Primary mirror diameter [m].
         f_number:        Focal ratio f/D.
-        fp_diameter_m:   Usable focal plane diameter [m] (sets the fixed total area).
+        fp_diameter_m:   Usable focal plane diameter [m].
         area_fractions:  Focal-plane area allocation per group, shape ``(n_groups,)``.
-        freqs_per_group: Per-group frequency tuples (1 or 2 bands each), e.g.
+        freqs_per_group: Static per-group frequency tuples [GHz], e.g.
                          ``((20.,), (35.,), (80., 115.), ...)``.
-        net_override:    If given, per-channel NETs to use instead of photon noise,
-                         shape ``(n_chan,)`` in flattened-group order.
+        net_override:    Per-channel NETs [μK√s] that replace the photon-noise NET, shape
+                         ``(n_chan,)`` in flattened-group order. ``extra_loading``,
+                         ``thermal`` and ``fractional_bandwidth`` are then unused.
         illumination_factor: FWHM = factor x lambda/D (1.22 for Airy).
         packing_efficiency:  Fraction of ideal hex packing achieved.
-        extra_loading:   Optional jnp-traceable ``n_extra(nu_hz) -> occupation``
-                         (e.g. ``config.galactic_extra_loading()``) added to
-                         every band's photon-noise NET. Ignored when
-                         ``net_override`` is supplied. Default ``None``
-                         reproduces the no-Galactic-loading baseline.
-        thermal:         :class:`augr.telescope.ThermalSpec` for the photon-noise NET
-                         (telescope temperature / emissivity, ``eta_optical``,
-                         ``extra_stages``). Default ``None`` = ``ThermalSpec()``
-                         (4 K, 1%, eta 0.35), the same loading :func:`to_instrument`
-                         uses for a default design. Ignored when ``net_override`` is
-                         supplied.
-        fractional_bandwidth: Delta nu / nu of every band's top-hat in the NET
-                         integral (default 0.25).
+        extra_loading:   Traceable ``n_extra(nu_hz) -> occupation`` added to every band's
+                         loading, e.g. ``config.galactic_extra_loading()``.
+        thermal:         :class:`augr.telescope.ThermalSpec` (temperature, emissivity,
+                         ``eta_optical``, ``extra_stages``); default ``ThermalSpec()``
+                         (4 K, 1%, eta 0.35).
+        fractional_bandwidth: Delta nu / nu of every band's top-hat in the NET integral.
 
     Returns:
-        ``(n_det, net, beam)``, each ``(n_chan,)`` in flattened ``freqs_per_group`` order.
-        Differentiable in ``aperture_m``, ``f_number``, ``area_fractions`` (and
-        ``net_override`` if given).
+        ``(n_det, net, beam)`` with NET in [μK√s] and beam FWHM in [arcmin], each
+        ``(n_chan,)`` in flattened ``freqs_per_group`` order.
     """
     th = ThermalSpec() if thermal is None else thermal
     a_fp = jnp.pi * (fp_diameter_m / 2.0) ** 2
@@ -675,7 +586,7 @@ def design_to_channels(
     for g, freqs in enumerate(freqs_per_group):
         nu_low = min(freqs)  # static (Python float)
         d_horn = horn_diameter(nu_low, f_number)
-        a_cell = (jnp.sqrt(3.0) / 2.0) * d_horn**2  # hex_cell_area, JAX
+        a_cell = (jnp.sqrt(3.0) / 2.0) * d_horn**2  # hex cell area
         a_alloc = area_fractions[g] * a_fp
         n_pixels = count_pixels_continuous(a_alloc, a_cell, packing_efficiency)
         n_det_group = 2.0 * n_pixels  # dual-pol; dichroic bands share the horn
@@ -718,45 +629,27 @@ def sigma_r_from_design(
     fractional_bandwidth: float = 0.25,
     depth_f_sky: float | None = None,
 ) -> jnp.ndarray:
-    """Differentiable sigma(r) from telescope design parameters.
+    """Differentiable marginalized sigma(r) from telescope design parameters.
 
-    Tier 2 optimization: optimize aperture, f_number, focal plane diameter,
-    and area fractions. Detector counts, beam sizes, and (optionally) NETs
-    are derived from the physics.
+    :func:`design_to_channels` followed by :func:`sigma_r_from_channels`.
 
     Args:
         aperture_m:      Primary mirror diameter [m].
         f_number:        Focal ratio f/D.
         fp_diameter_m:   Usable focal plane diameter [m].
         area_fractions:  Focal plane area allocation per group, shape (n_groups,).
-        ctx:             Pre-computed OptimizationContext.
-        freqs_per_group: Channel frequencies per pixel group,
+        ctx:             OptimizationContext, with channels in flattened
+                         ``freqs_per_group`` order.
+        freqs_per_group: Channel frequencies per pixel group [GHz],
                          e.g. ((30., 40.), (85., 150.), (220., 340.)).
-        mission_years:   Mission duration [years].
-        f_sky:           Sky fraction.
-        net_override:    If provided, use these NETs instead of computing
-                         from photon noise. Shape (n_chan,).
-        illumination_factor: FWHM = factor × λ/D (1.22 for Airy).
-        packing_efficiency:  Fraction of ideal hex packing achieved.
         eta_total:       Total efficiency (scalar or per-channel).
-        knee_ell:        1/f knee multipole.
-        alpha_knee:      1/f spectral index.
-        extra_loading:   Optional jnp-traceable ``n_extra(nu_hz) -> occupation``
-                         (e.g. ``config.galactic_extra_loading()``) added to
-                         every band's photon-noise NET. Default ``None``
-                         reproduces the no-Galactic-loading baseline. Ignored
-                         when ``net_override`` is supplied.
-        thermal:         Photon-noise loading model; see :func:`design_to_channels`.
-        fractional_bandwidth: Band top-hat width in the NET integral (default 0.25).
-        depth_f_sky:     Map-depth sky fraction; see :func:`sigma_r_from_channels`.
+        mission_years, f_sky, knee_ell, alpha_knee, depth_f_sky: See
+                         :func:`sigma_r_from_channels`.
+        net_override, illumination_factor, packing_efficiency, extra_loading, thermal,
+            fractional_bandwidth: See :func:`design_to_channels`.
 
     Returns:
         Scalar sigma(r).
-
-    Note:
-        Delegates to sigma_r_from_channels, which routes through
-        ``fisher._fisher_from_M_blocks`` -- the same primitive as
-        ``FisherForecast.sigma``. The two paths agree to fp64 precision.
     """
     n_det_arr, net_arr, beam_arr = design_to_channels(
         aperture_m,

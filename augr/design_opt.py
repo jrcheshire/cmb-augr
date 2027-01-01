@@ -1,38 +1,16 @@
 """Stochastic design optimization with held-out validation.
 
-Shared harness for optimizing an instrument design *through* the differentiable
-map-based Monte-Carlo component-separation forward
-(:func:`augr.spectrum_stages.mc_cutsky_cov_traced`), where the objective is a
-function of a *sample* covariance and therefore carries Monte-Carlo noise.
+For objectives that depend on a Monte-Carlo sample covariance
+(:func:`augr.spectrum_stages.mc_cutsky_cov_traced`). Descent on one fixed simulation
+ensemble overfits it: the design exploits that sample's noise. Here the training ensemble
+is redrawn every ``resample_every`` steps, and the returned design is the best one on a
+separate fixed validation ensemble.
 
-Fixed common-random-numbers (CRN) full-batch descent run to convergence overfits
-the finite sample: the optimizer walks to a design that exploits *that* sample's
-empirical-ILC-bias / covariance-estimation noise rather than one that helps on
-average. The fix here is **stochastic approximation with re-randomized CRN** -- a
-fresh sim ensemble every ``resample_every`` steps under an Adam-style optimizer,
-so the optimizer never sees the same realization twice and cannot fit any single
-one. Validation tracking on a *separate fixed* ensemble + best-on-val early
-stopping (:class:`DesignDescentResult`) gives honest model selection on top.
-
-The objective is supplied as ``loss_fn(params, ctx) -> scalar``, differentiable
-in ``params`` (argument 0); ``ctx`` is the traced Monte-Carlo ensemble (a PR #28
-:class:`~augr.spectrum_stages.CutskyMCContext`, an ``eqx.Module``). Because
-``loss_fn`` is wrapped in ``eqx.filter_jit`` over ``(params, ctx)``, re-drawing
-the ensemble at fixed ``(n_sims, nside, lmax)`` reuses the *one* compiled
-executable -- re-randomizing the CRN every step is then nearly free.
-
-Two consumers share this loop: the allocation-descent diagnostic
-(``scripts/mapbased_grad_characterization.py``) and the B.3 cost-constrained EIG
-design driver -- both expose the same overfit risk through the same forward.
+The objective is ``loss_fn(params, ctx) -> scalar``, differentiable in ``params``;
+``ctx`` is the ensemble (a :class:`~augr.spectrum_stages.CutskyMCContext`). Ensembles of
+the same shape reuse one compiled executable.
 
 Usage:
-    import optax
-    from augr.design_opt import build_design_objectives, stochastic_design_descent, held_out_gain
-
-    def loss_fn(params, ctx):
-        # params -> instrument design -> sigma(r) / -EIG through mc_cutsky_cov_traced(ctx)
-        ...
-
     value_fn, vg_fn = build_design_objectives(loss_fn)
     result = stochastic_design_descent(
         value_fn, vg_fn, init_params,
@@ -53,7 +31,7 @@ import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 
-if TYPE_CHECKING:  # annotation only (string under `from __future__ import annotations`)
+if TYPE_CHECKING:  # annotations only
     import optax
 
 
@@ -62,17 +40,15 @@ class DesignDescentResult:
     """Outcome of :func:`stochastic_design_descent`.
 
     Attributes:
-        params_final:  The design after the last optimizer step.
-        params_best:   The best-on-validation design (early stopping) -- the one
-                       to report; the final iterate may sit past the validation
-                       minimum.
-        n_to_best:     Step index at which ``val_curve`` was minimal.
+        params_final:  Design after the last optimizer step.
+        params_best:   Design with the lowest validation loss; the one to report.
+        n_to_best:     Step index at which ``val_curve`` is minimal.
         steps:         ``arange(n_steps)``.
-        train_curve:   Objective on the (re-randomized) train ensemble per step.
-        val_curve:     Objective on the fixed validation ensemble per step (same
-                       ``params`` as ``train_curve`` at that step).
-        per_eval_s:    Steady-state value+grad wall time (median past the first,
-                       compile-bearing, eval).
+        train_curve:   Objective on the training ensemble per step.
+        val_curve:     Objective on the validation ensemble per step, at the same
+                       ``params`` as ``train_curve``.
+        per_eval_s:    Median value-and-gradient wall time [s], excluding the first
+                       evaluation (which compiles).
     """
 
     params_final: Any
@@ -89,13 +65,10 @@ def build_design_objectives(
 ) -> tuple[
     Callable[[Any, Any], jnp.ndarray], Callable[[Any, Any], tuple[jnp.ndarray, Any]]
 ]:
-    """``eqx.filter_jit`` the objective into ``(value_fn, value_and_grad_fn)``.
+    """Jit ``loss_fn(params, ctx)`` into ``(value_fn, value_and_grad_fn)``.
 
-    Both are jitted over ``(params, ctx)`` so swapping in a fresh CRN ensemble of
-    the same static shape reuses the one compiled executable. The gradient is
-    w.r.t. ``params`` (argument 0) only; ``ctx`` flows through untouched. Build
-    them once and reuse ``value_fn`` for validation *and* :func:`held_out_gain`
-    so every evaluation shares the same compiled trace.
+    The gradient is with respect to ``params`` only. Build once and reuse both functions,
+    including in :func:`held_out_gain`, so that every evaluation shares the compiled code.
     """
     value_fn = eqx.filter_jit(loss_fn)
     vg_fn = eqx.filter_jit(eqx.filter_value_and_grad(loss_fn))
@@ -114,30 +87,24 @@ def stochastic_design_descent(
     resample_every: int = 1,
     on_step: Callable[[int, Any, float, float], None] | None = None,
 ) -> DesignDescentResult:
-    """Adam-style descent with re-randomized CRN + validation-gated selection.
+    """Descent with redrawn training ensembles and best-on-validation selection.
 
     Args:
-        value_fn, vg_fn:  From :func:`build_design_objectives` (the jitted
-            objective and its value-and-grad).
-        init_params:      Initial design pytree (all inexact arrays; optax + the
-            ``eqx.filter`` gradient both key on the inexact-array leaves).
-        make_train_ctx:   ``resample_index -> ctx``. Called once per resample
-            (every ``resample_every`` steps) with ``step // resample_every``; the
-            caller maps the index to a *disjoint* CRN ensemble (fresh seed block,
-            disjoint from ``val_ctx`` and any held-out test ensembles).
-        val_ctx:          Fixed validation ensemble (its own disjoint seed block).
+        value_fn, vg_fn:  From :func:`build_design_objectives`.
+        init_params:      Initial design pytree (every leaf a floating-point array).
+        make_train_ctx:   ``resample_index -> ctx``, called every ``resample_every`` steps
+            with ``step // resample_every``. Each index must give an ensemble with its own
+            seeds, disjoint from ``val_ctx`` and any test ensembles.
+        val_ctx:          Fixed validation ensemble.
         optimizer:        An ``optax`` transformation, e.g. ``optax.adam(lr)``.
-        steps:            Number of optimizer steps.
-        resample_every:   Re-draw the train ensemble every ``K`` steps (1 = fresh
-            CRN each step, the strongest anti-overfit setting).
+        steps:            Number of optimizer steps (at least 1).
+        resample_every:   Steps between redraws of the training ensemble.
         on_step:          Optional ``callback(step, params, train_loss, val_loss)``.
 
     Returns:
-        A :class:`DesignDescentResult`. Report ``params_best`` (best-on-val), not
-        ``params_final``.
+        A :class:`DesignDescentResult`.
     """
-    # Lazy: only the Adam descent needs optax, not build_design_objectives / the
-    # active-subspace driver -- so the slim aarch64 'gpu' env need not ship optax.
+    # Imported here so that the rest of the module works without optax installed.
     import optax
 
     params = init_params
@@ -187,13 +154,11 @@ def held_out_gain(
     baseline_params: Any,
     params: Any,
 ) -> np.ndarray:
-    """Per-test-ensemble percent improvement of ``params`` over ``baseline_params``.
+    """Percent improvement of ``params`` over ``baseline_params`` on each test ensemble.
 
-    ``gain = 100 * (loss(baseline) - loss(params)) / loss(baseline)`` on each
-    disjoint held-out ensemble in ``test_ctxs``. Positive on every ensemble means
-    the design generalizes; a negative entry means it does not improve there. Use
-    the same ``value_fn`` returned by :func:`build_design_objectives` so the
-    evaluations reuse the compiled trace.
+    ``100 * (loss(baseline) - loss(params)) / loss(baseline)`` for each ensemble in
+    ``test_ctxs``, which must be disjoint from the training and validation ensembles.
+    Meaningful for a positive loss such as sigma(r).
     """
     gains = []
     for ctx in test_ctxs:

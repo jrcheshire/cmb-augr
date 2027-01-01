@@ -1,14 +1,10 @@
-"""
-telescope.py — Physical telescope model for deriving instrument parameters.
+"""telescope.py — Physical telescope model for deriving instrument parameters.
 
 Derives detector counts, beam sizes, and photon-noise-limited NETs from
-physical telescope specifications (aperture, focal plane geometry, thermal
-loading). Produces Instrument objects compatible with the Fisher forecast
-pipeline.
-
-Supports single-frequency and dichroic (two-band) feedhorn-coupled pixel
-designs. Horn diameter is set by the lowest frequency in each pixel group;
-focal plane area is allocated among groups by user-specified fractions.
+aperture, focal plane geometry, and thermal loading, and packages them as
+an ``Instrument``. Pixels are feedhorn-coupled, single-band or dichroic;
+the horn diameter is set by the lowest frequency in each pixel group and
+focal plane area is split among groups by user-specified fractions.
 
 References:
     - Feedhorn coupling: Griffin et al. 2002 (single-moded horns, d ~ 2Fλ)
@@ -34,7 +30,6 @@ from augr.instrument import (
 )
 from augr.units import C_LIGHT, H_PLANCK, K_BOLTZMANN, T_CMB
 
-# Conversion factor
 _RAD_TO_ARCMIN = 180.0 * 60.0 / math.pi
 
 
@@ -50,15 +45,11 @@ class BandSpec:
         nu_ghz: Band center frequency [GHz].
         fractional_bandwidth: Δν/ν (default 0.25, typical for feedhorns).
         extra_loading: Optional callable ``n_extra(nu_hz) -> occupation``
-            adding sky-side optical loading beyond the CMB term in
-            ``photon_noise_net``. Treated identically to ``n_cmb`` (gets
-            multiplied by ``eta_optical``). Use cases include atmospheric
-            loading for ground-based / balloon repurposings (different
-            T_atm per band), galactic-foreground loading at the high end
-            of submillimetre bands where dust overtakes the CMB Wien
-            tail, etc. The callable must accept and return ``np.ndarray``
-            of frequencies in Hz; for use through ``photon_noise_net_jax``
-            it must additionally be ``jnp``-traceable.
+            giving sky-side loading beyond the CMB (atmosphere, Galactic
+            emission) as a photon occupation number. It is added to
+            ``n_cmb`` and so multiplied by ``eta_optical``. Must accept an
+            array of frequencies in Hz, and be ``jnp``-traceable for use
+            with ``photon_noise_net_jax``.
     """
     nu_ghz: float
     fractional_bandwidth: float = 0.25
@@ -69,15 +60,13 @@ class BandSpec:
 class PixelGroup:
     """One or two bands sharing a feedhorn.
 
-    For single-frequency pixels, ``bands`` has length 1.
-    For dichroic pixels, ``bands`` has length 2 (low freq first).
-    The horn diameter is set by the lowest frequency in the group.
-    Each horn yields 2 detectors per band (two orthogonal polarizations).
+    The horn diameter is set by the lowest frequency in the group. Each horn
+    yields 2 detectors per band (two orthogonal polarizations).
 
     Attributes:
-        bands: Tuple of 1 or 2 BandSpec objects.
+        bands: Tuple of 1 or 2 BandSpec objects, low frequency first.
         area_fraction: Fraction of total focal plane area allocated to this
-            group.  All fractions across groups must sum to 1.
+            group. All fractions across groups must sum to 1.
     """
     bands: tuple[BandSpec, ...]
     area_fraction: float
@@ -102,9 +91,8 @@ class FocalPlaneSpec:
         f_number: Focal ratio f/D (typically 1.5–2.5).
         fp_diameter_m: Usable focal plane diameter [m].
         illumination_factor: FWHM = factor × λ/D. Default 1.22 (Airy).
-        packing_efficiency: Fraction of ideal hex-packed area that is
-            actually usable after accounting for mechanical margins,
-            readout wiring, and edge effects. Default 0.80.
+        packing_efficiency: Usable fraction of the ideal hex-packed area
+            after mechanical margins, wiring, and edge effects. Default 0.80.
     """
     aperture_m: float
     f_number: float
@@ -118,16 +106,14 @@ class ThermalSpec:
     """Thermal loading model for photon noise calculation.
 
     The telescope contributes ε × n_BE(T_tel) to each detector's photon
-    occupation, plus ε_i × n_BE(T_i) for every entry of ``extra_stages``
-    (e.g. a passively cooled primary as the main term and an actively
-    cooled secondary / aperture-stop spillover as an extra stage).
+    occupation, plus ε_i × n_BE(T_i) for every entry of ``extra_stages``.
 
     Attributes:
         T_telescope_K: Telescope physical temperature [K].
         emissivity: Effective emissivity of warm optics (dimensionless).
         eta_optical: End-to-end optical efficiency from sky to detector.
-        extra_stages: Additional ``(T_K, emissivity)`` graybody terms added
-            on top of the main telescope term. Default ``()``.
+        extra_stages: Additional ``(T_K, emissivity)`` graybody terms, e.g.
+            a cooled secondary or aperture-stop spillover. Default ``()``.
     """
     T_telescope_K: float = 4.0
     emissivity: float = 0.01
@@ -137,9 +123,7 @@ class ThermalSpec:
 
 @dataclass(frozen=True)
 class TelescopeDesign:
-    """Complete telescope design specification.
-
-    Holds everything needed to derive an Instrument via ``to_instrument()``.
+    """Complete telescope design; input to ``to_instrument()``.
 
     Attributes:
         focal_plane: Optics and focal plane geometry.
@@ -168,17 +152,12 @@ class TelescopeDesign:
 
 def beam_fwhm_arcmin(nu_ghz: float, aperture_m: float,
                      illumination_factor: float = 1.22) -> float:
-    """Diffraction-limited beam FWHM [arcmin].
-
-    FWHM = illumination_factor × λ/D, converted to arcmin.
+    """Diffraction-limited beam FWHM = illumination_factor × λ/D [arcmin].
 
     Args:
         nu_ghz: Frequency [GHz].
         aperture_m: Aperture diameter [m].
         illumination_factor: Multiplier on λ/D (1.22 for Airy disk).
-
-    Returns:
-        Beam FWHM in arcmin.
     """
     wavelength_m = C_LIGHT / (nu_ghz * 1e9)
     fwhm_rad = illumination_factor * wavelength_m / aperture_m
@@ -186,51 +165,36 @@ def beam_fwhm_arcmin(nu_ghz: float, aperture_m: float,
 
 
 def horn_diameter(nu_ghz: float, f_number: float) -> float:
-    """Feedhorn aperture diameter for single-mode coupling [m].
-
-    d_horn = 2 × F × λ, where F is the focal ratio and λ = c/ν.
+    """Feedhorn aperture diameter for single-mode coupling, d = 2Fλ [m].
 
     Args:
         nu_ghz: Frequency [GHz].
-        f_number: Telescope focal ratio f/D.
-
-    Returns:
-        Horn diameter in meters.
+        f_number: Telescope focal ratio F = f/D.
     """
     wavelength_m = C_LIGHT / (nu_ghz * 1e9)
     return 2.0 * f_number * wavelength_m
 
 
 def hex_cell_area(diameter: float) -> float:
-    """Area of one hexagonal cell in a close-packed array [m²].
-
-    For circles of the given diameter packed in a hexagonal lattice,
-    each cell occupies (√3/2) × d².
+    """Area of one hexagonal cell, (√3/2) × d², in a close-packed array [m²].
 
     Args:
         diameter: Circle (horn) diameter [m].
-
-    Returns:
-        Cell area in m².
     """
     return (math.sqrt(3) / 2.0) * diameter ** 2
 
 
 def count_pixels(fp_area: float, cell_area: float,
                  packing_efficiency: float) -> int:
-    """Number of pixels that fit in a focal plane area.
-
-    n = floor(packing_efficiency × fp_area / cell_area)
-
-    Uses floor() to conservatively avoid overcounting.
+    """Number of pixels that fit: floor(packing_efficiency × fp_area / cell_area).
 
     Args:
         fp_area: Allocated focal plane area [m²].
         cell_area: Hex cell area per pixel [m²].
         packing_efficiency: Fraction of ideal packing achieved.
 
-    Returns:
-        Integer number of pixels (≥ 0).
+    Raises:
+        ValueError: If ``cell_area`` is not positive.
     """
     if cell_area <= 0:
         raise ValueError(f"cell_area must be positive, got {cell_area}")
@@ -240,12 +204,7 @@ def count_pixels(fp_area: float, cell_area: float,
 
 def count_pixels_continuous(fp_area: jnp.ndarray, cell_area: jnp.ndarray,
                             packing_efficiency: float) -> jnp.ndarray:
-    """Continuous relaxation of count_pixels for gradient-based optimization.
-
-    Returns the real-valued pixel count without floor(), so that JAX can
-    differentiate through the focal plane packing. Round to integer after
-    optimization to get the physical instrument.
-    """
+    """Real-valued ``count_pixels`` (no floor), differentiable in both areas."""
     return jnp.maximum(0.0, packing_efficiency * fp_area / cell_area)
 
 
@@ -260,14 +219,11 @@ def photon_noise_net_jax(
     extra_loading: Callable[[jnp.ndarray], jnp.ndarray] | None = None,
     extra_stages: tuple[tuple[float, float], ...] = (),
 ) -> jnp.ndarray:
-    """JAX-traceable photon-noise NET [μK√s].
+    """JAX-traceable ``photon_noise_net`` [μK√s]; same physics and arguments.
 
-    Same physics as photon_noise_net() but uses jnp instead of np, enabling
-    differentiation w.r.t. telescope thermal/optical parameters (including
-    the ``extra_stages`` temperatures and emissivities). The optional
-    ``extra_loading`` callable must be jnp-traceable for autodiff to work
-    end-to-end. See photon_noise_net() for the full docstring, including
-    how ``extra_loading`` and ``extra_stages`` enter n_total.
+    Differentiable in the thermal and optical parameters, including the
+    ``extra_stages`` temperatures and emissivities. ``extra_loading`` must be
+    jnp-traceable. ``n_quad`` is static.
     """
     nu_center_hz = nu_ghz * 1e9
     delta_nu_hz = fractional_bandwidth * nu_center_hz
@@ -284,10 +240,7 @@ def photon_noise_net_jax(
     x_tel = h * nu / (k * T_telescope)
     n_tel = 1.0 / (jnp.exp(x_tel) - 1.0)
 
-    # Sky-side occupation: CMB + optional caller-supplied extra loading
-    # (galactic foregrounds, atmosphere, etc.). Both are multiplied by
-    # eta_optical because they sit in front of the warm optics. The
-    # telescope's own emission term gets `emissivity` instead.
+    # eta_optical multiplies everything in front of the warm optics.
     sky_occ = n_cmb if extra_loading is None else n_cmb + extra_loading(nu)
     n_total = eta_optical * sky_occ + emissivity * n_tel
     for T_stage, eps_stage in extra_stages:
@@ -322,39 +275,22 @@ def photon_noise_net(
 ) -> float:
     """Photon-noise-limited single-detector temperature NET [μK√s].
 
-    Computes the fundamental photon noise limit for a single-moded detector
-    with throughput AΩ = λ² observing through a cold telescope at L2.
+    For a single-moded detector (AΩ = λ²) with full Bose-Einstein
+    statistics (shot noise + wave bunching):
 
-    Includes both shot noise and wave bunching (full Bose-Einstein statistics):
         NEP² = 2 ∫ 2h²ν² n(1+n) dν
+        n    = eta_optical × (n_cmb + n_extra) + Σ_i ε_i n_BE(T_i)
+        NET  = NEP / |dP/dT_CMB|,   dP/dT = ∫ 2hν (dn_cmb/dT) eta_optical dν
 
-    where n is the total occupation number from CMB + telescope emission
-    (plus any caller-supplied ``extra_loading``), and the ν² (rather than
-    ν⁴) comes from the single-mode AΩ = (c/ν)².
+    The sum over i runs over the telescope and ``extra_stages``. The result
+    is the single-polarization *temperature* NET in CMB thermodynamic units
+    expected by ``Channel.net_per_detector``; ``white_noise_power`` applies
+    the √2 for polarization.
 
-    The returned NET is the single-detector, single-polarization, temperature
-    NET in CMB thermodynamic units, matching the Channel.net_per_detector
-    convention. The √2 polarization factor is applied downstream in
-    white_noise_power().
-
-    Loading sources NOT included by default
-    ---------------------------------------
-    Out of the box, ``n_total`` only includes the CMB and the telescope
-    self-emission term. The following are ignored unless explicitly
-    folded in via the ``extra_loading`` argument:
-
-    - **Galactic foregrounds** (diffuse dust + synchrotron). At ν ≲ 300 GHz
-      and high galactic latitude these contribute brightness temperatures
-      orders of magnitude below CMB+telescope, so the omission costs ≪1 %
-      on NET. Breaks down at the high end of the probe-class submillimetre
-      band (≳ 600 GHz, where dust's modified blackbody overtakes the CMB
-      Wien tail) and at low galactic latitude.
-    - **Atmospheric loading.** Zero by assumption — this routine bakes in
-      an L2 orbit. Re-using it for a ground-based or balloon concept
-      requires supplying ``extra_loading`` with the appropriate per-band
-      water-vapour / O2 emission, since T_atm depends strongly on band.
-    - **Zodiacal light, Earth/Moon limb sidelobe pickup.** Sub-percent for
-      typical L2 sun-shielded geometries; ignored.
+    Loading from the sky beyond the CMB is zero unless given through
+    ``extra_loading``. Galactic dust matters at ν ≳ 600 GHz or low Galactic
+    latitude (see ``augr.loading``); ground-based and balloon instruments
+    need a per-band atmospheric term.
 
     Args:
         nu_ghz: Band center frequency [GHz].
@@ -363,20 +299,11 @@ def photon_noise_net(
         T_telescope: Telescope temperature [K].
         emissivity: Effective telescope emissivity.
         eta_optical: End-to-end optical efficiency (sky to detector).
-        n_quad: Number of quadrature points for integration.
-        extra_loading: Optional callable ``n_extra(nu_hz) -> occupation``
-            adding sky-side optical loading beyond the CMB term.
-            Evaluated on the band-integration grid (length ``n_quad``,
-            in Hz) and added to ``n_cmb`` before multiplication by
-            ``eta_optical``. Default ``None`` reproduces the no-extra-
-            loading L2 baseline.
+        n_quad: Number of quadrature points across the band.
+        extra_loading: Optional callable ``n_extra(nu_hz) -> occupation``,
+            evaluated on the band grid in Hz.
         extra_stages: Additional telescope-side graybody terms
-            ``((T_K, emissivity), ...)``, each adding
-            ``emissivity * n_BE(T_K)`` to n_total alongside the main
-            ``emissivity * n_BE(T_telescope)`` term (not multiplied by
-            ``eta_optical``). Use for a multi-temperature optical chain,
-            e.g. a passively cooled primary plus an actively cooled
-            secondary and aperture-stop spillover. Default ``()``.
+            ``((T_K, emissivity), ...)``, not multiplied by ``eta_optical``.
 
     Returns:
         NET in μK√s.
@@ -390,41 +317,32 @@ def photon_noise_net(
     h = H_PLANCK
     k = K_BOLTZMANN
 
-    # Bose-Einstein occupation numbers
     x_cmb = h * nu / (k * T_cmb)
     n_cmb = 1.0 / (np.exp(x_cmb) - 1.0)
 
     x_tel = h * nu / (k * T_telescope)
     n_tel = 1.0 / (np.exp(x_tel) - 1.0)
 
-    # Sky-side occupation: CMB + optional caller-supplied extra loading
-    # (galactic foregrounds, atmosphere, etc.). Both are multiplied by
-    # eta_optical because they sit in front of the warm optics. The
-    # telescope's own emission term gets `emissivity` instead.
+    # eta_optical multiplies everything in front of the warm optics.
     sky_occ = n_cmb if extra_loading is None else n_cmb + extra_loading(nu)
     n_total = eta_optical * sky_occ + emissivity * n_tel
     for T_stage, eps_stage in extra_stages:
         n_total = n_total + eps_stage / np.expm1(h * nu / (k * T_stage))
 
-    # Photon NEP² (single spatial mode: AΩ = λ² = (c/ν)²)
-    # NEP² = 2 × ∫ (AΩ/c²) × 2h²ν⁴ × n(1+n) dν
-    #       = 2 × ∫ 2h²ν² × n(1+n) dν     [since AΩ/c² = 1/ν²]
+    # AΩ = (c/ν)² reduces the usual ν⁴ to ν². The integrals count both
+    # polarizations and NEP/|dP/dT| omits the 1/√2 from K/√Hz to K√s; the two
+    # factors cancel, leaving the single-polarization NET in K√s.
     integrand_nep2 = 2.0 * h**2 * nu**2 * n_total * (1.0 + n_total)
     nep_squared = 2.0 * np.trapezoid(integrand_nep2, nu)
 
-    # CMB power responsivity: dP_CMB/dT_CMB
-    # dP/dT = ∫ (AΩ/c²) × 2hν³ × (dn_BE/dT) × η_opt dν
-    #       = ∫ 2hν × (dn_BE/dT) × η_opt dν
-    # where dn_BE/dT = (hν/kT²) × exp(x) / (exp(x) - 1)²
+    # dn_BE/dT = (hν/kT²) eˣ / (eˣ - 1)²
     ex_cmb = np.exp(x_cmb)
     dndt_cmb = (h * nu / (k * T_cmb**2)) * ex_cmb / (ex_cmb - 1.0)**2
     integrand_dpdt = 2.0 * h * nu * dndt_cmb * eta_optical
     dpdt = np.trapezoid(integrand_dpdt, nu)
 
-    # NET_CMB = NEP / |dP/dT| in K√s
     net_K = np.sqrt(nep_squared) / abs(dpdt)
 
-    # Convert K -> μK
     return float(net_K * 1e6)
 
 
@@ -433,46 +351,33 @@ def photon_noise_net(
 # ---------------------------------------------------------------------------
 
 def to_instrument(design: TelescopeDesign) -> Instrument:
-    """Convert a TelescopeDesign into an Instrument for Fisher forecasting.
+    """Convert a TelescopeDesign into an Instrument with one Channel per band.
 
-    Derives beam sizes from diffraction, detector counts from focal plane
-    packing, and NETs from photon noise. Returns an Instrument compatible
-    with FisherForecast.
-
-    Args:
-        design: Complete telescope design specification.
-
-    Returns:
-        An Instrument with one Channel per band.
+    Beams come from diffraction, detector counts from focal plane packing,
+    and NETs from photon noise. Channels are sorted by frequency.
 
     Raises:
-        ValueError: If area fractions do not sum to ~1.
+        ValueError: If area fractions do not sum to 1 within 0.01.
     """
     fp = design.focal_plane
     th = design.thermal
 
-    # Validate area fractions
     total_frac = sum(pg.area_fraction for pg in design.pixel_groups)
     if abs(total_frac - 1.0) > 0.01:
         raise ValueError(
             f"Area fractions must sum to 1.0, got {total_frac:.4f}"
         )
 
-    # Total focal plane area
     a_fp = math.pi * (fp.fp_diameter_m / 2.0) ** 2
 
-    # Build channels from each pixel group
     channels = []
     for pg in design.pixel_groups:
-        # Horn size set by lowest frequency
         nu_low = min(b.nu_ghz for b in pg.bands)
         d_horn = horn_diameter(nu_low, fp.f_number)
         a_cell = hex_cell_area(d_horn)
         a_alloc = pg.area_fraction * a_fp
         n_pixels = count_pixels(a_alloc, a_cell, fp.packing_efficiency)
-        # Each horn has 2 orthogonal polarization detectors per band.
-        # Dichroic pixels (multiple bands per horn) share the same horn
-        # but have independent detector pairs, so n_det is per-band.
+        # Two polarizations per horn, counted per band.
         n_det = 2 * n_pixels
 
         for band in pg.bands:
@@ -500,7 +405,6 @@ def to_instrument(design: TelescopeDesign) -> Instrument:
                 fractional_bandwidth=band.fractional_bandwidth,
             ))
 
-    # Sort by frequency (convention matching config.py presets)
     channels.sort(key=lambda ch: ch.nu_ghz)
 
     return Instrument(
@@ -515,11 +419,7 @@ def to_instrument(design: TelescopeDesign) -> Instrument:
 # ---------------------------------------------------------------------------
 
 def _galactic_extra_loading():
-    """Lazy handle to the default Galactic dust+sync ``extra_loading`` callable.
-
-    Imported lazily to keep ``telescope`` free of a module-level ``config``
-    dependency (``config`` imports ``telescope`` lazily in turn).
-    """
+    """Default Galactic ``extra_loading``, without a module-level ``config`` import."""
     from augr.config import galactic_extra_loading
 
     return galactic_extra_loading()
@@ -527,23 +427,17 @@ def _galactic_extra_loading():
 
 def probe_design(aperture_m: float = 1.5,
                  galactic_loading: bool = True) -> TelescopeDesign:
-    """Probe-class (~$1B) space mission design.
+    """Probe-class space mission design.
 
-    f/2 optics, 0.4 m focal plane.
-    6 bands in 3 dichroic pairs: (30, 40), (85, 150), (220, 340) GHz.
-    Equal area allocation, 5-year L2 mission, f_sky = 0.7.
+    f/2 optics, 0.4 m focal plane, 6 bands in 3 dichroic pairs with equal
+    area: (30, 40), (85, 150), (220, 340) GHz. 5-year L2 mission,
+    f_sky = 0.7.
 
     Args:
-        aperture_m: Primary mirror diameter [m]. Default 1.5 m
-            (PICO-class). Varying aperture changes only the per-channel
-            beam FWHM (∝ λ/D); horn size, detector count and photon-
-            noise NET are independent of aperture under the rest of
-            the model.
-        galactic_loading: If True (default), add the physics-derived
-            Galactic dust+synchrotron optical loading to every band's
-            photon-noise NET (``config.GALACTIC_LOADING``). Negligible at
-            low ν; a few-% NET penalty in the submm. Set False for the
-            no-Galactic-loading L2 baseline.
+        aperture_m: Primary mirror diameter [m]. Only the beam FWHM (∝ λ/D)
+            depends on it; horn size, detector count and NET do not.
+        galactic_loading: Add Galactic dust + synchrotron optical loading
+            (``config.GALACTIC_LOADING``) to every band's NET.
     """
     extra = _galactic_extra_loading() if galactic_loading else None
     pixel_groups = (
@@ -573,17 +467,15 @@ def probe_design(aperture_m: float = 1.5,
 
 
 def flagship_design(galactic_loading: bool = True) -> TelescopeDesign:
-    """Flagship-class (~$2B) space mission design.
+    """Flagship-class space mission design.
 
-    3.0 m aperture, f/2 optics, 0.6 m focal plane.
-    8 bands in 4 dichroic pairs: (30, 40), (85, 150), (220, 280),
-    (340, 500) GHz. Equal area allocation, 5-year L2 mission, f_sky = 0.7.
+    3.0 m aperture, f/2 optics, 0.6 m focal plane, 8 bands in 4 dichroic
+    pairs with equal area: (30, 40), (85, 150), (220, 280), (340, 500) GHz.
+    5-year L2 mission, f_sky = 0.7.
 
     Args:
-        galactic_loading: If True (default), add the physics-derived
-            Galactic dust+synchrotron optical loading to every band's NET
-            (``config.GALACTIC_LOADING``). Set False for the no-Galactic-
-            loading L2 baseline.
+        galactic_loading: Add Galactic dust + synchrotron optical loading
+            (``config.GALACTIC_LOADING``) to every band's NET.
     """
     extra = _galactic_extra_loading() if galactic_loading else None
     pixel_groups = (
@@ -618,40 +510,30 @@ def flagship_design(galactic_loading: bool = True) -> TelescopeDesign:
 
 
 # ---------------------------------------------------------------------------
-# "PICO-comparable" idealized designs
+# Idealized designs: PICO-like optics with feedhorn-coupled detectors
 #
-# These use PICO-level optimism for everything that isn't constrained by
-# the choice of feedhorn-coupled (rather than sinuous) detectors:
-#   - f/1.42 focal ratio (PICO's open-Dragone, achievable with feedhorns)
-#   - eta_optical = 0.50 (optimistic but plausible for feedhorns; PICO
-#     claimed >70% for sinuous, but their CBE NETs imply ~50-55% end-to-end)
-#   - 95% observing efficiency (PICO Sec 2.10)
-#   - Same focal plane area as PICO (~2900 cm^2 from Fig 3.3)
-#   - Same 25% fractional bandwidth, 5-year mission, f_sky = 0.7
-# The constraint from feedhorns: 2Fλ pixel pitch (vs PICO's ~Fλ sinuous).
-# This means ~4x fewer pixels per unit FP area at the same f/#.
+# f/1.42 (PICO's open Dragone), 95% observing efficiency (PICO Sec. 2.10),
+# PICO's focal plane area (~2900 cm², Fig. 3.3), and eta_optical = 0.50
+# (optimistic for feedhorns). The 2Fλ horn pitch gives ~4x fewer pixels per
+# unit area than PICO's ~Fλ sinuous pixels at the same f/#.
 # ---------------------------------------------------------------------------
 
 _IDEALIZED_THERMAL = ThermalSpec(
     T_telescope_K=4.5,     # PICO secondary reflector temperature
     emissivity=0.01,
-    eta_optical=0.50,      # Optimistic feedhorn; PICO claimed >0.70 for sinuous
+    eta_optical=0.50,      # optimistic for feedhorns
 )
 
-# PICO focal plane: 78 cm × 47 cm ellipse ≈ 2880 cm².
-# Equivalent circular diameter = 2 * sqrt(0.78*0.47 / (4*pi)) * 2... no,
-# area of ellipse = pi * a * b = pi * 0.39 * 0.235 = 0.2878 m²
-# equivalent circle diameter = 2 * sqrt(0.2878/pi) = 0.605 m
+# Equal-area circle for PICO's 78 cm × 47 cm elliptical focal plane (≈ 2880 cm²).
 _PICO_FP_EQUIV_DIAMETER = 0.605  # m
 
 
 def probe_idealized() -> TelescopeDesign:
-    """Probe-class with PICO-level optimism, feedhorn-coupled.
+    """Probe-class, feedhorn-coupled, with PICO-like optics and efficiency.
 
-    1.5 m aperture, f/1.42 (PICO's focal ratio), PICO-sized focal plane.
-    eta_optical = 0.50 (optimistic feedhorn), 95% observing efficiency.
-    12 bands in 6 dichroic pairs spanning 30-400 GHz.
-    Weighted area allocation: 15% low-freq, 50% CMB, 35% high-freq.
+    1.5 m aperture, f/1.42, PICO-sized focal plane, eta_optical = 0.50, 95%
+    observing efficiency, no Galactic loading. 12 bands in 6 dichroic pairs
+    spanning 30-400 GHz; area split 15% low-freq, 50% CMB, 35% high-freq.
     """
     pixel_groups = (
         PixelGroup(
@@ -690,13 +572,11 @@ def probe_idealized() -> TelescopeDesign:
 
 
 def flagship_idealized() -> TelescopeDesign:
-    """Flagship-class with PICO-level optimism, feedhorn-coupled.
+    """Flagship-class, feedhorn-coupled, with PICO-like optics and efficiency.
 
-    3.0 m aperture, f/1.42, 0.8 m focal plane (larger than PICO's,
-    reflecting flagship budget).
-    eta_optical = 0.50, 95% observing efficiency.
-    16 bands in 8 dichroic pairs spanning 25-550 GHz.
-    Weighted area allocation: 10% low-freq, 50% CMB, 40% high-freq.
+    3.0 m aperture, f/1.42, 0.8 m focal plane, eta_optical = 0.50, 95%
+    observing efficiency, no Galactic loading. 16 bands in 8 dichroic pairs
+    spanning 25-550 GHz; area split 10% low-freq, 50% CMB, 40% high-freq.
     """
     pixel_groups = (
         PixelGroup(

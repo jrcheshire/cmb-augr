@@ -43,7 +43,7 @@ def _single_band_kwargs(n_sims: int) -> dict:
 
 
 def test_zero_gains_are_bitwise_identity() -> None:
-    """gain_rms=None and all-zero gains give byte-identical outputs (x * 1.0 is exact)."""
+    """gain_rms=None and all-zero gains give bitwise equal outputs (x * 1.0 is exact)."""
     kw = _ctx_kwargs(6)
     kw["fg_eb_alm"] = _fg(len(kw["freqs_ghz"]), kw["lmax"])
     cleaner = nilc_cleaner(clean_e=False)
@@ -67,7 +67,7 @@ def test_gains_scale_the_sky_and_the_projections() -> None:
     ctxg = make_cutsky_mc_context(cleaner=cleaner, estimator="master",
                                   gain_rms=np.array([0.1]), **kw)
     g = np.asarray(ctxg.band_gains)[:, 0]
-    assert np.all(np.abs(g) > 1e-3)  # the gains are live, so the check below is not vacuous
+    assert np.all(np.abs(g) > 1e-3)  # anti-vacuity
     w = jnp.asarray(kw["w_inv"])
     t0 = mc_cutsky_cov_traced(w, ctx0, cleaner, fg_residual=True)
     tg = mc_cutsky_cov_traced(w, ctxg, cleaner, fg_residual=True)

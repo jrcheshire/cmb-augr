@@ -1,15 +1,12 @@
-"""augr inference layer: non-Gaussian likelihoods over binned cross-spectra.
+"""Likelihoods and samplers over binned cross-spectra.
 
-A generic, experiment-agnostic likelihood/inference layer built around three
-structural Protocols (``SpectrumModel`` / ``Likelihood`` / ``Prior``) and one
-carrier (:class:`BinnedSpectra`). augr's Knox/Fisher path is the first consumer;
-the same Protocols let bk-jax's BPCM path plug in later.
+Three structural Protocols (``SpectrumModel``, ``Likelihood``, ``Prior``) and one carrier
+(:class:`BinnedSpectra`) connect a forward model to a log-posterior. The package provides the
+Hamimeche-Lewis, Gaussian/Knox and MC-calibrated likelihoods, a Gaussian prior with a positivity
+bijector, the posterior assembler, an L-BFGS MLE, profile-likelihood widths and a NUTS sampler.
 
-The Hamimeche-Lewis likelihood + a Gaussian/Knox baseline (both evaluable on a
-``SignalModel`` prediction), the Gaussian prior + positivity bijector, the
-log-posterior assembler, and a BlackJAX NUTS sampler (the sampler is behind the
-``[sampling]`` extra; ``nuts`` imports blackjax lazily so the rest of the layer
-needs no extra).
+The MLE, profile and NUTS functions need the ``[sampling]`` extra (optax, blackjax), which they
+import when called; everything else works without it. See ``docs/likelihoods.md``.
 """
 
 from __future__ import annotations

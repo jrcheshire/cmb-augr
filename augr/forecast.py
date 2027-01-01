@@ -1,20 +1,10 @@
-"""forecast.py — post-component-separation spectra → σ(r) variants + the FG bias Δr.
+"""forecast.py — σ(r) and foreground bias Δr from the spectra of one cleaned map.
 
-The cleaner-agnostic core shared by every post-separation forecast: given the
-beam-free B-mode spectra of a *single cleaned map* — post-separation noise
-``N_ℓ^{BB}`` and a residual-foreground template ``ΔC_ℓ`` — build
-``cleaned_map_instrument`` + ``NullForegroundModel`` + a residual-template
-``SignalModel`` and run the three :class:`augr.fisher.FisherForecast` variants
-(baseline / flat-``A_res`` / Gaussian-``A_res``) plus the debias-OFF
-``bias_from_truth_model`` Δr.
-
-It takes plain arrays, not a particular cleaner's result object, so the same
-function backs the in-house NILC/cMILC path (via
-:func:`augr.nilc_forecast.nilc_forecast`), the BROOM-npy consumer
-(``scripts/validate_carones.py``), and the :mod:`augr.pipeline` driver — instead
-of each re-deriving the ``SignalModel``/``FisherForecast`` wiring. Imports stay on
-the light Fisher path (no ``[compsep]`` deps), so a Fisher-only consumer with just
-loaded spectra never pulls the cleaner/SHT modules.
+Takes the beam-free post-separation noise ``N_ℓ^{BB}`` and residual-foreground
+template of a cleaned map, as plain arrays from any component-separation
+pipeline, and runs three Fisher forecasts (residual not modeled; template
+amplitude ``A_res`` free; ``A_res`` with a Gaussian prior) plus the bias on r
+from the unmodeled residual. Needs no ``[compsep]`` dependencies.
 """
 
 from __future__ import annotations
@@ -33,15 +23,15 @@ from .spectra import CMBSpectra
 
 @dataclass(frozen=True)
 class ForecastResult:
-    """σ(r) variants + the FG-leakage bias Δr from a cleaned-map spectrum set.
+    """σ(r) variants and the foreground-residual bias Δr for one cleaned map.
 
-    ``sigma_r_baseline`` is the residual-unmodelled fit; ``sigma_r_flat`` /
-    ``sigma_r_gauss`` add the ``A_res`` residual-template amplitude with a flat /
-    Gaussian prior. ``delta_r`` is the debias-OFF linear bias on the baseline fit
-    induced by the unmodelled residual. ``cond_r_Ares`` is the marginalized
-    (r, A_res) condition number (``inf`` if A_res is unconstrained, e.g. a zero
-    residual template). :meth:`as_dict` reproduces the legacy ``nilc_forecast``
-    dict for back-compat.
+    ``sigma_r_baseline`` does not model the residual; ``sigma_r_flat`` and
+    ``sigma_r_gauss`` marginalize over its template amplitude ``A_res`` with a
+    flat or Gaussian prior (width ``a_res_prior``). ``delta_r`` is the linear
+    bias on the baseline fit from the unmodeled residual. ``cond_r_Ares`` is the
+    condition number of the marginalized (r, A_res) covariance, flat prior
+    (``inf`` if F is singular, e.g. for a zero template). ``transfer_mean`` is
+    the band-averaged signal-loss transfer (1 if none was given).
     """
 
     sigma_r_baseline: float
@@ -56,7 +46,7 @@ class ForecastResult:
     r_fid: float
 
     def as_dict(self) -> dict:
-        """The result as a plain dict (legacy ``nilc_forecast`` return shape)."""
+        """The result as a plain dict."""
         return asdict(self)
 
 
@@ -81,55 +71,45 @@ def forecast_from_spectra(
     bandpower_window=None,
     bandpower_window_ells=None,
 ) -> ForecastResult:
-    """σ(r) variants + Δr from beam-free cleaned-map noise + residual-template spectra.
+    """σ(r) variants and Δr from cleaned-map noise and residual-template spectra.
 
-    The noise and the residual template may live on *different* ℓ grids (e.g. the
-    in-house path has both on ``0..lmax`` while the BROOM-npy consumer has each on
-    its own bandpower bin centres): the noise is interpolated onto the
-    ``SignalModel`` grid, and the template is handed to ``SignalModel`` which does
-    its own (nearest-neighbour-extrapolated) interpolation.
+    All spectra are C_ℓ^{BB} in μK², beam-deconvolved. Free parameters are r,
+    ``A_lens`` (unless ``delensed_bb`` is given; no prior) and, in the template
+    variants, ``A_res``. Spectra given on a coarse ℓ grid are interpolated
+    linearly; un-bin bandpowers first with
+    :func:`augr.bandpower_windows.unbin_bandpower_template`.
 
     Parameters
     ----------
     nl_ells, nl_post
-        Beam-free post-separation noise ``N_ℓ^{BB}`` and its multipoles →
-        ``external_noise_bb`` (interpolated onto the ``SignalModel`` grid). Required
-        for the analytic-Knox path; ignored (and may be ``None``) when
-        ``external_covariance`` is supplied.
-    external_covariance
-        Optional full ``(n_bins, n_bins)`` bandpower covariance (e.g. the cut-sky
-        masked-Wiener Monte-Carlo covariance from
-        :func:`augr.spectrum_stages.mc_cutsky_bandpowers`). When given, the analytic
-        Knox / ``external_noise_bb`` path is bypassed for *all three* Fisher variants
-        (and the Δr bias) — the same covariance applies to the baseline and the
-        ``A_res`` models since they share the binning. The masked-Wiener transfer is
-        already folded into the debiased bandpowers' covariance, so ``transfer`` /
-        ``apply_transfer`` are ignored in this mode (no double-counting).
+        Multipoles and post-separation noise. Required unless
+        ``external_covariance`` is given, in which case they are ignored.
     template_ells, template_cl
-        Beam-free residual-foreground ``ΔC_ℓ`` and its multipoles → the ``A_res``
-        template and the Δr truth-vs-fit mismatch.
+        Multipoles and residual-foreground spectrum (``A_res = 1``). May use a
+        different grid from the noise.
     f_sky
-        Observed sky fraction (Knox mode count via ``cleaned_map_instrument``).
+        Observed sky fraction (Knox mode count).
     transfer
-        Optional signal-loss transfer on the ``nl_ells`` grid; its band-mean is
-        reported and (if ``apply_transfer``) divided through ``nl_post`` /
-        ``template_cl``. ``None`` → ``transfer_mean = 1.0`` (no signal loss
-        assumed; the case for externally loaded spectra without a transfer).
+        Optional signal-loss transfer on the ``nl_ells`` grid. Its mean over
+        ``[ell_min, ell_max]`` is reported and, with ``apply_transfer``, divided
+        out of ``nl_post`` and ``template_cl``.
+    a_res_prior
+        1σ Gaussian prior on ``A_res``; default
+        ``DEFAULT_PRIORS_POST_COMPSEP["A_res"]``.
     delensed_bb, delensed_bb_ells
-        Optional self-consistent residual lensing ``C_ℓ^{BB}`` replacing the
-        ``A_lens`` multiplier; must be supplied together and span
-        ``[ell_min, ell_max]``.
+        Optional residual lensing ``C_ℓ^{BB}`` replacing the ``A_lens`` term;
+        must span ``[ell_min, ell_max]``.
+    external_covariance
+        Optional ``(n_bins, n_bins)`` bandpower covariance, e.g. Monte Carlo
+        from :func:`augr.spectrum_stages.mc_cutsky_bandpowers`. Replaces the
+        Knox covariance in all variants. It must describe debiased bandpowers,
+        which already include the transfer, so ``transfer`` and
+        ``apply_transfer`` are ignored.
     bandpower_window, bandpower_window_ells
-        Optional measured bandpower window ``(n_bins, n_ells)`` and its ℓ grid, e.g.
-        the MASTER BB→BB window from :attr:`augr.pseudo_cl.MasterBB.window` /
-        ``window_ells``, or a release BPWF via
-        :func:`augr.bandpower_windows.load_bandpower_window`. When supplied,
-        ``delta_ell`` / ``ell_per_bin_below`` are ignored and the binning comes
-        entirely from the window; must be given together and span
-        ``[ell_min, ell_max]``. Because BPWFs generally overlap between bins, this
-        also switches the covariance onto the overlap-aware full-matrix path — so
-        pair it with ``external_covariance`` (or with beam-deconvolved ``nl_post``,
-        which ``FisherForecast`` then requires).
+        Optional ``(n_bins, n_ells)`` window and its multipoles, spanning
+        ``[ell_min, ell_max]``, e.g. :attr:`augr.pseudo_cl.MasterBB.window` or
+        one from :func:`augr.bandpower_windows.load_bandpower_window`.
+        Replaces ``delta_ell`` and ``ell_per_bin_below``.
     """
     if a_res_prior is None:
         a_res_prior = DEFAULT_PRIORS_POST_COMPSEP["A_res"]
@@ -149,8 +129,7 @@ def forecast_from_spectra(
 
     tcl = np.asarray(template_cl)
     if use_external_cov:
-        # The masked-Wiener transfer is already in the MC covariance; do not apply a
-        # (separate) signal-loss transfer here, and there is no nl to interpolate.
+        # The MC covariance already includes the transfer.
         transfer_mean = 1.0
     else:
         nl_ells_arr = np.asarray(nl_ells)
@@ -168,11 +147,7 @@ def forecast_from_spectra(
     cmb = CMBSpectra()
 
     def _signal(with_template):
-        # Baseline: no residual modelled (NullForegroundModel) -> the
-        # unmodelled residual becomes the Δr bias. A_res variant: the
-        # residual is a ResidualTemplateForegroundModel foreground, so
-        # A_res is a marginalizable parameter. Compare the two for the
-        # Carones debias-OFF Δr vs A_res-marginalized σ(r) result.
+        # Without the template, the residual shows up as the bias Δr.
         if with_template:
             fg_model = ResidualTemplateForegroundModel(
                 jnp.asarray(tcl), jnp.asarray(template_ells, dtype=float))
@@ -197,8 +172,6 @@ def forecast_from_spectra(
 
     baseline = _signal(with_template=False)
     if use_external_cov:
-        # Same (n_bins, n_bins) covariance for baseline and A_res models (shared bins);
-        # FisherForecast validates the shape against the data-vector length.
         cov_kw = {"external_covariance": jnp.asarray(external_covariance)}
     else:
         nl_interp = jnp.interp(
@@ -226,12 +199,10 @@ def forecast_from_spectra(
     )
     fisher_gauss.compute()
 
-    # Δr (debias-OFF): bias on the baseline fit from the unmodelled residual.
-    # truth = baseline + residual template at A_res=1; ΔD = the binned residual.
+    # Bias on the baseline fit when the truth contains the residual at A_res = 1.
     delta = fisher_baseline.bias_from_truth_model(signal, fid)
 
-    # (r, A_res) marginalized condition number. A zero residual template (no FG)
-    # leaves A_res unconstrained -> F singular -> inf.
+    # A zero template leaves A_res unconstrained and F singular.
     F = np.asarray(fisher_flat.fisher_matrix)
     names = fisher_flat.free_parameter_names
     ix = np.array([names.index("r"), names.index("A_res")])

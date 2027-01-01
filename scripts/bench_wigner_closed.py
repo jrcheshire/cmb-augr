@@ -1,45 +1,28 @@
-"""bench_wigner_closed.py -- before/after timings for the closed-form Wigner-3j work.
+"""bench_wigner_closed.py - time the closed-form Wigner-3j tables against the SG recursion.
 
-Every row reports wall time, process CPU time summed over all threads, and their
-ratio ``eff`` (cores the row effectively kept busy). ``eff`` counts thread-pool
-spin-waiting and over-counts once devices > 1, since the replicated outer work
-is charged to every device -- **wall time decides**.
+"SG" is the Schulten-Gordon recursion. Each row is the median of ``--repeat`` warm calls:
 
-Rows (one machine, jit-warm, median of ``--repeat``):
+  1. per-L tables, spin-2 and spin-0;
+  2. full-sky N_0 estimators and the lensing kernel, on the sampled L grid (``--dense``: every L);
+  3. ``iterate_delensing(fullsky=True)``; ``--numpy`` adds the numpy backend;
+  4. MASTER coupling matrices (``pseudo_cl_jax.coupling_matrices``);
+  5. ``DelensCoupling`` build and design gradient, flat-sky and full-sky.
 
-  1. per-L tables: ``spin2_body`` closed form vs the Schulten-Gordon scan
-     ``_spin2_body_sg``; ``spin0_body`` g-table vs ``_spin0_body_gammaln``.
-  2. full estimators: ``compute_n0_{tt,ee,te,eb,tb}_fullsky_jax`` and the
-     lensing kernel, SG vs closed form, on the production sampled L grid
-     (``--dense`` for the exact every-L grid).
-  3. ``iterate_delensing(fullsky=True)`` end to end, JAX backend, SG vs closed
-     on the sampled grid, plus the exact grid and the numpy ProcessPool backend
-     on request.
-  4. ``pseudo_cl_jax.coupling_matrices`` (MASTER M+, M-).
-  5. ``DelensCoupling`` build + design gradient, flat-sky vs full-sky sampled.
+``eff`` is process CPU time over wall time. It counts thread-pool spinning and work
+replicated over devices, so compare configurations by wall time. ``--sweep`` times a grid of
+(l_batch, devices), one child process each, because both are fixed when JAX is imported or
+traced; ``n->n_pad`` shows the L grid after padding to a multiple of l_batch * devices.
 
-``--sweep`` runs the L-batching / device-sharding grid with one CHILD PROCESS
-per ``(l_batch, devices)`` pair: ``JAX_NUM_CPU_DEVICES`` is read once at import
-and the sharding decision is baked in at trace time, so neither knob may be
-toggled inside one process. Children run ``--closed-only`` against the ``(1,1)``
-child's values, and every row carries ``n -> n_pad`` -- padding repeats the
-largest L sample, so a padded configuration does the padded count's work.
+Rules for adding a benchmark:
 
-Harness rules, each of which a benchmark here must keep:
-
-  * The swept quantity (``L``) is a traced jit ARGUMENT. A Python scalar closed
-    over by ``jax.jit(lambda: ...)`` is constant-folded and the timed call is a
-    memcpy of a precomputed table.
-  * Each variant is a fresh function object with ``jax.clear_caches()`` between
-    variants: ``jax.jit`` caches executables by function object, so timing one
-    ``f`` under a monkeypatch and again without it re-runs the first executable.
-  * The implementation swap is verified live: the patched-in Wigner core is a
-    counting wrapper and the row asserts it was invoked during tracing.
-  * Every print is flushed, so a killed job leaves its rows.
+  * Pass the swept quantity as a traced argument: a value closed over by ``jax.jit`` is
+    constant-folded, and the call then times a memory copy.
+  * Build a new function object per variant and call ``jax.clear_caches()`` in between:
+    ``jax.jit`` caches by function object, so a monkeypatched re-run reuses the first executable.
+  * Check that the patched implementation was called while tracing (:func:`wigner_impl`).
 
 Usage:
-    pixi run python scripts/bench_wigner_closed.py [--l-max 1500 3000]
-        [--repeat 3] [--dense] [--numpy] [--skip 1 2 3 4 5]
+    pixi run python scripts/bench_wigner_closed.py --l-max 1500 --repeat 3 --skip 3 5
     pixi run python scripts/bench_wigner_closed.py --sweep --l-max 1500 3000
 """
 
@@ -65,11 +48,10 @@ from augr.config import pico_like
 from augr.delensing import default_n_L_sample, iterate_delensing, load_lensing_spectra
 from augr.instrument import combined_noise_nl
 
-#: Parsed CLI, set once in ``main``; the timing helpers read the knobs off it.
+# Parsed CLI, set in ``main`` and read by the timing helpers.
 ARGS = argparse.Namespace(l_batch=1, closed_only=False, agree_tol=1e-9)
 
-#: name -> flat value array, written by ``--values-out`` and read as the
-#: cross-process agreement baseline by ``--baseline-values``.
+# name -> flat value array, saved by ``--values-out`` and compared through ``--baseline-values``.
 _VALUES: dict[str, np.ndarray] = {}
 _BASELINE: dict[str, np.ndarray] = {}
 
@@ -85,14 +67,15 @@ def _print(*a):
 
 
 def _result(key, row, **extra):
-    """Machine-readable row for the sweep parent to collect."""
+    """Print a machine-readable row for the sweep parent."""
     payload = dict(key=key, wall=row.wall, eff=row.eff, **extra)
     print("#RESULT " + json.dumps(payload), flush=True)
 
 
 def _peak_rss_gb():
-    """Peak RSS of THIS process. RUSAGE_CHILDREN is a max over reaped
-    children, not per child, so each child must report its own."""
+    """Peak RSS of this process [GB]. Each child reports its own, because RUSAGE_CHILDREN is
+    a maximum over all children.
+    """
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return rss / 1e9 if sys.platform == "darwin" else rss / 1e6   # bytes vs KB
 
@@ -103,7 +86,7 @@ def _flat(value):
 
 
 def _agree_with_baseline(name, value):
-    """Relative departure from the ``(1,1)`` child's value, or nan if unknown."""
+    """Largest relative departure from the baseline value; nan if there is none."""
     got = _flat(value)
     _VALUES[name] = got
     want = _BASELINE.get(name)
@@ -158,9 +141,9 @@ class Row:
 
 
 def _time(fn, repeat):
-    """Compile/warm once, then median wall + CPU over ``repeat`` calls.
+    """Warm up once, then the median wall and CPU time over ``repeat`` calls.
 
-    Returns ``(Row, value)`` so callers can check that two variants agree.
+    Returns ``(Row, value)`` so that callers can compare the variants' values.
     """
     value = jax.block_until_ready(fn())
     walls, cpus = [], []
@@ -174,7 +157,7 @@ def _time(fn, repeat):
 
 
 def _check_agree(name, a, b, rtol=1e-6):
-    """The two variants must compute the same thing, or the ratio is meaningless."""
+    """Largest relative difference between two variants; raises above ``rtol``."""
     a = jax.tree.leaves(a)
     b = jax.tree.leaves(b)
     worst = 0.0
@@ -199,22 +182,13 @@ _SG_EXTENDED = [0]   # how many SG calls had their l2 grid extended to cover the
 
 
 def _sg_covering(j2, l1, m1, m2, m3, l2_min, l2_max):
-    """Schulten-Gordon spin-2 table, made correct on a truncated l2 grid.
+    """Schulten-Gordon spin-2 table on an l2 grid that may stop below the triangle limit.
 
-    The recursion is seeded at ``l2 = l1 + j2`` and sum-rule normalized over
-    the grid it is given, so a grid that stops below ``max(l1) + j2`` seeds
-    rows off-grid and returns garbage (the pre-#48 full-sky TE defect: the
-    TE and TT estimators sum over the square ``[l_min, l_max]`` grid, and TE's
-    spin-2 leg inherited it). Timing that garbage against the closed form is
-    not a before/after, so the SG reference here extends a truncated grid to
-    one that covers the triangle and slices the result back; the closed form
-    is grid-independent and needs nothing. Grids that already cover the
-    triangle (EE / EB / TB / kernel: ``l2_max = l_max + max(L)``) are left
-    alone so their SG timing is the genuine pre-#48 cost.
-
-    Truncation test: every production caller builds ``l1 = arange(2, l_max+1)``,
-    so ``l_max = len(l1) + 1`` and a grid with ``l2_max <= l_max`` is the
-    square one. ``j2 <= l_max`` always, so ``l2_max + l_max`` covers.
+    The recursion starts at ``l2 = l1 + j2`` and is normalized over the grid it is given, so
+    it is wrong on a grid that ends below ``max(l1) + j2``. Such a grid (TE, TT) is extended
+    by ``l_max`` and the result sliced back; others are passed through, leaving their timing
+    unchanged. Assumes ``l1 = arange(2, l_max + 1)``, as in every caller: then
+    ``l_max = len(l1) + 1``, a truncated grid has ``l2_max <= l_max``, and ``j2 <= l_max``.
     """
     from augr import wigner_jax as wj
     l_max = int(l1.shape[0]) + 1
@@ -227,11 +201,10 @@ def _sg_covering(j2, l1, m1, m2, m3, l2_min, l2_max):
 
 @contextmanager
 def wigner_impl(name: str):
-    """Route every production Wigner call through ``name`` ('closed' | 'sg').
+    """Route every Wigner call of the full-sky code through ``name`` ('closed' | 'sg').
 
-    Yields a one-element call counter. The caller must compile inside the
-    block and check ``calls[0] > 0`` -- a zero means the patch never reached
-    the traced code and the row would be measuring the other variant.
+    Yields a one-element call counter. Compile inside the block and check
+    ``calls[0] > 0``: zero means the patch did not reach the traced code.
     """
     import augr.delensing_fullsky_jax as dj
     import augr.pseudo_cl_jax as pj
@@ -261,7 +234,7 @@ def wigner_impl(name: str):
 
 
 def _timed_variant(make_fn, impl, repeat):
-    """``make_fn()`` builds a FRESH callable; time it under ``impl``."""
+    """Time the new callable built by ``make_fn()`` under implementation ``impl``."""
     with wigner_impl(impl) as calls:
         row, value = _time(make_fn(), repeat)
         if calls[0] == 0:
@@ -272,11 +245,9 @@ def _timed_variant(make_fn, impl, repeat):
 
 
 def _pair(name, make_fn, repeat, *, pad=""):
-    """SG -> closed pair on one fresh callable per variant; values must agree.
+    """Time SG then closed form and check that their values agree.
 
-    Under ``--closed-only`` the SG variant is skipped entirely (its ``lax.scan``
-    under a ``vmap`` batch is not a quantity anyone would run) and the closed
-    row is checked against the ``(1,1)`` baseline values instead.
+    Under ``--closed-only`` only the closed form runs, checked against ``--baseline-values``.
     """
     if ARGS.closed_only:
         t_new, v_new = _timed_variant(make_fn, "closed", repeat)
@@ -301,10 +272,11 @@ def _pair(name, make_fn, repeat, *, pad=""):
 # ---------------------------------------------------------------------------
 
 def bench_tables(l_max, repeat):
+    """[1] One-L spin-2 and spin-0 tables, recursion / gammaln vs closed form."""
     from augr.wigner_jax import _spin0_body_gammaln, _spin2_body_sg, spin0_body, spin2_body
     l1 = jnp.arange(2, l_max + 1, dtype=float)
     l2_min, l2_max = 2, l_max + l_max // 2
-    L = jnp.asarray(float(l_max // 5))          # traced argument, never closed over
+    L = jnp.asarray(float(l_max // 5))          # passed as a traced argument
     _print(f"\n[1] per-L tables, l1=2..{l_max}, l2={l2_min}..{l2_max}, L={int(L)}")
     rows = [
         ("spin2 SG scan     ", lambda: jax.jit(lambda L: _spin2_body_sg(L, l1, -2, 0, 2, l2_min, l2_max))),
@@ -324,6 +296,7 @@ def bench_tables(l_max, repeat):
 # ---------------------------------------------------------------------------
 
 def bench_estimators(l_max, repeat, spec, nl, n_L_sample):
+    """[2] Full-sky N_0 estimators and the lensing kernel."""
     import augr.delensing_fullsky_jax as dj
     from augr.delensing import _fullsky_L_samples
     nl_tt, nl_ee, nl_bb = nl
@@ -346,7 +319,7 @@ def bench_estimators(l_max, repeat, spec, nl, n_L_sample):
     _print(f"\n[2] full-sky estimators, l_max_qe={l_max}, {grid}, "
            f"l_batch={ARGS.l_batch} devices={_devices()} n_pad {pad}")
     for name, f in fns.items():
-        # jax.jit of a fresh lambda per variant; f itself is re-traced by jit
+        # A new lambda per variant, so that jax.jit traces it again.
         _pair(f"[2]{name}@{l_max}", lambda f=f: jax.jit(lambda: f()), repeat, pad=pad)
 
 
@@ -355,6 +328,7 @@ def bench_estimators(l_max, repeat, spec, nl, n_L_sample):
 # ---------------------------------------------------------------------------
 
 def bench_iterate(l_max, spec, nl, n_L_sample, *, dense, numpy_backend):
+    """[3] ``iterate_delensing(fullsky=True, n_iter=2)`` end to end."""
     nl_tt, nl_ee, nl_bb = nl
     kw = dict(L_max=l_max, l_max_qe=l_max, n_iter=2, fullsky=True)
     _print(f"\n[3] iterate_delensing(fullsky=True, n_iter=2, l_max_qe={l_max})")
@@ -372,16 +346,15 @@ def bench_iterate(l_max, spec, nl, n_L_sample, *, dense, numpy_backend):
         _result("[3]iterate", t, agree=worst)
         return
 
-    # Eager lax.map callers re-trace per call, so one call per row is honest.
+    # Eager lax.map re-traces on every call, so each row times a single call.
     t, v_sg = _timed_variant(lambda: run("jax", n_L_sample), "sg", 1)
-    _print(f"    jax, n_L_sample={n_L_sample:<4d} SG tables (pre-#48)   {t:>26}   [{_now()}]")
+    _print(f"    jax, n_L_sample={n_L_sample:<4d} recursion tables      {t:>26}   [{_now()}]")
     t, v_new = _timed_variant(lambda: run("jax", n_L_sample), "closed", 1)
     worst = _check_agree("iterate_delensing", v_sg, v_new)
     _agree_with_baseline("[3]iterate", v_new)
     _print(f"    jax, n_L_sample={n_L_sample:<4d} closed form           {t:>26}"
            f"  agree {worst:.0e}   [{_now()}]")
-    # The (1,1) child is the only one that takes this branch, and without this
-    # the sweep table has no baseline row for [3] to compare the others against.
+    # Gives the sweep table its (1, 1) row for [3]; closed-only children return above.
     _result("[3]iterate", t, agree=worst, sg_wall=None)
     if dense:
         t, _ = _timed_variant(lambda: run("jax", None), "closed", 1)
@@ -399,6 +372,7 @@ def bench_iterate(l_max, spec, nl, n_L_sample, *, dense, numpy_backend):
 # ---------------------------------------------------------------------------
 
 def bench_master(repeat):
+    """[4] MASTER coupling matrices of an equatorial-cut mask."""
     import healpy as hp
 
     from augr.pseudo_cl_jax import coupling_matrices, mask_power_spectrum
@@ -418,7 +392,7 @@ def bench_master(repeat):
 # ---------------------------------------------------------------------------
 
 def bench_coupling(spec, n_L_sample, l_max_qes):
-    """The production quantity: one delensing solve, then the design gradient."""
+    """[5] ``DelensCoupling.build``, then the gradient of the summed residual BB."""
     from augr.delensing import _fullsky_L_samples
     from augr.optimize import DelensCoupling
     d = dict(n_det=jnp.asarray((200.0, 400.0, 200.0)), net=jnp.asarray((60.0, 50.0, 80.0)),
@@ -426,8 +400,7 @@ def bench_coupling(spec, n_L_sample, l_max_qes):
              mission_years=4.0, f_sky=0.6)
     _print("\n[5] DelensCoupling (3-band design): build + jit'd design gradient"
            f"  l_batch={ARGS.l_batch} devices={_devices()}")
-    # flat-sky ignores l_batch and sharding entirely -- it is the serial
-    # baseline, so the sweep children only pay for it once, at (1, 1).
+    # Flat-sky ignores l_batch and devices, so closed-only children skip it.
     arms = [(True, n_L_sample)] if ARGS.closed_only else [(False, None), (True, n_L_sample)]
     for l_max_qe in l_max_qes:
         for fullsky, nL in arms:
@@ -472,14 +445,12 @@ def _env_banner():
 
 
 def _devices():
-    """Devices the per-L map will actually shard over in THIS process."""
+    """Devices the per-L map shards over in this process."""
     import augr.delensing_fullsky_jax as dj
     return dj._shard_devices()
 
 
-#: (l_batch, devices) pairs. (16,16) pads 125 -> 256 L at l_max_qe=1500, so it
-#: is carried at 1500 only and labelled by its n_pad; it cannot win on wall
-#: time unless per-L efficiency more than doubles.
+# (l_batch, devices) pairs.
 _SWEEP_GRID = [(1, 1), (4, 1), (16, 1), (1, 4), (1, 16), (4, 4), (16, 16)]
 
 
@@ -491,8 +462,7 @@ def _child_cmd(args, l_batch, devices, l_maxes, *, values_out=None, baseline=Non
            "--rows", *args.rows,
            "--agree-tol", repr(args.agree_tol),
            "--no-lmax-cap",
-           # [1] and [4] do not touch the per-L map; the caller's own --skip
-           # rides along so a smoke can drop [3] as well.
+           # [1] and [4] do not use the per-L map.
            "--skip", *sorted({"1", "4"} | set(args.skip))]
     if devices > 1:
         cmd += ["--devices", str(devices)]
@@ -506,15 +476,13 @@ def _child_cmd(args, l_batch, devices, l_maxes, *, values_out=None, baseline=Non
 
 
 def _sweep(args):
-    """One fresh child per (l_batch, devices): both knobs are import/trace time."""
+    """Run the (l_batch, devices) grid, one child process per pair, and print the table."""
     grid = args.sweep_grid or _SWEEP_GRID
     baseline = os.path.abspath(args.sweep_baseline)
     rows = []
     _print(f"\n=== sweep {grid} at l_max {args.l_max}; baseline values -> {baseline}")
     for l_batch, devices in grid:
-        # A point that pads 125 L samples to 256 doubles the work; it is worth
-        # one row at the smaller l_max to see whether per-L efficiency more
-        # than doubles, and is not worth the wall time above that.
+        # A grid padded to 256 L values does about twice the work, so it runs at l_max <= 1500.
         l_maxes = args.l_max
         if l_batch * devices >= 256:
             l_maxes = [lm for lm in args.l_max if lm <= 1500]
@@ -542,7 +510,7 @@ def _sweep(args):
                 mine.append(r)
             else:
                 _print("    | " + line)
-        for r in mine:                       # the child's own RSS, not RUSAGE_CHILDREN
+        for r in mine:
             r["peak_rss_gb"] = peak
         rows.extend(mine)
         if proc.returncode != 0:
@@ -562,7 +530,7 @@ def _sweep(args):
 
 
 def _relaunch_with_devices(args):
-    """Re-exec self with JAX_NUM_CPU_DEVICES set; JAX refuses it post-init."""
+    """Re-run this script with JAX_NUM_CPU_DEVICES set; JAX reads it only at import."""
     env = dict(os.environ)
     env["JAX_NUM_CPU_DEVICES"] = str(args.devices)
     if args.no_shard:

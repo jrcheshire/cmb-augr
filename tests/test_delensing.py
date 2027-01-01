@@ -121,7 +121,7 @@ class TestHelpers:
 # -----------------------------------------------------------------------
 
 class TestN0Limits:
-    """Test N_0 in physically interpretable limits."""
+    """N_0 in physically interpretable limits."""
 
     def test_eb_high_noise(self, spectra):
         """Infinite noise → N_0 >> C_pp (no reconstruction)."""
@@ -174,7 +174,6 @@ class TestLensingKernel:
         cl_bb_camb = _interp_at(spectra.cl_bb_len, ls)
 
         ratio = cl_bb_kernel / cl_bb_camb
-        # Flat-sky should be within ~5% of CAMB at ell > 5
         np.testing.assert_allclose(ratio, 1.0, atol=0.05)
 
     def test_kernel_non_negative(self, spectra):
@@ -193,12 +192,11 @@ class TestResidualLimits:
     @pytest.mark.parametrize("backend", ["flat", "fullsky_jax"])
     @pytest.mark.parametrize("with_wee", [False, True])
     def test_no_reconstruction_is_camb_lensed_bb(self, spectra, backend, with_wee):
-        """N_0 → ∞: the residual is exactly CAMB's lensed BB, whatever the kernel range.
+        """N_0 → ∞: the residual is CAMB's lensed BB, whatever the kernel range.
 
-        The kernel spans only l_E <= l_max and L <= max(Ls); lensing B power
-        sourced above that is unremovable, not absent. A residual built as
-        ``K @ C_pp`` minus the template fell 11-12% short of CAMB at l_max=1000.
-        Measured 2026-11-05: exact (0.0) on both backends, with and without W_EE.
+        The kernel spans only l_E <= l_max and L <= max(Ls); lensing B power sourced above
+        that cannot be removed, so it stays in the residual. Measured exact on both backends,
+        with and without W_EE; gate 1e-12.
         """
         from augr.delensing_fullsky_jax import residual_cl_bb_fullsky_jax
         ls = jnp.arange(5, 100, dtype=float)
@@ -216,7 +214,7 @@ class TestResidualLimits:
     def test_only_the_unremovable_tail_differs_from_kernel_eq12(self, spectra, backend):
         """The residual equals the kernel-only Smith+ 2012 Eq. 12,
         ``K @ [C_pp (1 - W_pp)] + (K - K_WEE) @ [C_pp W_pp]``, plus the
-        noise-independent tail ``C_BB^len - K @ C_pp``. Measured 1.4e-14.
+        noise-independent tail ``C_BB^len - K @ C_pp``. Measured 1.4e-14; gate 1e-12.
         """
         from augr.delensing_fullsky_jax import (
             lensing_kernel_fullsky_jax,
@@ -242,9 +240,11 @@ class TestResidualLimits:
         assert float(jnp.min(tail)) > 0.0  # the truncated kernel under-counts lensing
 
     def test_perfect_reconstruction_leaves_only_the_unremovable_tail(self, spectra):
-        """N_0 → 0 (W_EE = 1) removes everything the kernel spans, leaving exactly
-        the lensing sourced above its range: ``C_BB^len - K @ C_pp``. At kernel range
-        1000 that is ~11% of the lensed BB. Measured 1.5e-11 at N_0 = 1e-30."""
+        """N_0 → 0 (W_EE = 1) leaves only the lensing sourced above the kernel range,
+        ``C_BB^len - K @ C_pp`` (~11% of the lensed BB at range 1000).
+
+        Measured 1.5e-11 at N_0 = 1e-30; gate 1e-9.
+        """
         ls = jnp.arange(5, 100, dtype=float)
         Ls = jnp.arange(2, 1001, dtype=float)
         n0_zero = jnp.ones_like(Ls) * 1e-30
@@ -254,12 +254,11 @@ class TestResidualLimits:
         np.testing.assert_allclose(np.asarray(res), np.asarray(tail), rtol=1e-9)
 
     def test_w_ee_1_matches_exact_at_signal_dominated_noise(self, spectra):
-        """W_EE=1 (nl_ee=None) should match the exact W_EE formula to high
-        precision when the E map is signal-dominated across the kernel's
-        ℓ range, since W_EE → 1."""
+        """W_EE=1 (nl_ee=None) matches the exact W_EE formula to 1e-3 when the E map is
+        signal-dominated over the kernel's ℓ range.
+        """
         ls = jnp.arange(5, 100, dtype=float)
         Ls = jnp.arange(2, 1001, dtype=float)
-        # Modest N_0: some delensing, not trivial residual
         cl_pp = _interp_at(spectra.cl_pp, Ls)
         n0 = cl_pp * 0.5
 
@@ -273,26 +272,21 @@ class TestResidualLimits:
             err_msg="W_EE=1 approx must match exact when E is signal-dominated")
 
     def test_w_ee_correction_is_positive_at_ground_depths(self, spectra):
-        """At ground-experiment noise levels where C_EE/N_EE drops toward 1,
-        the exact W_EE-filtered residual is LARGER than the W_EE=1 approx
-        (the delensing credit is reduced because E reconstruction is itself
-        noisy).  This is the regime where the simple approximation becomes
-        optimistic."""
+        """With noisy E modes, the exact W_EE-filtered residual exceeds the W_EE=1
+        approximation at every ℓ, because noisy E removes less lensing.
+        """
         ls = jnp.arange(5, 100, dtype=float)
         Ls = jnp.arange(2, 1001, dtype=float)
         cl_pp = _interp_at(spectra.cl_pp, Ls)
         n0 = cl_pp * 0.5
 
-        # Heavy EE noise representative of a 10 uK-arcmin, 30' beam ground
-        # experiment (SPT-3G-ish pessimistic scale): N_EE large enough that
-        # W_EE drops well below 1 at the lensing peak.
-        # 10 uK-arcmin × (pi/10800)^2 in uK^2-sr ~ 8.5e-6
+        # White N_EE in uK^2-sr, large enough that W_EE drops well below 1 at
+        # the lensing peak (10 uK-arcmin is ~8.5e-6).
         nl_ee_ground = jnp.full_like(spectra.cl_ee_unl, 5e-5)
 
         res_approx = residual_cl_bb(ls, Ls, spectra, n0, l_max=1000, n_phi=64)
         res_exact = residual_cl_bb(ls, Ls, spectra, n0, l_max=1000, n_phi=64,
                                    nl_ee=nl_ee_ground)
-        # Exact residual should be strictly larger at every ℓ.
         assert np.all(np.asarray(res_exact) > np.asarray(res_approx)), \
             "W_EE<1 correction must make residual larger, not smaller"
 
@@ -304,12 +298,7 @@ class TestResidualLimits:
 class TestIterativeDelensing:
     @pytest.mark.slow
     def test_convergence(self, spectra, noise):
-        """Iteration should converge (A_lens_eff stable by iteration 3).
-
-        Slow: flat-sky iterate_delensing at l_max_qe=1000, n_iter=5 is ~25s locally
-        and >90s on the 2-core CI runner (its fullsky sibling is already marked slow).
-        The lighter test_result_shape below stays in the gate as the iterate smoke.
-        """
+        """Five flat-sky iterations at l_max_qe=1000 end with 0 < A_lens_eff < 1."""
         result = iterate_delensing(
             spectra, noise["tt"], noise["ee"], noise["bb"],
             L_max=1000, l_max_qe=1000, n_phi=64, n_iter=5,
@@ -379,18 +368,14 @@ class TestFilterRange:
         np.testing.assert_allclose(np.asarray(few.n0_mv), np.asarray(many.n0_mv), rtol=1e-12)
 
 
-# Light delensing config (mirrors test_result_shape) so the differentiable
-# tests below stay in the fast gate.
-# fullsky=False pins these tests to the flat-sky Gauss-Legendre path they
-# characterize (the design forward defaults to full-sky sampled since
-# 2026-09-06; iterate_delensing's own default is still flat-sky, and
-# test_matches_iterate compares the two entry points bit-for-bit).
+# Light config for the fast suite. fullsky is explicit because the defaults differ:
+# delens_residual_bb is full-sky, iterate_delensing flat-sky.
 _DIFF_KW = dict(ls=jnp.arange(2, 201, dtype=float),
                 L_max=300, l_max_qe=300, n_phi=32, n_iter=2, fullsky=False)
 
 
 class TestDifferentiableDelensing:
-    """delens_residual_bb (flat-sky) is jit- and grad-clean (issue #45)."""
+    """delens_residual_bb (flat-sky) is jit- and grad-clean."""
 
     def test_matches_iterate(self, spectra, noise):
         """delens_residual_bb equals iterate_delensing.cl_bb_res bit-for-bit."""
@@ -408,17 +393,15 @@ class TestDifferentiableDelensing:
         jit_fn = jax.jit(
             lambda a, b, c: delens_residual_bb(spectra, a, b, c, **_DIFF_KW))
         jitted = jit_fn(noise["tt"], noise["ee"], noise["bb"])
-        # The whole flat-sky trace is lax.scan + jnp, so jit reorders only
-        # fusion, not math; 1e-12 is far below any physical tolerance.
+        # The trace is lax.scan + jnp throughout, so jit changes only fusion.
         np.testing.assert_allclose(np.asarray(jitted), np.asarray(eager),
                                    rtol=1e-12, atol=0.0)
 
     def test_grad_finite_and_fd_consistent(self, spectra, noise):
-        """jax.grad wrt each noise spectrum is finite and matches central FD.
+        """jax.grad wrt each noise spectrum is finite; the BB one matches central FD to 1e-4.
 
-        FD is taken along the scale-consistent direction v = nl_bb
-        (multiplicative perturbation), which stays in the smooth
-        positive-noise interior instead of pushing low-ell noise negative.
+        FD steps along v = nl_bb (a multiplicative perturbation), which keeps the noise
+        positive at low ell.
         """
         def scalar_of(a, b, c):
             return jnp.sum(
@@ -446,11 +429,9 @@ class TestQEDomainCut:
     """The QE reconstruction cut is geometric, not a property of the noise.
 
     ``l2 = L - l1`` runs over ``[|L - l1|, L + l1]``, so it leaves
-    ``[l_min, l_max]``. Below ``l_min`` the CAMB templates are exactly
-    zero while the *total* retains the noise floor, so the historical
-    ``denom > 0`` test let those cells through with a denominator ~1e10
-    too small. Measured on TT that made flat-sky N_0 400-2000x too
-    small versus the plancklens-validated full-sky path.
+    ``[l_min, l_max]``. Below ``l_min`` the CAMB templates are exactly zero while the
+    total spectrum keeps its noise floor, so a ``denom > 0`` test alone admits cells
+    with a denominator ~1e10 too small and N_0 comes out far too low.
     """
 
     _KW: ClassVar = {"ls": jnp.arange(2, 101, dtype=float), "L_max": 200,
@@ -465,21 +446,19 @@ class TestQEDomainCut:
         assert list(ok) == [False, False, True, True, True, False, False]
 
     def test_positive_denominator_alone_is_not_enough(self):
-        """Regression on the specific failure: at l=0,1 the templates are
-        zero but the total is the (positive) noise floor, so `denom > 0`
-        passes and the geometric cut is what rejects the cell."""
+        """At l = 0, 1 the denominator is the (positive) noise floor, so only the
+        geometric cut rejects the cell.
+        """
         l2 = jnp.array([1.0])
         denom = jnp.array([1.7e-7])        # noise-floor-sized, but > 0
         assert bool(denom[0] > 0)
         assert not bool(_qe_domain(l2, denom, 2, 200)[0])
 
     def test_residual_converges_under_phi_refinement(self, spectra, noise):
-        """C_res must settle as n_phi grows; it used to wobble at ~1e-3.
+        """C_res settles as n_phi grows from 128 to 256.
 
-        Measured in THIS config (simple_probe, l_max_qe=200, n_iter=1):
-        max relative change over 128 -> 256 is 3.0e-6. The pre-fix code
-        gives ~1e-3 and non-monotone, so the 1e-4 gate separates them by
-        ~30x on both sides.
+        Measured max relative change 3.0e-6 (simple_probe, l_max_qe=200, n_iter=1); gate
+        1e-4. Without the geometric cut it is ~1e-3.
         """
         a = np.asarray(delens_residual_bb(spectra, noise["tt"], noise["bb"],
                                           noise["bb"], n_phi=128, **self._KW))
@@ -490,19 +469,12 @@ class TestQEDomainCut:
     @pytest.mark.parametrize("fwhm_arcmin", [30.0, 12.0])
     def test_grad_matches_fd_along_ell_reweighting_direction(
             self, spectra, noise, fwhm_arcmin):
-        """AD vs FD along a direction that reweights ell, on two designs.
+        """AD vs FD along the direction a beam change moves the noise, on two designs.
 
-        The other gradient gates in this file and in test_optimize.py all
-        step along a *uniform rescale* of nl_bb (or of n_det, which
-        `_combined_white_nl_bb` turns into one). That direction averages
-        the per-multipole quadrature error away and cannot move the
-        domain boundary, so it passed even against the pre-fix gradient.
-        A beam change is the honest design direction:
-        d(nl)/d(fwhm) ~ nl * l(l+1) * fwhm / (4 ln 2).
-
-        Measured here: rel = 1.4e-9 (30') and 3.8e-9 (12'); the pre-fix
-        code gives 3e-4 at the same step and its AD is wrong in
-        magnitude by ~31x, not merely noisy.
+        d(nl)/d(fwhm) ~ nl * l(l+1) * fwhm / (4 ln 2) reweights ell. A uniform rescale of
+        nl_bb averages the per-multipole quadrature error away and cannot move the domain
+        boundary, so it would pass even with a wrong gradient. Measured 1.4e-9 (30') and
+        3.8e-9 (12'); gate 1e-6.
         """
         arcmin = np.pi / 180.0 / 60.0
         ells = np.asarray(spectra.ells)
@@ -522,13 +494,10 @@ class TestQEDomainCut:
     @pytest.mark.slow
     def test_flat_sky_agrees_with_fullsky_after_geometric_factor(
             self, spectra, noise):
-        """Flat-sky N_0^TT must track the plancklens-validated full-sky
-        path up to the known (L+1)^2/L^2 flat-vs-full geometric factor
-        (quantified in scripts/n0_validation/controlled_input_test.py).
+        """Flat-sky N_0^TT tracks the full-sky path up to the (L+1)^2/L^2 geometric factor
+        (scripts/n0_validation/controlled_input_test.py).
 
-        Measured: 0.993 / 1.003 / 1.005 / 1.005 at L = 10/30/80/150.
-        Pre-fix the same ratio was 5e-4 to 7e-3 -- i.e. flat-sky N_0 was
-        400-2000x too small. Gate at 5%.
+        Measured 0.993 / 1.003 / 1.005 / 1.005 at L = 10 / 30 / 80 / 150; gate 5%.
         """
         Ls = jnp.array([10.0, 30.0, 80.0, 150.0])
         flat = np.asarray(compute_n0_tt(Ls, spectra, noise["tt"], 2, 300,
@@ -545,24 +514,21 @@ class TestQEDomainCut:
 # -----------------------------------------------------------------------
 
 class TestTEFilter:
-    """The TE filter is HO02 Eq. 13, not a diagonal approximation.
+    """The default TE filter is Hu & Okamoto 2002 (HO02) Eq. 13.
 
-    Unlike the other four estimators TE has C^{xx'} != 0, so neither
-    Eq. 14 (x = x') nor Eq. 15 (C~^{xx'} = 0) applies. The historical
-    'ho02_diag_approx' denominator C_TT(l1)C_EE(l2) + C_TE(l1)C_TE(l2)
-    is not sign-definite (the arguments differ -- it is not a square),
-    which puts a negative contribution into an inverse variance.
+    TE has C^{xx'} != 0, so neither Eq. 14 (x = x') nor Eq. 15 (C~^{xx'} = 0) applies.
+    The 'ho02_diag_approx' denominator C_TT(l1)C_EE(l2) + C_TE(l1)C_TE(l2) is not
+    sign-definite (the arguments differ, so it is not a square) and can contribute
+    negatively to an inverse variance.
     """
 
     _LS: ClassVar = jnp.array([2.0, 50.0, 200.0, 350.0])
     _KW: ClassVar = {"l_min": 2, "l_max": 500}
 
     def test_cauchy_schwarz_holds_on_total_spectra(self, spectra, noise):
-        """Eq. 13's denominator is non-negative because C_TE^2 <= C_TT*C_EE.
+        """C_TE^2 <= C_TT*C_EE on the total (lensed + noise) spectra the filter uses.
 
-        Checked on the actual *total* (lensed + noise) spectra the filter
-        uses, not just in principle -- the guarantee is what makes the
-        exact filter's integrand sign-definite.
+        This is what keeps Eq. 13's denominator non-negative.
         """
         tt = np.asarray(spectra.cl_tt_len + noise["tt"])
         ee = np.asarray(spectra.cl_ee_len + noise["ee"])
@@ -571,11 +537,10 @@ class TestTEFilter:
 
     def test_exact_filter_is_finite_where_diag_approx_diverges(
             self, spectra, noise):
-        """The historical filter returns inf / flips sign; Eq. 13 does not.
+        """Eq. 13 gives finite, positive N_0^TE at every n_phi.
 
-        n_phi=256 at L=200 is the measured failure point:  goes
-        negative there under 'ho02_diag_approx' and trips the total>0
-        guard. Eq. 13 is finite at every n_phi.
+        Includes L=200 at n_phi=256, where 'ho02_diag_approx' (not evaluated here) has a
+        negative total and returns inf.
         """
         for n_phi in (128, 256, 512):
             exact = compute_n0_te(self._LS, spectra, noise["tt"], noise["ee"],
@@ -586,11 +551,8 @@ class TestTEFilter:
 
     def test_exact_filter_converges_under_phi_refinement(
             self, spectra, noise):
-        """Refining n_phi must shrink the change; the old filter wobbles.
-
-        Tolerance measured in this configuration (simple_probe noise,
-        l_max=500): the 256->512 step moves N_0^TE by <1e-3 at every L
-        tested, against O(1) swings (and an inf) for 'ho02_diag_approx'.
+        """Refining n_phi 256 -> 512 moves N_0^TE by less than 1e-3 at every L tested
+        (simple_probe noise, l_max=500).
         """
         a = np.asarray(compute_n0_te(self._LS, spectra, noise["tt"],
                                      noise["ee"], n_phi=256,
@@ -602,16 +564,15 @@ class TestTEFilter:
 
     def test_te_filter_is_honoured_on_the_flat_sky_path(
             self, spectra, noise):
-        """te_filter used to be silently ignored unless fullsky=True."""
+        """Each alternative te_filter moves the flat-sky N_0^TE by more than 1e-3."""
         vals = [
             np.asarray(compute_n0_te(self._LS, spectra, noise["tt"],
                                      noise["ee"], n_phi=128, te_filter=f,
                                      **self._KW))
             for f in ("ho02_exact", "ho02_diag_approx", "strict_diagonal")
         ]
-        # Compare RELATIVE differences: every value here is below
-        # np.allclose's default atol=1e-8, so allclose would call them
-        # equal no matter how far apart they are.
+        # Relative differences: every value is below np.allclose's default
+        # atol=1e-8, so allclose would call them equal.
         assert np.max(np.abs(vals[1] / vals[0] - 1.0)) > 1e-3
         assert np.max(np.abs(vals[2] / vals[0] - 1.0)) > 1e-3
 
@@ -715,12 +676,11 @@ class TestWigner3j:
         (2, -2, 0, 2000, 500, 2600, 0),    # MASTER config on its own grid
     ])
     def test_closed_form_spin2_large_l(self, m1, m2, m3, L, l1_lo, l1_hi, l2_min):
-        """Closed-form spin-2 table (issue #48) vs pywigxjpf at production multipoles.
+        """Closed-form spin-2 table vs pywigxjpf at l1 = 500-3000, L = 1500 and 2000.
 
-        Both J parities, sampled every 50 in l2 along rows l1 = l1_lo, +250, ...
-        Measured worst 8.5e-14 relative (the SG table it replaces measured
-        6.2e-13 on the same cells); gate 1e-11 on cells with |ref| > 1e-3 of the
-        row's largest symbol, exact zeros on the |m| <= j rows.
+        Both J parities, sampled every 50 in l2 along rows l1 = l1_lo, +250, ... Measured
+        worst 8.5e-14 relative; gate 1e-11 on cells with |ref| > 1e-3 of the row's largest
+        symbol, and 1e-11 of that largest symbol on the rest.
         """
         pywigxjpf = pytest.importorskip("pywigxjpf")
         from augr.wigner_jax import spin2_body
@@ -748,10 +708,9 @@ class TestWigner3j:
             pywigxjpf.wig_table_free()
 
     def test_closed_form_000_large_l(self):
-        """Closed-form (l1 l2 L; 0 0 0) table vs pywigxjpf at production multipoles.
+        """Closed-form (l1 l2 L; 0 0 0) table vs pywigxjpf at l1 = 500-3000, L = 1200.
 
-        Measured worst 4e-16 relative with the exact g table (a gammaln-built
-        table sat at 1e-11); gate 1e-12.
+        Measured worst 4e-16 relative; gate 1e-12, and exact zeros where the symbol vanishes.
         """
         pywigxjpf = pytest.importorskip("pywigxjpf")
         from augr.wigner_jax import spin0_body
@@ -785,11 +744,10 @@ class TestWigner3j:
 class TestFullSkyKernel:
     @pytest.mark.slow
     def test_matches_camb_low_ell(self, spectra):
-        """Full-sky kernel reproduces CAMB BB at l=5,10,20 within 1%.
+        """Full-sky kernel reproduces CAMB BB at l=5,10,20 within 1.5%.
 
-        Uses Smith et al. (2012) Eq. 6-7 coupling via cyclic 3j identity.
-        Residual ~0.8% error is from the first-order gradient approximation
-        (CAMB uses the full resummed lensing calculation).
+        Uses the Smith et al. (2012) Eq. 6-7 coupling via a cyclic 3j identity. The ~0.8%
+        residual comes from the first-order gradient approximation (CAMB resums the lensing).
         """
         ls = jnp.array([5., 10., 20.])
         Ls = jnp.arange(2, 2001, dtype=float)
@@ -821,7 +779,7 @@ class TestFullSkyN0:
 @pytest.mark.slow
 class TestFullSkyIteration:
     def test_convergence(self, spectra, noise):
-        """Full-sky iteration should converge with 0 < A_lens_eff < 1."""
+        """Three full-sky iterations end with 0 < A_lens_eff < 1."""
         result = iterate_delensing(
             spectra, noise["tt"], noise["ee"], noise["bb"],
             L_max=500, l_max_qe=500, n_iter=3, fullsky=True,
@@ -835,7 +793,6 @@ class TestFullSkyIteration:
             L_max=500, l_max_qe=500, n_iter=2, fullsky=True,
         )
         cl_bb_lens = _interp_at(spectra.cl_bb_len, result.ls)
-        # At least some delensing should happen
         assert float(jnp.sum(result.cl_bb_res)) < float(jnp.sum(cl_bb_lens))
 
 
@@ -893,7 +850,6 @@ class TestSignalModelIntegration:
 
         assert dv.shape == (signal.n_data,)
         assert J.shape == (signal.n_data, signal.n_params)
-        # Jacobian should have no A_lens column
         assert J.shape[1] == signal.n_params
 
 
@@ -907,13 +863,11 @@ class TestSignalModelIntegration:
 # -----------------------------------------------------------------------
 
 # Measured agreement on the LiteBIRD-PTEP fiducial is ~1e-6 in the bulk and
-# ~1e-4 at L > 2000, where both codes feel the l1+l2 boundary truncation; 1e-3
-# is headroom that catches regressions without being noisy.
+# ~1e-4 at L > 2000, where both codes feel the l1+l2 boundary truncation; gate 1e-3.
 #
-# Only TT is compared: plancklens 'p_p' / 'p' include inter-estimator
-# cross-correlations (joint GMV) where augr's MV is diagonal (HO02 Eq. 22).
-# That difference is real physics and varies with estimator weights, so it is
-# not something to lock into a tolerance test.
+# The combined PP and MV noise is not compared: plancklens 'p_p' / 'p' include
+# inter-estimator cross-correlations (joint GMV) while augr's MV is diagonal
+# (HO02 Eq. 22), which is strictly larger.
 N0_REF_PATH = Path(__file__).resolve().parents[1] / "data" / "n0_reference_litebird.npz"
 TOL_FULLSKY_TT_BULK = 1e-3   # bulk-L window
 TOL_FULLSKY_TT_TAIL = 1e-3   # high-L (l > 2000) where both feel boundary trunc
@@ -968,20 +922,10 @@ def _max_rel_err_in_window(augr_n0, ref_n0, Ls, lo, hi):
 
 @pytest.mark.slow
 class TestN0AgainstPlancklens:
-    """Augr full-sky TT N_0 must match plancklens at LiteBIRD-PTEP.
+    """Full-sky TT N_0 matches plancklens 'ptt' at LiteBIRD-PTEP, in bulk L and at L > 2000.
 
-    Full-sky augr is the apples-to-apples comparison against plancklens
-    (which is full-sky natively). The flat-sky augr path is validated
-    separately by the closed-form ``controlled_input_test.py`` and
-    cannot match a full-sky reference at low L (geometric factor).
-
-    PP and MV combinations are NOT tested: augr uses the diagonal
-    HO02 Eq.22 ``1/Sum 1/N_alpha`` while plancklens 'p_p' / 'p' include
-    inter-estimator cross-correlations (joint GMV). The diagonal
-    answer is strictly larger than the joint GMV; the size of the gap
-    is real physics, not a bug to test against.
-
-    Slow because full-sky N_0 takes ~10 minutes for ~140 Ls.
+    The flat-sky path cannot match a full-sky reference at low L (geometric factor); it
+    has its own closed-form check in scripts/n0_validation/controlled_input_test.py.
     """
 
     def test_tt_max_rel_err_in_bulk(self):
@@ -1019,16 +963,10 @@ class TestN0AgainstPlancklens:
 
 @pytest.mark.slow
 class TestN0EEAgainstPlancklens:
-    """Augr full-sky EE N_0 must match plancklens 'pee' to <1e-3 in bulk-L.
+    """Full-sky EE N_0 (Hu & Okamoto 2002 Eq. 14) matches plancklens 'pee' in bulk L.
 
-    Locks in the resolution of the previously documented "5-20x"
-    EE / EB residual: it was a sign error in the m_3 term of
-    augr.wigner._sg_b (Schulten-Gordon recursion coefficient), not
-    a missing spin-lowering branch. The earlier `derivation.md`
-    diagnosis ("two-branch fix needed") is superseded; once
-    ``_sg_b`` honors SG 1975 Eq. 5 sign convention, the existing
-    Hu-Okamoto Eq. 14 single-bracket implementation matches
-    plancklens to <1e-7 in the realistic bulk.
+    Measured < 1e-7 over most of the range; gate 1e-3. Sensitive to the sign of the m_3
+    term in the Schulten-Gordon recursion (augr.wigner._sg_b).
     """
 
     def test_ee_max_rel_err_in_bulk(self):
@@ -1050,12 +988,10 @@ class TestN0EEAgainstPlancklens:
 
 @pytest.mark.slow
 class TestN0EBAgainstPlancklens:
-    """Augr full-sky EB N_0 must match plancklens 'p_eb' (symmetrized).
+    """Full-sky EB N_0 matches plancklens 'p_eb' (symmetrized) to 1e-3 in bulk L.
 
-    augr's ``compute_n0_eb`` weights both the EE and BB legs
-    symmetrically (Smith+ 2012 Eq. 6-7 with parity-odd coupling),
-    so the apples-to-apples plancklens reference is the symmetrized
-    'p_eb' = (peb + pbe)/2 variant exposed by ``run_plancklens.py``.
+    augr's ``compute_n0_eb`` weights the EE and BB legs symmetrically (Smith+ 2012
+    Eq. 6-7 with parity-odd coupling), so the reference is 'p_eb' = (peb + pbe)/2.
     """
 
     def test_eb_max_rel_err_in_bulk(self):
@@ -1078,22 +1014,20 @@ class TestN0EBAgainstPlancklens:
 
 @pytest.mark.slow
 class TestN0TEAgainstPlancklens:
-    """Augr full-sky TE N_0, at its default filter, vs plancklens 'p_te' (symmetrized).
+    """Full-sky TE N_0, at its default filter, vs plancklens 'p_te' (symmetrized).
 
-    Looser than the <1e-3 lock-in for TT / EE / EB / TB because the two estimators weight
-    the multipoles differently:
+    The gate is looser than for the other estimators because the two codes weight the
+    multipoles differently:
 
-    * augr's default ``te_filter='ho02_exact'`` is the minimum-variance TE filter. The
-      plancklens reference sets ``fal['te']=0``, so its weights leave out C_TE. augr's N_0
-      must therefore not exceed it, and measures 0-2.35% below it in ``L_BULK_TE``.
-    * ``te_filter='strict_diagonal'`` also leaves C_TE out, but is not the closer match
-      (5.4%, both signs): plancklens ``p_te`` is ``g_pte + g_pet``, whose
-      ``2 Cov(pte, pet)`` term augr's single-projection response does not reproduce.
-    * The band stops at L=1800 because the C_TE zero-crossings near L~1850 inflate the
-      relative error where the response amplitude vanishes.
+    * ``te_filter='ho02_exact'`` is the minimum-variance TE filter. The plancklens
+      reference sets ``fal['te']=0``, leaving C_TE out of its weights, so augr's N_0 must
+      not exceed it. Measured 0-2.35% below it in ``L_BULK_TE``.
+    * ``te_filter='strict_diagonal'`` also leaves C_TE out but agrees less well (5.4%, both
+      signs): plancklens ``p_te`` is ``g_pte + g_pet``, whose ``2 Cov(pte, pet)`` term
+      augr's single-projection response does not contain.
 
-    TE contributes ~1-2% to ``N_0^MV`` at space-experiment noise levels, so this
-    propagates as <0.1% on N_0^MV and <1% on A_L.
+    TE contributes ~1-2% to ``N_0^MV`` at space-experiment noise levels, so the difference
+    is < 0.1% on N_0^MV.
     """
 
     def test_te_max_rel_err_in_bulk(self):
@@ -1117,7 +1051,7 @@ class TestN0TEAgainstPlancklens:
 
 @pytest.mark.slow
 class TestN0TBAgainstPlancklens:
-    """Augr full-sky TB N_0 must match plancklens 'p_tb' (symmetrized)."""
+    """Full-sky TB N_0 matches plancklens 'p_tb' (symmetrized) to 1e-3 in bulk L."""
 
     def test_tb_max_rel_err_in_bulk(self):
         ref = _load_reference()
@@ -1138,12 +1072,13 @@ class TestN0TBAgainstPlancklens:
 
 
 # -----------------------------------------------------------------------
-# Differentiable full-sky backend (issue #45 Stage 3)
+# Differentiable full-sky backend
 # -----------------------------------------------------------------------
 
 class TestFullSkyJaxBackend:
-    """Pure-jnp full-sky drivers reproduce the numpy full-sky path and are
-    jax.grad-traceable. Slow: the numpy reference runs the Wigner drivers."""
+    """The jnp full-sky drivers reproduce the numpy path (1e-6; 1e-5 for TE) and
+    have finite gradients.
+    """
 
     @pytest.mark.slow
     def test_drivers_match_numpy(self, spectra, noise):
@@ -1220,9 +1155,7 @@ class TestFullSkyJaxBackend:
 # Gradient checkpointing of the QE scans (remat)
 # -----------------------------------------------------------------------
 
-#: Small enough to stay inside the fast gate's --timeout=180.
-# Flat-sky explicitly: these tests measure the l1-scan tape's L^2 growth and
-# its remat cure; the full-sky path's remat'd per-L map has its own gates.
+# Flat-sky: these tests measure how the l1 scan's reverse-mode tape grows with L.
 _REMAT_KW = dict(ls=jnp.arange(2, 30, dtype=float), n_phi=32, n_iter=2, fullsky=False)
 
 
@@ -1237,50 +1170,42 @@ def _grad_temp_bytes(spectra, nl, l_max_qe, remat):
 
 
 class TestRematMemory:
-    """``remat=True`` is what stands between the design gradient and an OOM.
+    """``remat=True`` bounds the reverse-mode memory of the flat-sky QE solve.
 
-    ``optimize._delens_from_combined_bb`` ties ``L_max`` to ``l_max_qe``, so the
-    reverse-mode tape over the five N_0 scans grows as ``l_max_qe**2 * n_phi`` --
-    measured 91.5 GB peak RSS at ``l_max_qe=1000`` against a 124 GB node.
+    With ``L_max`` tied to ``l_max_qe``, as in the design forward, the tape over the five
+    N_0 scans grows as ``l_max_qe**2 * n_phi`` (~90 GB at ``l_max_qe=1000``).
 
-    Gated on ``memory_analysis().temp_size_in_bytes`` (XLA buffer assignment,
-    deterministic for a given HLO), not sampled RSS, which depends on the allocator
-    and the machine and is meaningless under a parallel gate. NOT
-    ``peak_memory_in_bytes``: it read 0.00 MB on a case whose temp was 655 MB.
-    Ratios, not absolute byte counts -- absolutes are not portable across XLA
-    versions or backends.
+    Gated on ``memory_analysis().temp_size_in_bytes``, which is deterministic for a given
+    HLO. ``peak_memory_in_bytes`` reads ~0 on such a tape. Ratios are gated because
+    absolute sizes vary across XLA versions and backends.
     """
 
     def test_remat_collapses_the_tape(self, spectra, noise):
-        """Measured 200.7x at l_max_qe=200 (560.6 MB -> 2.79 MB). Gate at 20x,
-        leaving an order of magnitude of margin."""
+        """Measured 200x smaller at l_max_qe=200; gate 20x."""
         plain = _grad_temp_bytes(spectra, noise["bb"], 200, False)
         remat = _grad_temp_bytes(spectra, noise["bb"], 200, True)
         assert remat < plain / 20.0, f"{plain / remat:.1f}x, expected >20x"
 
     def test_remat_makes_memory_subquadratic_in_l_max_qe(self, spectra, noise):
-        """The whole point. Plain fits L^1.994 (measured 560.6 -> 2233.5 MB
-        over 200 -> 400); remat fits L^0.62 (2.79 -> 4.30 MB). Doubling
-        l_max_qe must at most double the remat tape."""
+        """Doubling l_max_qe grows the remat tape by less than 2.5x.
+
+        Measured exponents in l_max_qe: 0.62 with remat, 1.994 without.
+        """
         lo = _grad_temp_bytes(spectra, noise["bb"], 200, True)
         hi = _grad_temp_bytes(spectra, noise["bb"], 400, True)
         assert hi / lo < 2.5, f"remat tape grew {hi / lo:.2f}x for a 2x in L"
 
         plain_lo = _grad_temp_bytes(spectra, noise["bb"], 200, False)
         plain_hi = _grad_temp_bytes(spectra, noise["bb"], 400, False)
-        # Sanity: the thing we are fixing really is ~quadratic here, so a
-        # future refactor that removes the quadratic growth for some other
-        # reason does not leave this test silently vacuous.
+        # Control: without remat the growth is ~quadratic in this config.
         assert plain_hi / plain_lo > 3.0
 
 
 class TestRematIsNumericallyTransparent:
     """``jax.checkpoint`` rewrites the reverse-mode tape, not the forward jaxpr.
 
-    So values must be bit-identical and gradients must agree to a couple of ulp
-    (measured 3.4e-16 relative; the residual difference is XLA re-fusing the
-    recomputed forward). If any of these move, the premise is wrong and the
-    memory win is not free.
+    Values are bit-identical and gradients agree to a couple of ulp (XLA re-fuses the
+    recomputed forward).
     """
 
     _KW: ClassVar[dict] = dict(l_min=2, l_max=200, n_phi=32)
@@ -1293,8 +1218,7 @@ class TestRematIsNumericallyTransparent:
         np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
 
     def test_iterate_delensing_value_bit_identical(self, spectra, noise):
-        """The other public wrapper -- both must honour the flag, or the
-        bit-exact ``test_matches_iterate`` would pass for the wrong reason."""
+        """The other public wrapper, iterate_delensing, is bit-identical too."""
         a = iterate_delensing(spectra, noise["tt"], noise["ee"], noise["bb"],
                               L_max=200, l_max_qe=200, remat=True, **_REMAT_KW)
         b = iterate_delensing(spectra, noise["tt"], noise["ee"], noise["bb"],
@@ -1303,7 +1227,7 @@ class TestRematIsNumericallyTransparent:
                                       np.asarray(b.cl_bb_res))
 
     def test_grad_agrees_to_a_few_ulp(self, spectra, noise):
-        """Measured max relative difference 3.4e-16. 1e-13 leaves ~300x."""
+        """Measured max relative difference 3.4e-16; gate 1e-13."""
         def scalar(n, remat):
             return jnp.sum(delens_residual_bb(
                 spectra, n / 2.0, n, n, L_max=200, l_max_qe=200,
@@ -1328,8 +1252,7 @@ class TestRematIsNumericallyTransparent:
             np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
 
     def test_mv_and_kernel_bit_identical(self, spectra, noise):
-        """The kernel scan is only linear in l_max_qe, but it is remat'd too --
-        the linear term reaches GB scale at the l_max_qe the saturation wants."""
+        """compute_n0_mv, lensing_kernel and residual_cl_bb are bit-identical under remat."""
         Ls = jnp.arange(2, 40, dtype=float)
         ls = jnp.arange(2, 30, dtype=float)
         mv_a = compute_n0_mv(Ls, spectra, noise["tt"], noise["ee"], noise["bb"],
@@ -1350,14 +1273,14 @@ class TestRematIsNumericallyTransparent:
 
 
 # -----------------------------------------------------------------------
-# Full-sky N_0 L-sample grid (issue #48 follow-up: sparse-L sampling knob)
+# Full-sky N_0 L-sample grid
 # -----------------------------------------------------------------------
 
 class TestFullSkyLSamples:
-    """``_fullsky_L_samples`` -- the exact (None) grid and the sampled grid."""
+    """``_fullsky_L_samples``: the exact (None) grid and the sampled grid."""
 
     def test_none_is_the_dense_union_grid(self):
-        """``n_L_sample=None`` reproduces the pre-#48 grid: every requested L is in it."""
+        """``n_L_sample=None`` keeps every requested L and fills in an internal log grid."""
         from augr.delensing import _fullsky_L_samples
         Ls = np.arange(2, 1501)
         grid = _fullsky_L_samples(Ls)
@@ -1391,11 +1314,7 @@ class TestFullSkyLSamples:
             _fullsky_L_samples(np.arange(2, 100), "dense")
 
     def test_auto_default_resolves_to_default_n_L_sample(self):
-        """``"auto"`` = ``default_n_L_sample(L_max)``; the rule is 25/e-fold above a floor of 100.
-
-        Values pinned from the convergence study (see the docstring): 100 at
-        L_max=1000, 108 at 1500, 125 at 3000, 132 at 4000.
-        """
+        """``"auto"`` = ``default_n_L_sample(L_max)``: 25 per e-fold of L_max / 20, at least 100."""
         from augr.delensing import AUTO_N_L_SAMPLE, _fullsky_L_samples, default_n_L_sample
         assert [default_n_L_sample(L) for L in (300, 1000, 1500, 3000, 4000)] == [100, 100, 108, 125, 132]
         Ls = np.arange(2, 1501)
@@ -1404,13 +1323,11 @@ class TestFullSkyLSamples:
         assert len(_fullsky_L_samples(Ls, "auto")) == 125  # 18 + 108 - 1 rounding collision
 
     def test_sampled_n0_matches_dense_small_lmax(self):
-        """Sampled-grid N_0^MV (jax) vs the dense grid at l_max=250.
+        """Sampled-grid N_0^MV (jax) vs the dense grid at l_max=250, over L = 2..150.
 
-        Interp error of ``N_0^{-1}`` in log-L; measured at n=50 on this
-        configuration: 1.95e-3 max (at L=32), 5.8e-4 median over L=2..150
-        (n=25: 5.3e-3 / 2.6e-3; n=100: 6.8e-4 / 0). Gate 5e-3 max.
-        The production default is set by the convergence study in
-        ``scripts/n0_validation/l_sampling_convergence.py``, not by this test.
+        The error is the log-L interpolation of ``N_0^{-1}``. Measured at n=50: max 1.95e-3 (at
+        L=32), median 5.8e-4; gate 5e-3. The production count is set by
+        ``scripts/n0_validation/l_sampling_convergence.py``.
         """
         from augr.delensing import compute_n0_mv, load_lensing_spectra
         spectra = load_lensing_spectra()
@@ -1430,17 +1347,15 @@ class TestFullSkyLSamples:
 
 
 class TestMapBatching:
-    """``_map``'s ``l_batch`` knob: exact on elementwise bodies, and demonstrably live.
+    """``_map``'s ``l_batch`` knob is exact on elementwise bodies and changes the trace.
 
-    Exactness is asserted rather than measured here because these toy bodies are
-    elementwise in the mapped axis -- ``vmap`` cannot reassociate anything. The
-    real estimators do carry a trailing reduction, and their agreement is gated
-    on a measured tolerance in ``TestFullSkyBatchAgreement``.
+    These toy bodies are elementwise in the mapped axis, so ``vmap`` cannot reassociate
+    anything. The real estimators end in a reduction; see ``TestFullSkyBatchAgreement``.
     """
 
     @staticmethod
     def _bodies():
-        """(name, body, per-element output shape) -- scalar, vector, matrix."""
+        """(name, body, per-element output shape) for a scalar, a vector and a matrix body."""
         return [
             ("scalar", lambda x: jnp.sin(x) * x + 1.0, ()),
             ("vector", lambda x: x * jnp.arange(4.0) + jnp.cos(x), (4,)),
@@ -1449,11 +1364,7 @@ class TestMapBatching:
 
     @pytest.mark.parametrize("remat", [False, True])
     def test_batched_equals_unbatched(self, remat):
-        """Every (n, l_batch) reproduces the sequential map bit-for-bit.
-
-        n and l_batch are looped rather than parametrized: 5 x 5 x 2 ids for one
-        elementwise identity is noise in a 1200-test suite.
-        """
+        """Every (n, l_batch) reproduces the sequential map bit-for-bit."""
         from augr.delensing_fullsky_jax import _map
         for n in (1, 5, 7, 16, 17):
             xs = jnp.arange(2.0, 2.0 + n)
@@ -1467,7 +1378,7 @@ class TestMapBatching:
                                                   err_msg=tag)
 
     def test_remat_is_transparent_to_batching(self):
-        """remat changes the tape, never the value -- at l_batch > 1 too."""
+        """remat changes the tape, never the value, at l_batch > 1 too."""
         from augr.delensing_fullsky_jax import _map
         xs = jnp.arange(2.0, 13.0)
         body = self._bodies()[0][1]
@@ -1516,10 +1427,9 @@ class TestMapBatching:
 
     @pytest.mark.parametrize("l_batch,expected", [(1, 17), (2, 9), (4, 5), (16, 2)])
     def test_knob_is_live_in_the_jaxpr(self, l_batch, expected):
-        """The sequential axis actually shortens: scan length == ceil(n_pad / l_batch).
+        """The sequential axis shortens: scan length == ceil(n / l_batch).
 
-        A dead knob and a converged answer look identical, so the trace is
-        checked directly rather than inferred from the values agreeing.
+        Checked on the trace because the values agree whether or not the knob does anything.
         """
         from augr.delensing_fullsky_jax import _map
         xs = jnp.arange(2.0, 19.0)          # n = 17
@@ -1539,7 +1449,7 @@ class TestMapBatching:
         assert "remat" in txt or "checkpoint" in txt, txt[:400]
 
     def test_single_device_single_batch_is_the_old_jaxpr(self):
-        """The (l_batch=1, one device) path is the pre-batching trace, unchanged."""
+        """With l_batch=1 on one device, ``_map`` traces to a plain checkpointed ``lax.map``."""
         from augr.delensing_fullsky_jax import _map
         xs = jnp.arange(2.0, 19.0)
         body = self._bodies()[0][1]
@@ -1558,7 +1468,7 @@ class TestMapBatching:
         assert padded.tolist() == [2, 3, 4, 5, 6, 6, 6, 6]
 
     def test_shard_devices_defaults_to_one_here(self, monkeypatch):
-        """Single-device session: no sharding, and the opt-out is honoured."""
+        """_shard_devices is the CPU device count, and the opt-out variable forces 1."""
         from augr.delensing_fullsky_jax import _NO_SHARD_ENV, _shard_devices
         monkeypatch.delenv(_NO_SHARD_ENV, raising=False)
         assert _shard_devices() == jax.device_count()
@@ -1569,18 +1479,12 @@ class TestMapBatching:
 
 
 class TestFullSkyBatchAgreement:
-    """``l_batch`` on the real estimators: values exact, gradients to a measured gate.
+    """``l_batch`` on the real estimators: values exact, gradients to 4e-13.
 
-    Unlike the toy bodies in :class:`TestMapBatching`, these bodies end in a
-    matvec and a sum, so ``vmap`` is *entitled* to reassociate. Measured on
-    {tt,ee,te,eb,tb,mv,kernel,residual} x B in {2,4,16} x l_max in {150,250}
-    x noise scaled 1x and 100x (scratch script, 2026-09-06): every value is
-    bit-identical (XLA maps the row reduction rather than fusing across the
-    batch) and the worst gradient departure is 3.9e-15 relative, in the
-    cotangent accumulation over L. Values are therefore asserted equal --
-    an XLA upgrade could legitimately break that, and the fix is to widen
-    this to the gradient's gate, not to widen it silently -- and the
-    gradient is gated at 4e-13, 100x the worst measurement.
+    These bodies end in a matvec and a sum, so ``vmap`` may reassociate. Measured over all
+    estimators, the kernel and the residual, at l_batch 2 / 4 / 16: every value is
+    bit-identical and the worst gradient departure is 3.9e-15 relative. An XLA upgrade could
+    legitimately break the value equality; the gradient's gate is then the right tolerance.
     """
 
     L_MAX: ClassVar[int] = 150
@@ -1613,7 +1517,7 @@ class TestFullSkyBatchAgreement:
 
     @pytest.mark.parametrize("l_batch", [4, 16])
     def test_residual_gradient_matches_unbatched(self, spectra, noise, l_batch):
-        """d/d nl_bb of the residual BB sum -- the production reverse-mode shape."""
+        """d/d nl_bb of the residual BB sum agrees with the sequential map."""
         import augr.delensing_fullsky_jax as dj
         nt, ne = noise["tt"], noise["ee"]
         Ls = jnp.arange(2, 101, dtype=float)
@@ -1636,9 +1540,7 @@ class TestFullSkyBatchAgreement:
     def test_l_batch_reaches_every_kernel_call_in_the_residual(self, spectra, noise):
         """``residual_cl_bb_fullsky_jax`` forwards l_batch to its kernel call(s).
 
-        The residual needs only the W_EE-weighted kernel; a knob not threaded
-        to it would leave the expensive sweep sequential and still return the
-        right answer.
+        A dropped knob would leave the sweep sequential and still return the right answer.
         """
         from unittest import mock
 
@@ -1659,19 +1561,13 @@ class TestFullSkyBatchAgreement:
 class TestFullSkyDeviceSharding:
     """``_map`` splits the L grid over several CPU devices, in a child process.
 
-    ``JAX_NUM_CPU_DEVICES`` is read once at backend init and refused after, so
-    a multi-device trace cannot be produced in this process -- every arm runs
-    in a child.
+    JAX reads ``JAX_NUM_CPU_DEVICES`` once, at backend init, so each multi-device arm needs
+    its own process.
 
-    The gradient is the arm that matters. The bodies consume ell-length vectors
-    that are functions of the caller's noise spectra, and under an outer
-    ``grad`` those arrive as tracers whose avals carry the mesh sharding; JAX
-    forbids closing such a value over inside a later ``shard_map`` body, which
-    is why ``_map`` hoists them through ``consts``. The delensing *iteration* is
-    where that bites -- iteration 2 consumes iteration 1's residual -- and a
-    single estimator call would pass either way. Sharded gradient compilation
-    costs ~27 s at any shape (measured), so the iteration comparison is slow-
-    tier and the fast tier keeps a forward-only smoke.
+    Under an outer ``grad`` the noise-dependent vectors the bodies use are tracers that
+    carry the mesh sharding, and JAX forbids closing over those inside a later ``shard_map``
+    body; ``_map`` passes them through ``consts``. Only the iteration exercises this, since
+    iteration 2 consumes iteration 1's residual, so the tests run ``n_iter=2``.
     """
 
     CHILD: ClassVar[str] = r'''
@@ -1742,7 +1638,7 @@ np.savez(sys.argv[1], val=val, grad=grad,
         return np.load(npz)
 
     def test_sharded_forward_matches_and_is_actually_sharded(self, tmp_path):
-        """Fast smoke: 2 devices, forward only -- the value and a live shard_map."""
+        """Two devices, forward only: a live shard_map, and the value to 4e-13."""
         f, nb = self._reference()
         out = self._child(tmp_path, "fwd", grad=False)
         assert out["sharded"] == 1, "shard_map missing from the sharded jaxpr"
@@ -1751,10 +1647,7 @@ np.savez(sys.argv[1], val=val, grad=grad,
 
     @pytest.mark.slow
     def test_sharded_gradient_matches_and_opt_out_is_exact(self, tmp_path):
-        """The reverse-mode arm, plus AUGR_DELENS_NO_SHARD as the single-device path.
-
-        Two child processes; the sharded gradient's compile dominates (~27 s).
-        """
+        """Sharded value and gradient match one device to 4e-13; AUGR_DELENS_NO_SHARD is exact."""
         f, nb = self._reference()
         ref_val = np.asarray(f(nb))
         ref_grad = np.asarray(jax.grad(f)(nb))
@@ -1765,10 +1658,9 @@ np.savez(sys.argv[1], val=val, grad=grad,
 
         assert sharded["sharded"] == 1
         assert optout["sharded"] == 0, "opt-out still produced a shard_map"
-        # opt-out is literally the single-device path: exact.
+        # The opt-out is the single-device path.
         np.testing.assert_array_equal(optout["val"], ref_val)
         np.testing.assert_array_equal(optout["grad"], ref_grad)
-        # sharded: the L axis is split, so reductions assemble in a different
-        # order; measured 0 on this shape, gated at the l_batch tolerance.
+        # Splitting the L axis may reorder reductions; measured 0 on this shape.
         np.testing.assert_allclose(sharded["val"], ref_val, rtol=4e-13, atol=0.0)
         np.testing.assert_allclose(sharded["grad"], ref_grad, rtol=4e-13, atol=0.0)

@@ -1,4 +1,4 @@
-"""Tests for the augr HL + Gaussian bandpower likelihoods (Phase A)."""
+"""Tests of the Hamimeche-Lewis and Gaussian bandpower likelihoods."""
 
 from __future__ import annotations
 
@@ -45,9 +45,8 @@ def instrument():
 
 @pytest.fixture(scope="module")
 def signal_model(instrument):
-    # Per-ℓ bins: bandpower_covariance_full (HL's dense M_f) reduces exactly to
-    # FisherForecast's per-bin block path only for single-ℓ bins, so per-ℓ
-    # binning lets the likelihood Fishers be cross-checked against FisherForecast.
+    # Per-ℓ bins: only there does the likelihoods' dense covariance equal FisherForecast's
+    # per-bin blocks exactly.
     return SignalModel(
         instrument,
         GaussianForegroundModel(),
@@ -87,12 +86,12 @@ def _sigma_r_from_fisher(fisher: jax.Array, r_idx: int) -> float:
 class TestAsimovPeak:
     def test_log_prob_zero_at_fiducial(self, hl, gauss, model, fid_vec):
         pred = model.predict(fid_vec)
-        # Asimov: data == model at fiducial → residual 0 → log L = 0.
+        # The data are the fiducial model, so the residual is zero.
         assert abs(float(hl.log_prob(pred))) < 1e-8
         assert abs(float(gauss.log_prob(pred))) < 1e-8
 
     def test_log_prob_negative_off_fiducial(self, hl, gauss, model, fid_vec):
-        off = fid_vec.at[0].add(0.05)  # bump r
+        off = fid_vec.at[0].add(0.05)  # r
         pred = model.predict(off)
         assert float(hl.log_prob(pred)) < -1e-6
         assert float(gauss.log_prob(pred)) < -1e-6
@@ -100,8 +99,7 @@ class TestAsimovPeak:
 
 class TestOrderingConsistency:
     def test_bin_matrices_match_data_vector(self, signal_model, model, fid_vec):
-        # The per-bin-matrix view must reproduce SignalModel.data_vector, pair by
-        # pair, validating the spec-slowest / bin-fastest layout against augr.
+        # The per-bin matrices reproduce SignalModel.data_vector (spectrum slowest, bin fastest).
         pred = model.predict(fid_vec)
         mats = pred.as_bin_matrices()  # (M, M, n_bins)
         dv = np.asarray(signal_model.data_vector(fid_vec))
@@ -111,21 +109,16 @@ class TestOrderingConsistency:
 
 
 class TestFisherEqualsKnox:
-    """HL must not move the *Fisher*: HL curvature == Gaussian == augr Knox.
+    """The curvature of both likelihoods at the peak is the Knox Fisher matrix.
 
-    The HL transform g(λ) is autodiff-safe but has a kink at λ=1 (the exact
-    fiducial, where all per-bin eigenvalues are 1): the differentiate-through-
-    ``where`` returns a finite but *zero* gradient there. So HL's curvature is
-    validated by a finite-difference second derivative slightly off the peak
-    (λ≠1, where g'=1 holds); the Gaussian (kink-free) gets the full autodiff
-    marginalized check.
+    At the exact fiducial all per-bin eigenvalues λ are 1, where HL has no usable autodiff
+    derivative, so its curvature is taken by finite differences.
     """
 
     def test_gaussian_marginalized_sigma_r_equals_knox(
         self, signal_model, instrument, gauss, model, fid_vec
     ):
-        # Gaussian residual is the raw data-vector difference -> autodiff is clean
-        # and J^T C^-1 J is exactly the Knox Fisher; marginalized sigma(r) matches.
+        # The Gaussian residual is the data-vector difference, so J^T C^-1 J is the Knox Fisher.
         r_idx = signal_model.parameter_names.index("r")
         ff = FisherForecast(signal_model, instrument, FIDUCIAL, priors={}, fixed_params=[])
         jac = jax.jacobian(lambda p: gauss.residual_vector(model.predict(p)))(fid_vec)
@@ -135,9 +128,7 @@ class TestFisherEqualsKnox:
     def test_hl_conditional_curvature_matches_knox(
         self, signal_model, instrument, hl, gauss, model, fid_vec
     ):
-        # Conditional curvature along r: -2 logL ≈ F[r,r] (Δr)^2 about the peak.
-        # F[r,r] = 1 / sigma_conditional(r)^2. Central 2nd difference off the peak
-        # sidesteps the g(1) kink.
+        # -2 logL ≈ F[r,r] (Δr)^2 about the peak, with F[r,r] = 1 / sigma_conditional(r)^2.
         ff = FisherForecast(signal_model, instrument, FIDUCIAL, priors={}, fixed_params=[])
         r_idx = signal_model.parameter_names.index("r")
         sigma_cond = ff.sigma_conditional("r")
@@ -151,7 +142,6 @@ class TestFisherEqualsKnox:
             ]
             return -(lp[0] + lp[1]) / h**2  # logL(fid)=0 → -(lp+ + lp-)/h^2
 
-        # Gaussian recovers Knox to FD precision; HL shares the curvature near peak.
         np.testing.assert_allclose(fd_curvature(gauss), knox_curv, rtol=1e-2)
         np.testing.assert_allclose(fd_curvature(hl), knox_curv, rtol=2e-2)
 
@@ -160,10 +150,8 @@ class TestAutodiffSafety:
     def test_grad_finite_and_matches_fd_off_fiducial(
         self, signal_model, instrument, hl, model, fid_vec
     ):
-        # _safe_g keeps the gradient finite once M is well off identity. A
-        # generic offset of ~1σ_marg in every free parameter is comfortably away
-        # from the Asimov degeneracy; the autodiff gradient is finite there and
-        # matches a finite-difference reference along r.
+        # 1 sigma off the fiducial in every parameter the gradient is finite and matches a
+        # finite difference along r.
         ff = FisherForecast(signal_model, instrument, FIDUCIAL, priors={}, fixed_params=[])
         sigmas = jnp.array([ff.sigma(n) for n in signal_model.parameter_names])
         off = fid_vec + sigmas
@@ -179,12 +167,9 @@ class TestAutodiffSafety:
         np.testing.assert_allclose(float(g[r_idx]), fd, rtol=1e-3)
 
     def test_grad_is_nan_exactly_at_asimov(self, hl, model, fid_vec):
-        # KNOWN EDGE (documents, not endorses): at the exact Asimov fiducial every
-        # per-bin M = R·Ĉ·R = I has fully-degenerate eigenvalues, so eigh's
-        # eigenvector gradient is NaN and 0·NaN poisons grad. The likelihood
-        # *value* is still correct (peak = 0, see TestAsimovPeak). Phase B must
-        # init the sampler off-fiducial / jitter the Asimov data. This test pins
-        # the edge so a future change (e.g. a degeneracy-safe eigh) is noticed.
+        # Known limitation: at the exact fiducial every per-bin M = R·Ĉ·R = I, and the
+        # gradient of eigh at degenerate eigenvalues is NaN. The value is correct. Samplers
+        # must start off the fiducial.
         g = jax.grad(lambda p: hl.log_prob(model.predict(p)))(fid_vec)
         assert np.all(np.isnan(np.asarray(g)))
 
@@ -193,9 +178,8 @@ class TestNonGaussianity:
     def test_hl_matches_gaussian_near_peak_then_diverges(
         self, signal_model, instrument, hl, gauss, model, fid_vec
     ):
-        # Displace along r by k * conditional-sigma(r); near the peak HL and
-        # Gaussian agree (shared curvature), and the gap grows with displacement
-        # (the non-Gaussian skew that sampling will pick up in Phase B).
+        # Displaced along r by k * sigma_conditional(r): equal to 5% at k = 0.5, and the gap
+        # grows with k.
         ff = FisherForecast(signal_model, instrument, FIDUCIAL, priors={}, fixed_params=[])
         r_idx = signal_model.parameter_names.index("r")
         sigma_r_cond = ff.sigma_conditional("r")
@@ -210,7 +194,5 @@ class TestNonGaussianity:
         lp_hl_small, lp_g_small, gap_small = gap(0.5)
         _, _, gap_large = gap(3.0)
 
-        # Near the peak the two likelihoods nearly coincide.
         np.testing.assert_allclose(lp_hl_small, lp_g_small, rtol=5e-2)
-        # ... and the HL-vs-Gaussian discrepancy grows as we move away.
         assert gap_large > gap_small

@@ -1,4 +1,4 @@
-"""Tests for augr.parallel -- process-pool helpers."""
+"""Tests for augr.parallel, the process-pool helpers."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from augr.parallel import (
     workers_for_outer,
 )
 
-# Module-level worker functions: must be picklable for spawn-mode workers.
+# Workers are module-level so that spawned processes can unpickle them.
 
 
 def _square(x: int) -> int:
@@ -60,11 +60,9 @@ class TestWorkerArithmetic:
         assert workers_for_outer(cpu_count()) == 1
 
     def test_workers_for_outer_oversize_clamps_to_1(self):
-        # n_outer larger than cpu_count must still return >= 1 (clamp).
         assert workers_for_outer(cpu_count() * 4) == 1
 
     def test_workers_for_outer_zero_returns_cpu_count(self):
-        # Degenerate input: treat 0 as "no outer" -> full machine.
         assert workers_for_outer(0) == cpu_count()
 
     def test_workers_for_outer_negative_returns_cpu_count(self):
@@ -97,7 +95,6 @@ class TestPinBlasEnv:
         assert os.environ["OMP_NUM_THREADS"] == "1"
 
     def test_preserves_user_set_value(self, monkeypatch):
-        # setdefault semantics: a value the user already chose must survive.
         monkeypatch.setenv("OMP_NUM_THREADS", "4")
         monkeypatch.delenv("MKL_NUM_THREADS", raising=False)
         monkeypatch.delenv("OPENBLAS_NUM_THREADS", raising=False)
@@ -136,7 +133,6 @@ class TestProcessPool:
 
     @pytest.mark.slow
     def test_sets_augr_delens_workers_in_child(self, monkeypatch):
-        # Child should see AUGR_DELENS_WORKERS = workers_for_outer(2).
         monkeypatch.delenv("AUGR_DELENS_WORKERS", raising=False)
         expected = str(workers_for_outer(2))
         with process_pool(2) as pool:
@@ -152,7 +148,7 @@ class TestProcessPool:
 
     @pytest.mark.slow
     def test_respects_parent_set_delens_workers(self, monkeypatch):
-        # Parent already set the env; default delens_workers=None must not clobber.
+        # The default delens_workers=None keeps a value already in the environment.
         monkeypatch.setenv("AUGR_DELENS_WORKERS", "3")
         with process_pool(2) as pool:
             child_vals = pool.map(_read_delens_workers, [0, 0])
@@ -164,7 +160,6 @@ class TestProcessPool:
         with process_pool(2) as pool:
             assert "AUGR_DELENS_WORKERS" in os.environ
             pool.map(_square, [1])
-        # After exit, env must be back to "unset".
         assert "AUGR_DELENS_WORKERS" not in os.environ
 
     @pytest.mark.slow
@@ -190,8 +185,7 @@ class TestProcessPool:
 
         with pytest.raises(BoomError), process_pool(2):
             raise BoomError("kaboom")
-        # If terminate() didn't run, this test would hang or zombie -- pytest
-        # will simply hang the suite. Reaching here means clean shutdown.
+        # Without terminate() on the way out this test would hang.
 
 
 # -----------------------------------------------------------------------
@@ -222,14 +216,12 @@ class TestParallelMap:
 class TestMaxTasksPerChild:
     @pytest.mark.slow
     def test_recycles_workers_when_set(self):
-        # maxtasksperchild=1 => a fresh process per task, so 8 tasks across
-        # 2 workers visit > 2 distinct PIDs (each recycle is a new spawn).
+        # A fresh process per task, so 8 tasks on 2 workers use more than 2 PIDs.
         pids = parallel_map(_getpid, list(range(8)), workers=2, maxtasksperchild=1)
         assert len(set(pids)) > 2
 
     @pytest.mark.slow
     def test_no_recycle_by_default(self):
-        # Default (None) keeps long-lived workers: at most `workers` PIDs.
         pids = parallel_map(_getpid, list(range(8)), workers=2)
         assert len(set(pids)) <= 2
 
@@ -241,7 +233,6 @@ class TestMaxTasksPerChild:
 
 class TestParallelImapUnordered:
     def test_serial_fallback_in_order(self):
-        # workers <= 1: yields fn(a) in input order.
         out = list(parallel_imap_unordered(_square, [1, 2, 3, 4, 5], workers=1))
         assert out == [1, 4, 9, 16, 25]
 
@@ -251,15 +242,13 @@ class TestParallelImapUnordered:
 
     @pytest.mark.slow
     def test_parallel_yields_all_results(self):
-        # Completion order is not input order, so compare as a set.
+        # Results come in completion order.
         out = list(parallel_imap_unordered(_square, [1, 2, 3, 4, 5], workers=2))
         assert set(out) == {1, 4, 9, 16, 25}
 
     @pytest.mark.slow
     def test_result_timeout_fires(self):
-        # Tasks sleep 3s; a 0.5s watchdog must trip before any completes,
-        # raising TimeoutError (and terminating the pool, so the test does
-        # not wait out the sleeps).
+        # The 0.5 s timeout fires before any 3 s task completes.
         with pytest.raises(multiprocessing.TimeoutError):
             list(
                 parallel_imap_unordered(_sleep_then_echo, [3.0, 3.0], workers=2, result_timeout=0.5)
@@ -267,17 +256,20 @@ class TestParallelImapUnordered:
 
 
 # -----------------------------------------------------------------------
-# kill_orphan_workers smoke
+# kill_orphan_workers
 # -----------------------------------------------------------------------
 
 
 class TestKillOrphanWorkers:
     def test_runs_without_raising(self):
-        # Best-effort smoke: pgrep against a marker pattern that no real
-        # process matches, plus the unconditional "multiprocessing.resource_tracker"
-        # pass. We don't assert any specific count -- the runner / xdist may
-        # have legitimate resource_tracker processes from other tests -- only
-        # that the call returns an int cleanly.
+        # The pattern matches no process, so nothing is killed.
         n = kill_orphan_workers(name_filter="augr_no_such_process_marker_xyzzy")
         assert isinstance(n, int)
         assert n >= 0
+
+
+def test_imap_unordered_refuses_chunks_with_a_pool():
+    """Chunked pool results have no timeout, so ``chunksize`` must be 1 with workers."""
+    with pytest.raises(ValueError, match="chunksize must be 1"):
+        next(parallel_imap_unordered(_square, [1, 2], workers=2, chunksize=2))
+    assert list(parallel_imap_unordered(_square, [1, 2], workers=1, chunksize=2)) == [1, 4]

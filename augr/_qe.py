@@ -1,32 +1,17 @@
-"""Internal QE-leg machinery for full-sky N_0 validation.
+"""Quadratic-estimator leg representation, used to validate the full-sky N_0.
 
-This is a numpy-only port of plancklens's QE-leg representation,
-narrowed to the lensing-gradient source ('p') and the keys we
-validate against in scripts/n0_validation:
+A numpy port of the plancklens QE-leg code (``plancklens/utils_qe.py``,
+``qresp.py``, ``utils_spin.py``), restricted to the lensing-gradient source 'p' and
+the keys 'ptt', 'pee', 'p_eb', 'p_te', 'p_tb', 'p_p', 'p'. Other sources,
+bias-hardened estimators and transfer functions are not ported.
 
-    'ptt', 'pee', 'p_eb', 'p_te', 'p_tb', 'p_p', 'p'
-
-The port preserves plancklens's sign conventions exactly. In
-particular get_spin_lower returns a NEGATIVE sqrt, matching
-plancklens/utils_spin.py:106-114; this is load-bearing for the
-nhl GG_N0 = 0.5*R_sutv + 0.5*(-1)^(to+so)*R_msmtuv combination
-that recovers the spin-lowering branch of the lensing source action.
-
-References (plancklens source):
-    plancklens/utils_qe.py    -- qeleg, qe, qe_simplify, qe_proj
-    plancklens/qresp.py       -- get_qes, get_resp_legs, get_covresp
-    plancklens/utils_spin.py  -- get_spin_raise, get_spin_lower, spin_cls
-
-Not ported (out of scope for N_0 validation):
-    sources other than 'p' (curl 'x', modulation 'f', polarization
-    rotation 'a', point source 'stt', noise 'ntt'); bias-hardened
-    ('_bh_') estimators; transfer-function args.
+Sign conventions are those of plancklens: ``get_spin_lower`` returns a negative
+square root, which the combination
+GG_N0 = 0.5*R_sutv + 0.5*(-1)^(to+so)*R_msmtuv relies on.
 """
 
 # ruff: noqa: SIM118, SIM910, SIM102, I001
-# SIM118 ("k in d.keys()"), SIM910 (".get(k, None)"), and SIM102
-# (nested ifs) are intentionally retained for fidelity to plancklens
-# upstream so future re-syncs don't drift cosmetically.
+# The code keeps the form of the plancklens source so the two can be diffed.
 
 from __future__ import annotations
 
@@ -34,15 +19,12 @@ import numpy as np
 
 
 # ---------------------------------------------------------------------
-# Spin-weighted spectra helpers (port of plancklens/utils_spin.py).
+# Spin-weighted spectra (plancklens/utils_spin.py)
 # ---------------------------------------------------------------------
 
 
 def get_spin_raise(s: int, lmax: int) -> np.ndarray:
-    """Spin-raising eigenvalue: +sqrt((l-s)(l+s+1)) for |s| <= l <= lmax.
-
-    Matches plancklens.utils_spin.get_spin_raise.
-    """
+    """Spin-raising eigenvalue +sqrt((l-s)(l+s+1)), shape (lmax+1,); 0 for l < |s|."""
     ret = np.zeros(lmax + 1, dtype=float)
     ret[abs(s) :] = np.sqrt(
         np.arange(abs(s) - s, lmax - s + 1) * np.arange(abs(s) + s + 1, lmax + s + 2)
@@ -51,12 +33,10 @@ def get_spin_raise(s: int, lmax: int) -> np.ndarray:
 
 
 def get_spin_lower(s: int, lmax: int) -> np.ndarray:
-    """Spin-lowering eigenvalue: -sqrt((l+s)(l-s+1)) for |s| <= l <= lmax.
+    """Spin-lowering eigenvalue -sqrt((l+s)(l-s+1)), shape (lmax+1,); 0 for l < |s|.
 
-    Note the leading minus -- plancklens.utils_spin.get_spin_lower
-    returns the NEGATIVE sqrt, and the response uses
-    ``-0.5 * get_spin_lower(s)`` so the two negatives cancel and the
-    effective coefficient on the lowering leg is +0.5 sqrt(...).
+    The minus sign is the plancklens convention; responses use
+    ``-0.5 * get_spin_lower(s)``, which is positive.
     """
     ret = np.zeros(lmax + 1, dtype=float)
     ret[abs(s) :] = -np.sqrt(
@@ -66,7 +46,7 @@ def get_spin_lower(s: int, lmax: int) -> np.ndarray:
 
 
 def _dict_transpose(cls: dict) -> dict:
-    """Helper for spin_cls's s1<0 recursion: swap key letters."""
+    """Swap the two field letters of every key of ``cls``."""
     ret = {}
     for k in cls.keys():
         if len(k) == 1:
@@ -78,12 +58,11 @@ def _dict_transpose(cls: dict) -> dict:
 
 
 def spin_cls(s1: int, s2: int, cls: dict) -> np.ndarray:
-    """Spin-weighted cross-spectrum _{s1}X_{lm} _{s2}X*_{lm}.
+    """Spin-weighted cross-spectrum _{s1}X_{lm} _{s2}X*_{lm}, for s1, s2 in {-2, 0, 2}.
 
-    Port of plancklens.utils_spin.spin_cls. For (s1, s2) in
-    {-2, 0, 2}^2; returns real or complex array as required. Reads
-    'tt', 'te' / 'et', 'ee', 'bb', 'tb' / 'bt', 'eb' / 'be' from
-    ``cls``; missing keys treated as zero except where noted.
+    ``cls`` must hold whichever of 'tt', 'te' (or 'et'), 'ee', 'bb' the spins need;
+    'tb' and 'eb' (or 'bt', 'be') default to zero. The result is complex when 'tb' or
+    'eb' enters.
     """
     if s1 < 0:
         return (-1) ** (s1 + s2) * np.conjugate(spin_cls(-s1, -s2, _dict_transpose(cls)))
@@ -110,19 +89,18 @@ def spin_cls(s1: int, s2: int, cls: dict) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------
-# qeleg / qe -- port of plancklens/utils_qe.py.
+# Estimator legs (plancklens/utils_qe.py)
 # ---------------------------------------------------------------------
 
 
 class qeleg:
     """One leg of a quadratic estimator.
 
-    spin_in: spin-weight that this leg consumes from the IVF map.
+    spin_in: spin-weight this leg consumes from the inverse-variance-filtered map.
     spin_ou: spin-weight of the resulting position-space product.
-    cl:      a per-ell weight array (the 'W' in HO02 notation).
+    cl:      per-ell weight, shape (lmax+1,).
 
-    Mutable: qe_proj re-flips spin_in in place per
-    utils_qe.py:135-176; we preserve that semantic.
+    Mutable: :func:`qe_proj` flips ``spin_in`` in place on copies.
     """
 
     def __init__(self, spin_in: int, spin_out: int, cl: np.ndarray):
@@ -160,7 +138,7 @@ class qeleg:
 
 
 class qe:
-    """One quadratic estimator: lega(n) * legb(n), reduced via cL."""
+    """One quadratic estimator: leg_a(n) * leg_b(n), scaled by the function cL(L)."""
 
     def __init__(self, leg_a: qeleg, leg_b: qeleg, cL):
         assert leg_a.spin_ou + leg_b.spin_ou >= 0
@@ -176,11 +154,9 @@ class qe:
 
 
 def qe_simplify(qe_list: list[qe], _swap: bool = False) -> list[qe]:
-    """Co-add qes with identical (lega, legb-spins, cL).
+    """Co-add estimators that share one leg, the other leg's spins, and cL.
 
-    Mirrors plancklens.utils_qe.qe_simplify. Sweeps once with
-    legs in given order, then once with legs swapped, then unswaps,
-    so co-additions are caught from either side.
+    Sweeps once over shared first legs and once over shared second legs.
     """
     skip: list[int] = []
     qes_ret: list[qe] = []
@@ -208,12 +184,10 @@ def qe_simplify(qe_list: list[qe], _swap: bool = False) -> list[qe]:
 
 
 def qe_proj(qe_list: list[qe], a: str, b: str) -> list[qe]:
-    """Project a list of qes onto the (a, b) field combination.
+    """Project estimators onto the field pair (a, b), each in {'t', 'e', 'b'}.
 
-    a, b in {'t', 'e', 'b'}. Mirrors plancklens.utils_qe.qe_proj. For
-    spin-2 sides, splits each input qe into 2 or 4 pieces with sign
-    factors that combine to project E-only or B-only out of the
-    spin-2 (E +/- iB) basis.
+    Each spin-2 leg is split into its +2 and -2 parts with the signs that select E or B
+    from the E +/- iB basis, so one input gives up to 4 terms.
     """
     assert a in ["t", "e", "b"] and b in ["t", "e", "b"]
     l_in = [0] if a == "t" else [-2, 2]
@@ -253,23 +227,20 @@ def qe_proj(qe_list: list[qe], a: str, b: str) -> list[qe]:
 
 
 # ---------------------------------------------------------------------
-# Lensing-source response legs (port of plancklens/qresp.py:104-147,
-# narrowed to source='p').
+# Lensing-source response legs (plancklens/qresp.py)
 # ---------------------------------------------------------------------
 
 
 def get_resp_legs(source: str, lmax: int) -> dict:
-    """Per-spin response of a CMB map to anisotropy source.
+    """Per-spin response of a CMB map to the lensing source.
 
-    Returns {s: (s_source, prR, mrR, cL_scal)} for s in {-2, 0, 2}.
+    _{s}X -> _{s}X - 1/2 alpha_{1} eth (_{s}X) - 1/2 alpha_{-1} ethbar (_{s}X)
 
-    For lensing ('p'): _{s}X -> _{s}X - 1/2 alpha_{1} eth (_{s}X)
-                                   - 1/2 alpha_{-1} ethbar (_{s}X)
-
-    With:
-        prR = -0.5 * get_spin_lower(s)   (so prR is positive sqrt; lowering)
-        mrR = -0.5 * get_spin_raise(s)   (negative sqrt; raising)
-        cL_scal = lambda L: sqrt(L(L+1))
+    Returns {s: (1, prR, mrR, cL_scal)} for s in {-2, 0, 2}, with
+        prR = -0.5 * get_spin_lower(s, lmax)   (lowering, positive)
+        mrR = -0.5 * get_spin_raise(s, lmax)   (raising, negative)
+        cL_scal(L) = sqrt(L(L+1))
+    Raises NotImplementedError for sources other than 'p'.
     """
     if source != "p":
         raise NotImplementedError(f"only source='p' is ported (got {source!r})")
@@ -285,11 +256,9 @@ def get_resp_legs(source: str, lmax: int) -> dict:
 
 
 def get_covresp(source: str, s1: int, s2: int, cls: dict, lmax: int):
-    """Covariance-level response: get_resp_legs piece * spin_cls coupling.
+    """Covariance response: the :func:`get_resp_legs` legs times ``spin_cls(s1, s2)``.
 
-    Port of plancklens.qresp.get_covresp narrowed to source='p'. The
-    s1<0 sign-folding in plancklens.utils_spin.spin_cls IS preserved
-    (we simply call our ported spin_cls).
+    Returns (s_source, prR * C, mrR * C, cL_scal).
     """
     if source != "p":
         raise NotImplementedError(f"only source='p' is ported (got {source!r})")
@@ -299,39 +268,36 @@ def get_covresp(source: str, s1: int, s2: int, cls: dict, lmax: int):
 
 
 # ---------------------------------------------------------------------
-# get_qes (port of plancklens/qresp.py:50-101 narrowed to source='p').
+# Estimator construction (plancklens/qresp.py)
 # ---------------------------------------------------------------------
 
-# QE keys that are pure spin-0 (TT-only on both legs).
+# Spin-0 on both legs.
 _QE_KEYS_TT = ["ptt"]
-# QE keys that are pure spin-2 (P only on both legs).
+# Spin-2 on both legs.
 _QE_KEYS_PP = ["p_p"]
 
-# Symmetrized split-by-letter keys ('p_te', 'p_tb', 'p_eb').
+# Symmetrized field pairs.
 _QE_KEYS_PROJ_SYM = {"p_te", "p_tb", "p_eb"}
-# Non-symmetrized split-by-letter keys.
+# Non-symmetrized field pairs.
 _QE_KEYS_PROJ_NONSYM = {"pte", "pet", "ptb", "pbt", "pee", "peb", "pbe", "pbb"}
 
 
 def get_qes(qe_key: str, lmax: int, cls_weight: dict, lmax2: int | None = None) -> list[qe]:
-    """Build the QE leg-list for ``qe_key``.
+    """Simplified and projected list of ``qe`` terms for the estimator ``qe_key``.
 
-    Port of plancklens.qresp.get_qes narrowed to source='p' and
-    qe_keys in {ptt, pee, p_eb, p_te, p_tb, p_p, p, pte, peb, ...}.
-    The cls_weight dict supplies 'tt', 'te', 'ee', 'bb' (plus 'tb',
-    'eb' if present) entering the QE response weights.
-
-    Returns a simplified+projected qe list. Each element of the
-    returned list is a ``qe(leg_a, leg_b, cL)`` whose lega/legb
-    carry per-ell ``cl`` arrays, ``spin_in``, and ``spin_ou`` ready
-    for consumption by ``_get_nhl`` / ``get_response`` ports.
+    Args:
+        qe_key:     'p' plus a field suffix: 'ptt', 'p_p', 'pee', 'pte', ... or a
+                    symmetrized 'p_te', 'p_tb', 'p_eb'; 'p' alone uses all fields.
+        lmax:       Maximum ell of the first leg.
+        cls_weight: Response spectra 'tt', 'te', 'ee', 'bb' (optionally 'tb', 'eb'),
+                    each indexed by ell.
+        lmax2:      Maximum ell of the second leg (default ``lmax``).
     """
     if lmax2 is None:
         lmax2 = lmax
     if not qe_key or qe_key[0] != "p":
         raise NotImplementedError(f"only lensing-gradient keys ('p...') ported, got {qe_key!r}")
 
-    # Pick the input-spin sweep by qe_key family, mirroring qresp.py:63-69.
     if qe_key in _QE_KEYS_TT:
         s_lefts = [0]
     elif qe_key in _QE_KEYS_PP:
@@ -359,7 +325,6 @@ def get_qes(qe_key: str, lmax: int, cls_weight: dict, lmax2: int | None = None) 
             )
             qes.append(qe(lega, legb, cL_out))
 
-    # Project + simplify per qe_key suffix.
     if len(qe_key) == 1 or qe_key[1:] in ("tt", "_p"):
         return qe_simplify(qes)
     suffix = qe_key[1:]

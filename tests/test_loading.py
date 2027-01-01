@@ -1,8 +1,7 @@
-"""Tests for augr.loading — Galactic dust + synchrotron optical loading.
+"""Tests for augr.loading: Galactic dust and synchrotron optical loading.
 
-These exercise the functional form only (representative fiducials); the
-calibrated region-mean normalizations in config.GALACTIC_LOADING are checked
-separately by the calibration script's cross-check.
+Functional form only. The calibrated values in config.GALACTIC_LOADING come from
+scripts/calibrate_galactic_loading.py.
 """
 
 import jax
@@ -23,8 +22,7 @@ from augr.units import (
     occupation_from_intensity,
 )
 
-# Representative (not calibrated) Galactic-loading parameters for magnitude
-# tests. τ_353 ~ high-latitude GNILC scale; sync anchored Haslam-style.
+# Representative, uncalibrated high-latitude parameters.
 FID = dict(
     tau_353=1.2e-5,
     beta_d=1.53,
@@ -87,7 +85,7 @@ class TestSyncOccupation:
         np.testing.assert_allclose(got, want, rtol=1e-12)
 
     def test_negligible_vs_dust_in_band(self):
-        """Synchrotron loading is orders of magnitude below dust at 150 GHz."""
+        """Synchrotron loading is below 1% of dust at 150 GHz."""
         nu = np.array([150e9])
         n_sync = float(
             sync_loading_occupation(nu, FID["T_sync_ref_K"], FID["beta_s"], FID["sync_nu_ref_ghz"])[
@@ -99,7 +97,7 @@ class TestSyncOccupation:
 
 
 class TestNetInflation:
-    """Loading is negligible at 150 GHz and sizeable in the submm."""
+    """Loading raises the NET by < 0.5% at 150 GHz and by 1-100% at 600 GHz."""
 
     def _ratio(self, nu_ghz):
         extra = make_galactic_extra_loading(**FID)
@@ -115,7 +113,6 @@ class TestNetInflation:
         r340 = self._ratio(340.0)
         r600 = self._ratio(600.0)
         assert r150 < r340 < r600
-        # 600 GHz dust loading is a real O(few–tens %) NET penalty, not a bug.
         assert 1.01 < r600 < 2.0
 
 

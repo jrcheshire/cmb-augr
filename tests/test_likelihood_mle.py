@@ -1,15 +1,8 @@
-"""Tests for augr.likelihood.mle — L-BFGS MLE + dithered multistart.
+"""Tests of augr.likelihood.mle: the L-BFGS maximizer and the dithered multistart.
 
-Two tiers:
-
-* **Fast** synthetic-loss unit tests of the optimizer and dither generator
-  (need only the ``[sampling]`` extra's ``optax``; no forecast machinery). These
-  mirror bk-jax's ``test_likelihood_mle.py`` but are phrased for augr's
-  *maximize*-``log_prob`` convention (``run_mle`` maximizes, so the targets are
-  *negated* losses with their peak at the optimum).
-* **Slow** posterior-level tests: a Gaussian-likelihood Asimov forecast whose MLE
-  must recover the fiducial, and the MLE→NUTS init bridge (dither the chains
-  around the located mode, sample, gate on convergence).
+Fast tests use synthetic targets (``run_mle`` maximizes ``log_prob``, so they are negated
+losses). Slow tests recover the fiducial of a Gaussian-likelihood forecast and start NUTS
+from the located mode. Needs the ``[sampling]`` extra.
 """
 
 from __future__ import annotations
@@ -105,7 +98,6 @@ def test_run_mle_already_at_optimum_zero_iters():
 
 
 def test_run_mle_max_iter_cap():
-    # Rosenbrock from a hard start needs many L-BFGS steps; cap at 2 -> not done.
     res = run_mle(_neg_rosenbrock, jnp.array([-1.2, 1.0]), max_iter=2)
     assert int(res.n_iter) <= 2
     assert not bool(res.converged)
@@ -143,17 +135,15 @@ def test_run_mle_search_best_on_convex():
     assert res.all_x.shape == (5, 2)
     assert res.init_positions.shape == (5, 2)
     np.testing.assert_allclose(np.asarray(res.best.x), np.array([1.0, -1.0]), atol=1e-5)
-    # best is exactly the argmax over the per-start log_probs.
     assert float(res.best.log_prob) == float(jnp.max(res.all_log_prob))
 
 
 def test_run_mle_search_finds_global_on_bimodal():
-    # Two peaks: a taller one near x=-3, a shorter near x=+3. Wide dither explores
-    # both basins; the best-of-n must land in the taller (global) basin.
+    # Two peaks, the taller near x=-3; the dither is wide enough to reach both.
     def log_prob(x):
         xv = x[0]
-        peak_neg = -0.5 * (xv + 3.0) ** 2 + 1.0  # taller (offset +1)
-        peak_pos = -0.5 * (xv - 3.0) ** 2  # shorter
+        peak_neg = -0.5 * (xv + 3.0) ** 2 + 1.0
+        peak_pos = -0.5 * (xv - 3.0) ** 2
         return jnp.logaddexp(peak_neg, peak_pos)
 
     inits = make_dithered_starts(jnp.zeros(1), jnp.array([3.0]), 8, jax.random.PRNGKey(3))
@@ -176,13 +166,10 @@ R_FID = 0.01
 
 @pytest.fixture(scope="module")
 def gaussian_posterior():
-    """A 3-channel Gaussian-likelihood Asimov posterior (peaks at the fiducial).
+    """A 3-channel Gaussian-likelihood posterior that peaks at the fiducial.
 
-    Uses a well-conditioned ℓ range (2–200): the deliberately ill-conditioned
-    low-mode bump config of ``test_likelihood_sampler.py`` is the right regime for
-    the *sampler* (where the HL likelihood widens σ(r)) but the wrong one for the
-    *optimizer* — its weakly-constrained foreground directions stall L-BFGS. More
-    modes tighten the posterior so the MLE cleanly recovers the fiducial.
+    ℓ = 2–200 constrains the foreground parameters better than the ℓ <= 50 of
+    test_likelihood_sampler.
     """
     eff = ScalarEfficiency(1.0, 1.0, 1.0, 1.0, 1.0)
     inst = Instrument(
@@ -226,9 +213,8 @@ def _r_of(x_unconstrained, gp):
 
 @pytest.mark.slow
 def test_mle_recovers_fiducial_gaussian(gaussian_posterior):
-    # Searched in units of the Fisher widths, a single start converges to the Asimov
-    # optimum: r at the fiducial, log_prob at the peak (= 0). Raw parameters stop at
-    # max_iter with the gradient still O(1).
+    # With scale = Fisher widths a single start converges to the fiducial, where log_prob = 0.
+    # Without it the search stops at max_iter.
     gp = gaussian_posterior
     u0 = draw_fisher_inits(
         gp["x_fid"], gp["fisher_cov"], gp["transform"], jax.random.PRNGKey(0), 1, scale=0.3
@@ -236,7 +222,7 @@ def test_mle_recovers_fiducial_gaussian(gaussian_posterior):
     sigma = jnp.sqrt(jnp.diag(gp["fisher_cov"]))
     res = run_mle(gp["post"].log_prob, u0, scale=sigma)
     assert bool(res.converged)
-    assert float(res.log_prob) > -1e-7  # at the peak (max log_prob is 0 for Asimov)
+    assert float(res.log_prob) > -1e-7
     assert abs(_r_of(res.x, gp) - R_FID) < 1e-3 * gp["sigma_fisher"]
     assert not bool(run_mle(gp["post"].log_prob, u0).converged)
 
@@ -252,14 +238,13 @@ def test_mle_search_best_recovers_fiducial_gaussian(gaussian_posterior):
     )
     assert res.all_x.shape[0] == 4
     assert bool(jnp.all(res.all_converged))
-    # best is the (nan-safe) argmax over the per-start log_probs.
     assert float(res.best.log_prob) == float(jnp.nanmax(res.all_log_prob))
     assert abs(_r_of(res.best.x, gp) - R_FID) < 1e-3 * gp["sigma_fisher"]
 
 
 @pytest.mark.slow
 def test_mle_initialized_nuts_converges(gaussian_posterior):
-    """The MLE→NUTS bridge: dither chains around the mode, sample, gate on convergence."""
+    """NUTS chains started around the MLE converge and give the Fisher σ(r) to 15%."""
     pytest.importorskip("blackjax")
     gp = gaussian_posterior
     k_search, k_dither, k_run = jax.random.split(jax.random.PRNGKey(5), 3)
@@ -285,5 +270,4 @@ def test_mle_initialized_nuts_converges(gaussian_posterior):
 
     assert np.isfinite(sigma_r)
     assert converged(diag)
-    # Gaussian-likelihood parity: sampled sigma(r) recovers the Fisher sigma(r).
     np.testing.assert_allclose(sigma_r, gp["sigma_fisher"], rtol=0.15)

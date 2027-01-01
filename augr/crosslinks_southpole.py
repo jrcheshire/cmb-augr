@@ -1,35 +1,18 @@
 """crosslinks_southpole.py - h_k for South Pole / BICEP-Keck scan strategy.
 
-At lat = -90 deg (treated as exact at this stage), the year-averaged
-crosslink coefficient
+At lat = -90 deg the year-averaged crosslink coefficient
 
-    h_k = <exp(-i k alpha)>_hits
+    h_k = <exp(-i k alpha)>_hits,
 
-reduces to a discrete weighted sum over the telescope deck distribution.
-There is no orbital phase-space integral. Derivation:
+with alpha the polarization angle on the sky, reduces to a weighted sum
+over the telescope deck angles. It does not depend on RA. For a single
+detector, declination and focal-plane offset change only its phase, so
+|h_k| is set by the deck schedule. Derivation:
 ``scripts/southpole_derivation/01_geometry.md``.
 
-This is the South Pole companion to ``augr.crosslinks`` (L2 satellite
-scans). The two modules share the Wallis 2017 spin formalism downstream
-(differential-systematic propagation via ``|h_k|^2``) but their
-geometries are qualitatively different: L2 needs a 1-D adaptive
-quadrature over orbital phase space with Chebyshev singularity
-absorption; the South Pole reduces to a finite weighted sum over deck
-angles.
-
-Polarization angle on sky is RA-invariant at lat = -90 deg, so h_k for
-a single detector depends on declination, focal-plane offset, deck
-distribution, and k -- not RA. Consequence: a 2-D h_k map is constant
-along RA and varies along Dec.
-
-Convention: deck angle increases clockwise as seen on the projected
-boresight, matching the BK pipeline's ``chi2alpha.m``.
-
-Public API:
-    h_k_boresight        - h_k at the boresight (focal-plane radius r=0).
-    h_k_offaxis          - h_k for a single off-axis detector vs. dec.
-    h_k_map_southpole    - 2-D flat-sky h_k map for one detector.
-    southpole_field_mask - boolean mask of pixels inside the BK field.
+Same spin formalism as ``augr.crosslinks`` (L2 satellites). Deck angle
+increases clockwise as seen on the projected boresight (the BICEP/Keck
+chi2alpha convention).
 """
 from __future__ import annotations
 
@@ -47,16 +30,9 @@ __all__ = [
 ]
 
 
-# BICEP Array CMB schedule cycles through 8 deck angles at 45 deg intervals,
-# one deck per 2-day schedule, governed by ``SN mod 8`` (see e.g. the header
-# of ``~/bicepkeck/gcp/config/sch/CMB/9_baCMB_03_000.sch``). Over a 16-day
-# cycle the deck distribution is uniform 1/8 over these eight angles.
-#
-# For 8 evenly-spaced decks at 45 deg, the discrete sum
-# ``sum_n exp(-i k * 45 deg * n)`` for ``n in {0, ..., 7}`` is zero for any
-# ``k`` not a multiple of 8. So at the boresight, the BA 8-deck schedule
-# null-suppresses ``h_k`` for ``k in {1, 2, 3, 4, 5, 6, 7}`` -- every spin
-# moment in Wallis 2017's contamination list.
+# BICEP Array CMB schedule: 8 equally used deck angles, 45 deg apart. The sum
+# over evenly spaced decks vanishes unless k is a multiple of 8, so h_k = 0 for
+# k = 1..7, which covers the contaminating spin moments of Wallis 2017.
 BA_DECK_ANGLES_8 = (23.0, 68.0, 113.0, 158.0, 203.0, 248.0, 293.0, 338.0)
 
 
@@ -68,28 +44,24 @@ def h_k_boresight(
 ) -> jnp.ndarray:
     """Year-averaged h_k at the boresight for a discrete deck distribution.
 
-    At the boresight (r = 0), polarization angle on sky reduces to
-    ``alpha(deck) = -90 + chi + deck`` (the r=0 branch of
-    ``augr._chi2alpha.chi2alpha``), so
+    h_k = sum_d w_d exp(-i k alpha_d),  alpha_d = -90 + chi + deck_d [deg].
 
-        h_k = sum_d w_d exp(-i k alpha_d).
-
-    The function is JAX-differentiable in ``weights`` and ``chi_deg``;
-    ``deck_deg`` is JAX-differentiable too if you want gradients with
-    respect to the schedule angles themselves (deck-schedule design).
+    JAX-differentiable in ``deck_deg``, ``weights``, and ``chi_deg``.
 
     Args:
         deck_deg: 1-D array of deck angles in degrees.
-        weights: integration-time weights, broadcast to ``deck_deg``;
-            normalized to sum to 1 internally. Default uniform.
-        chi_deg: per-detector polarization fiducial angle in degrees.
-            Acts as a global phase on h_k; ``|h_k|^2`` is invariant under
-            ``chi_deg``.
-        k: spin order (positive integer; typically 1, 2, or 4 — the
-            orders that show up in Wallis 2017 Eqs. 20-22).
+        weights: integration-time weights, same shape as ``deck_deg``;
+            normalized internally. Default uniform.
+        chi_deg: detector polarization angle in degrees; a global phase on
+            h_k.
+        k: spin order (positive integer; 1, 2, 4 enter Wallis 2017
+            Eqs. 20-22).
 
     Returns:
         ``jnp.complex128`` scalar h_k.
+
+    Raises:
+        ValueError: if ``k`` is not a positive integer.
     """
     if not isinstance(k, (int, np.integer)) or k <= 0:
         raise ValueError(f"k must be a positive integer, got {k!r}")
@@ -121,26 +93,21 @@ def h_k_offaxis(
 ) -> jnp.ndarray:
     """Year-averaged h_k for an off-axis detector at one or more declinations.
 
-    Computes alpha(dec, deck) via ``augr._chi2alpha.chi2alpha`` for each
-    (dec, deck) combination, then sums
+    h_k(dec) = sum_d w_d exp(-i k alpha(dec, deck_d, r, theta_fp, chi)), with
+    alpha from ``augr._chi2alpha.chi2alpha``.
 
-        h_k(dec) = sum_d w_d exp(-i k alpha(dec, deck=d, r, theta_fp, chi))
-
-    over the deck distribution. JAX-differentiable in all numeric arguments,
-    including ``r_deg`` and ``theta_fp_deg`` (use cases: focal-plane design
-    sensitivities, schedule optimization).
+    JAX-differentiable in all array and angle arguments for ``r_deg`` > 0. At
+    ``r_deg`` = 0 use ``h_k_boresight`` for gradients: the off-axis branch is
+    singular there.
 
     Args:
-        dec_deg: declination(s) in degrees, scalar or array. Output shape
-            matches.
+        dec_deg: declination(s) in degrees, scalar or array.
         deck_deg: 1-D array of deck angles in degrees.
-        weights: integration-time weights for ``deck_deg`` (sum normalized
-            internally). Default uniform.
-        r_deg: focal-plane angular radius of the detector (deg). r=0
-            recovers ``h_k_boresight``.
-        theta_fp_deg: focal-plane angular position of the detector (deg).
-        chi_deg: detector polarization fiducial angle (deg). Pure phase on
-            h_k.
+        weights: integration-time weights, same shape as ``deck_deg``;
+            normalized internally. Default uniform.
+        r_deg: angular distance of the detector from the boresight (deg).
+        theta_fp_deg: focal-plane bearing of the detector (deg).
+        chi_deg: detector polarization angle (deg).
         k: spin order (positive integer).
 
     Returns:
@@ -156,11 +123,11 @@ def h_k_offaxis(
         w = jnp.asarray(weights, dtype=jnp.float64)
         w = w / w.sum()
 
-    # Broadcast: dec[..., None] against deck[None, ...] -> alpha shape (..., n_deck).
+    # dec (..., 1) against deck (n_deck,) -> alpha (..., n_deck).
     dec_b = dec[..., None]
     deck_b = jnp.broadcast_to(deck, dec_b.shape[:-1] + deck.shape)
     alpha_deg = chi2alpha(
-        ra=jnp.zeros_like(dec_b),  # ra-invariant; choose any value.
+        ra=jnp.zeros_like(dec_b),  # alpha does not depend on ra
         dec=dec_b,
         r=r_deg,
         theta=theta_fp_deg,
@@ -182,11 +149,7 @@ def h_k_map_southpole(
     chi_deg: float = 0.0,
     k: int = 2,
 ) -> jnp.ndarray:
-    """2-D flat-sky h_k map for a single detector.
-
-    The map is RA-invariant by construction (the lat=-90 deg geometry
-    guarantees alpha(pixel, deck) does not depend on RA), so the function
-    just computes ``h_k_offaxis`` at each Dec and broadcasts across RA.
+    """2-D flat-sky h_k map for a single detector, constant along RA.
 
     Args:
         ra_grid_deg: 1-D array of RA pixel centers (deg).
@@ -213,16 +176,10 @@ def southpole_field_mask(
     dec_min: float = -73.0,
     dec_max: float = -38.0,
 ) -> jnp.ndarray:
-    """Boolean field-bounds mask on a flat-sky grid.
+    """Boolean field mask, shape ``(n_ra, n_dec)``, True inside the bounds [deg].
 
-    Defaults match the BICEP CMB field. Returns shape ``(n_ra, n_dec)``,
-    ``True`` for in-field pixels.
-
-    This is the simplest sensible "hit map": a binary indicator of which
-    pixels are observed at all. A more refined hit map weighted by
-    integration time per (Az, El) is a future extension; not needed for
-    h_k since the closed form already gives the per-pixel value, but
-    useful when forming sky averages like ``<|h_k|^2>``.
+    Defaults are the BICEP CMB field. Bounds are inclusive and RA is not
+    wrapped, so ``ra_grid_deg`` must use the same branch as the bounds.
     """
     ra = jnp.asarray(ra_grid_deg, dtype=jnp.float64)
     dec = jnp.asarray(dec_grid_deg, dtype=jnp.float64)

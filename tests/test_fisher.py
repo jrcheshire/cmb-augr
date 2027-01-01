@@ -60,7 +60,7 @@ def fisher(signal_model, instrument):
 # -----------------------------------------------------------------------
 
 def test_fisher_matrix_shape(fisher):
-    """Fisher matrix shape = (n_free, n_free). T_dust is fixed → 10 free params."""
+    """The Fisher matrix is (n_free, n_free)."""
     F = fisher.fisher_matrix
     n = fisher.n_free
     assert F.shape == (n, n)
@@ -105,7 +105,7 @@ def test_sigma_r_positive(fisher):
 
 
 def test_sigma_conditional_leq_marginalised(fisher):
-    """Conditional σ ≤ marginalised σ (marginalization adds uncertainty)."""
+    """Conditional σ ≤ marginalized σ for every free parameter."""
     for param in fisher.free_parameter_names:
         sc = fisher.sigma_conditional(param)
         sm = fisher.sigma(param)
@@ -114,7 +114,7 @@ def test_sigma_conditional_leq_marginalised(fisher):
 
 
 def test_sigma_r_improves_with_more_detectors(signal_model, instrument):
-    """Doubling detector count should improve (lower) σ(r)."""
+    """Doubling the detector count lowers σ(r)."""
     fisher_base = FisherForecast(
         signal_model, instrument, FIDUCIAL,
         priors={"beta_dust": 0.11, "beta_sync": 0.3},
@@ -122,7 +122,6 @@ def test_sigma_r_improves_with_more_detectors(signal_model, instrument):
     )
     sr_base = fisher_base.sigma("r")
 
-    # More detectors
     eff = ScalarEfficiency(1.0, 1.0, 1.0, 1.0, 1.0)
     inst2 = Instrument(channels=(
         Channel(90.0,  1000, 400.0, 30.0, efficiency=eff),
@@ -141,7 +140,7 @@ def test_sigma_r_improves_with_more_detectors(signal_model, instrument):
 
 
 def test_fixing_params_improves_sigma_r(signal_model, instrument):
-    """Fixing more foreground params → fewer free params → lower σ(r)."""
+    """Fixing more foreground parameters lowers σ(r)."""
     fisher_many_free = FisherForecast(
         signal_model, instrument, FIDUCIAL,
         priors={"beta_dust": 0.11, "beta_sync": 0.3},
@@ -163,7 +162,7 @@ def test_fixing_params_improves_sigma_r(signal_model, instrument):
 # -----------------------------------------------------------------------
 
 def test_prior_tightens_constraint(signal_model, instrument):
-    """Adding a tight prior on a degenerate parameter improves σ(r)."""
+    """A tight prior on a degenerate parameter does not raise σ(r)."""
     fisher_no_prior = FisherForecast(
         signal_model, instrument, FIDUCIAL,
         priors={},
@@ -219,8 +218,7 @@ def _analytic_noise_array(signal_model, instrument):
 
 
 def test_external_noise_matches_analytic(signal_model, instrument):
-    """Passing the analytic noise array via external_noise_bb matches the
-    analytic path to numerical precision."""
+    """The analytic noise passed as external_noise_bb gives the analytic σ(r) to 1e-6."""
     priors = {"beta_dust": 0.11, "beta_sync": 0.3}
     fixed = ["T_dust"]
 
@@ -242,11 +240,8 @@ def test_external_noise_matches_analytic(signal_model, instrument):
 
 
 def test_external_covariance_matches_analytic(signal_model, instrument):
-    """A full covariance assembled from the analytic block-diagonal Knox cov,
-    passed via external_covariance, matches the block-solve sigma(r).
-
-    Validates that the external_covariance full-solve path is consistent with
-    the per-bin block solve (they are the same covariance, two solve routes)."""
+    """The analytic Knox blocks assembled into a full matrix and passed as
+    external_covariance give the per-bin σ(r) to 1e-6."""
     from augr.covariance import bandpower_covariance_blocks
     from augr.signal import flatten_params
 
@@ -258,8 +253,7 @@ def test_external_covariance_matches_analytic(signal_model, instrument):
     )
     sigma_r_analytic = fisher_analytic.sigma("r")
 
-    # Assemble the block-diagonal (in ℓ-bin) covariance into the full
-    # (n_data, n_data) matrix, matching the data ordering data[s*n_bins + b].
+    # Data ordering is data[s * n_bins + b].
     params = flatten_params(FIDUCIAL, signal_model.parameter_names)
     blocks = np.asarray(bandpower_covariance_blocks(signal_model, instrument, params))
     n_bins = signal_model.n_bins
@@ -310,8 +304,8 @@ def test_external_noise_bb_shape_validation(signal_model, instrument):
 
 
 def test_cleaned_map_instrument_requires_external_noise():
-    """cleaned_map_instrument without external_noise_bb must raise, not
-    silently fall through to the analytic path using dummy NET=1 uK√s."""
+    """cleaned_map_instrument without external_noise_bb raises, because its NET is a
+    placeholder."""
     from augr.config import cleaned_map_instrument
     from augr.foregrounds import NullForegroundModel
 
@@ -347,7 +341,7 @@ _FIDUCIAL_WITH_A_RES = {**FIDUCIAL, "A_res": 1.0}
 
 def test_a_res_in_free_params_without_prior(signal_model_with_template,
                                             instrument):
-    """With no prior on A_res, it's a free parameter and sigma(A_res) is finite."""
+    """Without a prior, A_res is a free parameter with a finite σ(A_res)."""
     fisher = FisherForecast(
         signal_model_with_template, instrument, _FIDUCIAL_WITH_A_RES,
         priors={"beta_dust": 0.11, "beta_sync": 0.3},
@@ -360,7 +354,7 @@ def test_a_res_in_free_params_without_prior(signal_model_with_template,
 
 def test_a_res_gaussian_prior_tightens_sigma_r(signal_model_with_template,
                                                instrument):
-    """Adding a Gaussian prior on A_res tightens (or preserves) sigma(r)."""
+    """A Gaussian prior on A_res does not raise σ(r)."""
     priors_base = {"beta_dust": 0.11, "beta_sync": 0.3}
     fixed = ["T_dust"]
     fisher_flat = FisherForecast(
@@ -377,7 +371,7 @@ def test_a_res_gaussian_prior_tightens_sigma_r(signal_model_with_template,
 
 def test_a_res_prior_adds_to_fisher_diagonal(signal_model_with_template,
                                              instrument):
-    """Prior sigma on A_res adds exactly 1/sigma^2 to its Fisher diagonal."""
+    """A prior on A_res adds 1/σ² to its Fisher diagonal and changes nothing else."""
     priors_base = {"beta_dust": 0.11, "beta_sync": 0.3}
     fixed = ["T_dust"]
     sigma_prior = 0.3
@@ -397,14 +391,13 @@ def test_a_res_prior_adds_to_fisher_diagonal(signal_model_with_template,
 
     off = F_with - F_no
     assert off[idx, idx] == pytest.approx(1.0 / sigma_prior**2, rel=1e-8)
-    # Only the (A_res, A_res) diagonal should change.
     mask = jnp.ones_like(off).at[idx, idx].set(0.0)
     assert jnp.allclose(off * mask, 0.0, atol=1e-10)
 
 
 def test_a_res_fixed_excluded_from_free_params(signal_model_with_template,
                                                instrument):
-    """Fixing A_res removes it from the Fisher matrix entirely."""
+    """Fixing A_res removes it from the Fisher matrix."""
     fisher = FisherForecast(
         signal_model_with_template, instrument, _FIDUCIAL_WITH_A_RES,
         priors={"beta_dust": 0.11, "beta_sync": 0.3},
@@ -415,13 +408,9 @@ def test_a_res_fixed_excluded_from_free_params(signal_model_with_template,
 
 
 def test_summary_flags_low_mode_count_bins(instrument):
-    """When any bin has fewer than ~10 Knox modes (f_sky × (2ℓ+1) × Δℓ),
-    the Gaussian-likelihood approximation breaks down and Fisher sigma(r)
-    is structurally narrower than a Wishart posterior.  The summary
-    must flag this so absolute sigma(r) quotes are not taken at face
-    value."""
-    # ell_min=2, delta_ell=1 at the reionization bump: at ell=2 with
-    # f_sky=0.7, nu_b = 0.7 * 5 = 3.5 -- well below 10.
+    """summary() warns when a bin has fewer than 10 Knox modes, f_sky Σ(2ℓ+1), where the
+    Gaussian likelihood approximation fails."""
+    # Single-ℓ bins below ℓ = 5: at ℓ = 2 with f_sky = 0.7, ν_b = 0.7 * 5 = 3.5.
     sig = SignalModel(
         instrument, GaussianForegroundModel(), CMBSpectra(),
         ell_min=2, ell_max=50, delta_ell=10, ell_per_bin_below=5,
@@ -452,16 +441,14 @@ def test_summary_no_warning_when_all_bins_well_sampled(instrument):
 
 
 def test_summary_reports_condition_number(fisher):
-    """Summary should always include a cond(F) line for reference."""
+    """summary() includes a cond(F) line."""
     fisher.compute()
     text = fisher.summary()
     assert "cond(F)" in text
 
 
 def test_summary_flags_degenerate_fisher():
-    """A single-channel Fisher with all FG parameters free is genuinely
-    degenerate: one frequency cannot simultaneously constrain multiple
-    SEDs.  cond(F) is effectively infinite and the summary must flag it."""
+    """summary() warns on a degenerate F: one frequency cannot constrain several SEDs."""
     eff = ScalarEfficiency(1.0, 1.0, 1.0, 1.0, 1.0)
     inst = Instrument(
         channels=(Channel(150.0, 1000, 300.0, 20.0, efficiency=eff),),
@@ -497,20 +484,15 @@ def _per_ell_bpwf_signal_model(instrument, ell_min=30, ell_max=80):
 
 
 def test_fisher_measured_bpwf_requires_external_noise(instrument):
-    """FisherForecast(BPWF SignalModel) without external_noise_bb must raise."""
+    """A measured-BPWF SignalModel without external_noise_bb raises."""
     sm = _per_ell_bpwf_signal_model(instrument)
     with pytest.raises(ValueError, match="has_measured_bpwf"):
         FisherForecast(sm, instrument, FIDUCIAL, fixed_params=["T_dust"])
 
 
 def test_fisher_measured_bpwf_per_ell_matches_baseline(instrument):
-    """Per-ℓ identity BPWF Fisher matches the analytic delta_ell=1 Fisher.
-
-    With the same external noise array on both sides the two paths
-    should agree to machine precision, demonstrating that the BPWF-aware
-    full-covariance solve reduces correctly to the per-bin block solve
-    for non-overlapping single-ℓ delta windows.
-    """
+    """With per-ℓ identity windows, the full-covariance solve reproduces the per-bin
+    delta_ell=1 Fisher matrix to 1e-8, on the same external noise."""
     ell_min, ell_max = 30, 80
     sm_baseline = SignalModel(
         instrument, GaussianForegroundModel(), CMBSpectra(),
@@ -596,11 +578,12 @@ def test_fisher_summary_handles_bpwf_mode(instrument):
 
 
 # -----------------------------------------------------------------------
-# Per-spectrum BPWFs (Phase 2)
+# Per-spectrum BPWFs
 # -----------------------------------------------------------------------
 
 def test_fisher_per_spectrum_identical_rows_matches_shared(instrument):
-    """All-identical-rows dict reproduces the shared-BPWF Fisher exactly."""
+    """A dict with the same window for every pair reproduces the shared-BPWF Fisher matrix
+    to 1e-8."""
     ell_min, ell_max = 30, 80
     ells_in = np.arange(ell_min, ell_max + 1, dtype=float)
     W = np.eye(ells_in.size)   # per-ℓ disjoint windows
@@ -639,7 +622,7 @@ def test_fisher_per_spectrum_identical_rows_matches_shared(instrument):
 
 
 def test_fisher_summary_per_spectrum_label(instrument):
-    """summary() tags the Knox-modes line as per-spec when applicable."""
+    """summary() labels the Knox-modes line as per-spectrum, first pair."""
     ell_min, ell_max = 30, 80
     ells_in = np.arange(ell_min, ell_max + 1, dtype=float)
     W = np.eye(ells_in.size)
@@ -674,9 +657,8 @@ def test_fisher_summary_per_spectrum_label(instrument):
 # Parameter bias
 # -----------------------------------------------------------------------
 
-# Moment-expansion superset of the test FIDUCIAL. Eight extra entries
-# beyond the 11-key BK15-like dict at the top of this file; values set
-# to zero so the moment fiducial reduces to Gaussian at the same SED.
+# FIDUCIAL plus the moment-expansion parameters at zero, where the moment model reduces to
+# the Gaussian one.
 FIDUCIAL_MOMENT_TEST = {
     **FIDUCIAL,
     "c_sync":        0.0,
@@ -721,7 +703,6 @@ class TestParameterBias:
         dd = jnp.asarray(rng.standard_normal(signal_model.n_data) * 1e-4)
         bias = fisher_priors.parameter_bias(dd)
         assert set(bias) == set(fisher_priors.free_parameter_names)
-        # T_dust is fixed in the fixture → must not appear.
         assert "T_dust" not in bias
 
     def test_linearity_in_delta_d(self, fisher_priors, signal_model):
@@ -730,7 +711,7 @@ class TestParameterBias:
         bias_1 = fisher_priors.parameter_bias(dd)
         bias_2 = fisher_priors.parameter_bias(2.0 * dd)
         for name in bias_1:
-            # Allow a tiny absolute slack for fp64 roundoff at small values.
+            # absolute floor for roundoff at small values
             assert abs(bias_2[name] - 2.0 * bias_1[name]) < \
                 max(1e-14, 1e-10 * abs(bias_1[name]))
 
@@ -741,11 +722,8 @@ class TestParameterBias:
     def test_recovers_known_r_shift_no_prior(self,
                                               fisher_no_prior,
                                               signal_model):
-        """With no priors, parameter_bias must recover an input r shift
-        exactly: the BB model is linear in r, so the Jacobian
-        linearization has no quadratic remainder, and (F⁻¹·F)_{r,r} = 1
-        with zero leakage into other params.
-        """
+        """Without priors, parameter_bias recovers an input r shift to 1e-9 with no leakage
+        into other parameters, because the BB model is linear in r."""
         from augr.signal import flatten_params
         delta_r = 0.01
         fid_shifted = {**FIDUCIAL, "r": delta_r}
@@ -765,16 +743,15 @@ class TestParameterBias:
                                           fisher_no_prior,
                                           signal_model,
                                           instrument):
-        """Brute-force MAP via scipy.minimize agrees with the linear
-        bias formula at a small truth shift (in-manifold).
-        """
+        """The linear bias formula agrees with a scipy.minimize best fit to 1% of σ, for a
+        small shift in r that the fit model can represent."""
         from scipy.optimize import minimize
 
         from augr.covariance import bandpower_covariance_blocks
         from augr.signal import flatten_params
 
         sigma_r = fisher_no_prior.sigma("r")
-        # 5% of σ_r — well within the linear regime.
+        # 5% of σ(r), in the linear regime
         delta_r = 0.05 * sigma_r
         fid_shifted = {**FIDUCIAL, "r": delta_r}
         all_names = signal_model.parameter_names
@@ -786,7 +763,6 @@ class TestParameterBias:
 
         bias_linear = fisher_no_prior.parameter_bias(dd)
 
-        # Brute-force MAP. Pre-invert cov blocks once.
         cov_blocks = np.asarray(bandpower_covariance_blocks(
             signal_model, instrument, p_fid))
         cov_inv_blocks = np.linalg.inv(cov_blocks)
@@ -818,8 +794,7 @@ class TestParameterBias:
         for name in free_names:
             sigma_n = fisher_no_prior.sigma(name)
             diff = abs(bias_linear[name] - delta_scipy[name])
-            # 1% of σ allows for Nelder-Mead convergence noise; the
-            # underlying agreement is much tighter on r itself.
+            # 1% of σ allows for Nelder-Mead convergence noise.
             assert diff < 0.01 * sigma_n, (
                 f"bias mismatch on {name}: "
                 f"linear={bias_linear[name]:.4e}, "
@@ -830,7 +805,7 @@ class TestParameterBias:
     # ----- bias_from_truth_model -------------------------------------------
 
     def test_zero_when_truth_equals_fit(self, fisher_priors, instrument):
-        """Same FG model + same fiducials ⇒ ΔD = 0 ⇒ zero bias."""
+        """The same foreground model and fiducials give zero bias."""
         from augr.foregrounds import GaussianForegroundModel as G
         sm_truth = SignalModel(
             instrument, G(), CMBSpectra(),
@@ -844,7 +819,8 @@ class TestParameterBias:
     def test_moment_truth_with_zero_omega_matches_gaussian(self,
                                                             fisher_priors,
                                                             instrument):
-        """MomentExpansion(ω=0) ≡ Gaussian, so the bias must be ~zero."""
+        """A moment-model truth with ω = 0 equals the Gaussian model, so the bias on r is
+        roundoff (< 1e-6 σ)."""
         from augr.foregrounds import MomentExpansionModel
         sm_truth = SignalModel(
             instrument, MomentExpansionModel(), CMBSpectra(),
@@ -853,16 +829,14 @@ class TestParameterBias:
         bias = fisher_priors.bias_from_truth_model(
             sm_truth, FIDUCIAL_MOMENT_TEST)
         sigma_r = fisher_priors.sigma("r")
-        # The two FG models give identical C_ell at ω = 0; residual is
-        # pure roundoff in the moment-expansion arithmetic.
         assert abs(bias["r"]) < 1e-6 * sigma_r, \
             f"ω=0 moment truth gave non-trivial bias['r']: {bias['r']:.4e}"
 
     def test_moment_truth_with_nonzero_omega_biases_r(self,
                                                        fisher_priors,
                                                        instrument):
-        """A non-zero ω_d_beta produces a measurable Δr when the fit
-        uses a Gaussian (no-moment) FG model."""
+        """A truth with omega_d_beta = 1e-3 biases r by more than 1e-3 σ when the fit uses
+        the Gaussian model."""
         from augr.foregrounds import MomentExpansionModel
         sm_truth = SignalModel(
             instrument, MomentExpansionModel(), CMBSpectra(),
@@ -871,15 +845,12 @@ class TestParameterBias:
         fid = {**FIDUCIAL_MOMENT_TEST, "omega_d_beta": 1e-3}
         bias = fisher_priors.bias_from_truth_model(sm_truth, fid)
         sigma_r = fisher_priors.sigma("r")
-        # Effect should be well above any roundoff floor.
         assert abs(bias["r"]) > 1e-3 * sigma_r, \
             f"ω-truth gave suspiciously small bias['r']: {bias['r']:.4e}"
 
     def test_bias_linear_in_omega(self, fisher_priors, instrument):
-        """The moment correction to C_ell is linear in ω at leading
-        order, so doubling ω should double |Δr| to ~10% in the linear
-        regime.
-        """
+        """Doubling ω doubles Δr (ratio 2 ± 0.1): the moment correction to C_ell is linear
+        in ω at leading order."""
         from augr.foregrounds import MomentExpansionModel
         sm_truth = SignalModel(
             instrument, MomentExpansionModel(), CMBSpectra(),
@@ -936,9 +907,7 @@ class TestParameterBiasIterative:
 
     def test_first_step_matches_linear_formula(self, fisher_priors,
                                                  signal_model):
-        """With max_iter=1, the iterative step equals the linear bias
-        by construction (modulo a single non-convergence warning).
-        """
+        """With max_iter=1 the result is the linear bias, plus a non-convergence warning."""
         rng = np.random.default_rng(42)
         dd = jnp.asarray(rng.standard_normal(signal_model.n_data) * 1e-4)
         linear = fisher_priors.parameter_bias(dd)
@@ -964,13 +933,8 @@ class TestParameterBiasIterative:
     def test_linear_regime_matches_linear_after_few_iters(self,
                                                             fisher_priors,
                                                             signal_model):
-        """For ΔD built from a small in-manifold parameter shift, the
-        iterative MAP converges to the linear formula within fp64.
-
-        Use a tiny r-shift: r enters the BB model linearly so D(θ) is
-        exactly affine in r, the Gauss-Newton fixed point coincides
-        with the linear formula, and convergence is instant.
-        """
+        """For a small shift in r, which the model is linear in, the iteration converges in
+        at most 3 steps to the linear formula (1e-6 σ)."""
         from augr.signal import flatten_params
         fid_shifted = {**FIDUCIAL, "r": 1e-6}
         p_fid = flatten_params(FIDUCIAL, signal_model.parameter_names)
@@ -992,11 +956,8 @@ class TestParameterBiasIterative:
 
     def test_recovers_in_manifold_shift_no_prior(self, fisher_no_prior,
                                                    signal_model):
-        """A substantial in-manifold shift of a nonlinear FG parameter
-        (beta_dust ↦ beta_dust + 0.1) is recovered to high precision by
-        Gauss-Newton iteration; the linear formula alone misses by
-        O(δθ²) because beta_dust enters the FG model nonlinearly.
-        """
+        """The iteration recovers a shift of 0.1 in beta_dust, a nonlinear parameter, to 1e-6
+        with less than 1e-4 σ of leakage into the others."""
         from augr.signal import flatten_params
         shift = 0.1
         fid_shifted = {**FIDUCIAL,
@@ -1010,12 +971,9 @@ class TestParameterBiasIterative:
             dd, max_iter=30, tol=1e-8, return_diagnostics=True)
         assert diag["converged"], \
             f"failed to converge on in-manifold shift: {diag}"
-        # Recovered shift on the perturbed parameter.
         assert abs(biases["beta_dust"] - shift) < 1e-6 * abs(shift), \
             f"failed to recover beta_dust shift: " \
             f"got {biases['beta_dust']:.6e}, expected {shift:.6e}"
-        # Other free params: near-zero (no degeneracy mixing at MAP
-        # since the truth is exactly representable).
         for name in fisher_no_prior.free_parameter_names:
             if name == "beta_dust":
                 continue
@@ -1026,10 +984,8 @@ class TestParameterBiasIterative:
 
     def test_linear_overshoots_in_nonlinear_regime(self, fisher_no_prior,
                                                      signal_model):
-        """Linear bias of an in-manifold β_dust shift is off by O(δθ²);
-        iterative cleans that up. Confirms the iterative refinement is
-        actually doing work and not just returning the linear formula.
-        """
+        """For a beta_dust shift of 0.1 the linear formula misses by more than 1e-3, the
+        O(δθ²) error, and the iteration recovers the shift to 1e-5."""
         from augr.signal import flatten_params
         shift = 0.1
         fid_shifted = {**FIDUCIAL,
@@ -1042,9 +998,6 @@ class TestParameterBiasIterative:
         linear = fisher_no_prior.parameter_bias(dd)
         iterative = fisher_no_prior.parameter_bias_iterative(
             dd, max_iter=30, tol=1e-8)
-        # Linear should miss the true shift by visibly more than fp64
-        # noise (β_dust is nonlinear in the FG SED, so O(δθ²) bites);
-        # iterative should land within ~1e-5 relative of it.
         assert abs(linear["beta_dust"] - shift) > 1e-3 * abs(shift), \
             "shift too small to exercise nonlinearity"
         assert abs(iterative["beta_dust"] - shift) < 1e-5 * abs(shift)
@@ -1052,8 +1005,8 @@ class TestParameterBiasIterative:
     @pytest.mark.slow
     def test_matches_scipy_nonlinear_mle(self, fisher_no_prior,
                                           signal_model, instrument):
-        """Iterative bias agrees with scipy.minimize MAP on a
-        nonlinearly-shifted in-manifold truth."""
+        """The iterative bias agrees with a scipy.minimize best fit to 1% of σ, for a
+        beta_dust shift of 0.15."""
         from scipy.optimize import minimize
 
         from augr.covariance import bandpower_covariance_blocks
@@ -1073,7 +1026,6 @@ class TestParameterBiasIterative:
             dd, max_iter=50, tol=1e-8, return_diagnostics=True)
         assert diag["converged"]
 
-        # Brute-force MAP via scipy.minimize.
         cov_blocks = np.asarray(bandpower_covariance_blocks(
             signal_model, instrument, p_fid))
         cov_inv_blocks = np.linalg.inv(cov_blocks)
@@ -1104,7 +1056,7 @@ class TestParameterBiasIterative:
         for name in free_names:
             sigma_n = fisher_no_prior.sigma(name)
             diff = abs(biases_iter[name] - delta_scipy[name])
-            # 1% of σ tolerates Nelder-Mead convergence noise.
+            # 1% of σ allows for Nelder-Mead convergence noise.
             assert diff < 0.01 * sigma_n, (
                 f"iterative vs scipy mismatch on {name}: "
                 f"iter={biases_iter[name]:.4e}, "
@@ -1114,8 +1066,7 @@ class TestParameterBiasIterative:
 
     def test_diagnostics_dict_shape(self, fisher_priors, signal_model):
         from augr.signal import flatten_params
-        # Use a small in-manifold shift so the iteration is well-behaved
-        # and we exercise the success path of the diagnostics output.
+        # A small shift in r, so the iteration converges.
         fid_shifted = {**FIDUCIAL, "r": 1e-5}
         p_fid = flatten_params(FIDUCIAL, signal_model.parameter_names)
         p_shifted = flatten_params(fid_shifted,
@@ -1141,15 +1092,15 @@ class TestParameterBiasIterative:
                 dd, max_iter=1, tol=0.0, return_diagnostics=True)
         assert diag["converged"] is False
         assert diag["n_iter"] == 1
-        # Biases should still be the latest iterate (the linear step).
+        # The latest iterate is still returned.
         for name in biases:
             assert np.isfinite(biases[name])
 
     def test_bias_from_truth_iterative_matches_direct_dd(self,
                                                           fisher_no_prior,
                                                           instrument):
-        """The truth-model wrapper produces the same iterate as feeding
-        the manually-built ΔD to parameter_bias_iterative."""
+        """bias_from_truth_model_iterative equals parameter_bias_iterative on the ΔD built by
+        hand, bitwise."""
         from augr.foregrounds import MomentExpansionModel
         from augr.signal import flatten_params
         sm_truth = SignalModel(
@@ -1160,7 +1111,6 @@ class TestParameterBiasIterative:
         via_wrapper = fisher_no_prior.bias_from_truth_model_iterative(
             sm_truth, fid_truth, max_iter=30, tol=1e-8)
 
-        # Build ΔD by hand and call the primitive directly.
         truth_params = flatten_params(fid_truth,
                                        sm_truth.parameter_names)
         d_truth = sm_truth.data_vector(truth_params)
@@ -1174,3 +1124,23 @@ class TestParameterBiasIterative:
             assert via_wrapper[name] == direct[name], \
                 f"mismatch on {name}: " \
                 f"wrapper={via_wrapper[name]}, direct={direct[name]}"
+
+
+def test_summary_mode_count_of_a_top_hat_window():
+    """A normalized top-hat window of a bin holds f_sky sum(2l+1) modes, if 2l+1 varies little.
+
+    Window 100-109 at f_sky = 0.5: 1050 modes. Measured 1049.2; gate 1%.
+    """
+    from augr.config import FIDUCIAL_BK15, cleaned_map_instrument
+    from augr.foregrounds import NullForegroundModel
+
+    ells = np.arange(2, 111)
+    window = ((ells >= 100) & (ells < 110))[None, :] / 10.0
+    inst = cleaned_map_instrument(f_sky=0.5)
+    sig = SignalModel(inst, NullForegroundModel(), CMBSpectra(), ell_min=2, ell_max=110,
+                      bandpower_window=window, bandpower_window_ells=ells)
+    ff = FisherForecast(sig, inst, dict(FIDUCIAL_BK15), fixed_params=["A_lens"],
+                        external_noise_bb=jnp.full((1, ells.size), 1e-6))
+    line = next(x for x in ff.summary().splitlines() if "Knox modes/bin" in x)
+    n_modes = float(line.split("min=")[1].split(",")[0])
+    np.testing.assert_allclose(n_modes, 1050.0, rtol=1e-2)

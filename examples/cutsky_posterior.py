@@ -1,24 +1,18 @@
-"""cutsky_hl_headline.py — honest non-Gaussian σ(r) for the cut-sky map-based forecast.
+"""cutsky_posterior.py - non-Gaussian sigma(r) from a cut-sky Monte-Carlo ensemble.
 
-The Bayesian companion to ``scripts/cutsky_headline.py``: take the *same* cut-sky
-masked-Wiener Monte-Carlo ensemble (one spin-2 Q/U clean + three masked-Wiener solves
-per sim) and, instead of reading σ(r) off a Gaussian-Fisher on the MC covariance, feed
-the ensemble into augr's inference layer to get the **Hamimeche-Lewis posterior σ(r)** —
-retiring the documented Knox/Gaussian few-to-ten-percent optimism at the reionization
-bump (``reference_knox_gaussian_likelihood_bias``).
+Cleans a masked sky, estimates masked-Wiener bandpowers for an ensemble of sims, and passes
+them to :func:`augr.likelihood.hl_forecast_from_cutsky_mc`. Prints sigma(r) from the Gaussian
+Fisher matrix, NUTS on the Gaussian likelihood (should match Fisher), NUTS on the
+Hamimeche-Lewis likelihood and its profile likelihood, plus the
+:func:`augr.likelihood.bandpower_ks` verdict on which likelihood describes the ensemble.
+``examples/cutsky_covariance.py`` is the Fisher-only version on the same instrument.
 
-It reports σ(r) four ways — Gaussian-Fisher (the existing Knox baseline), Gaussian-NUTS
-(the parity check), HL-NUTS (the headline), HL-profile (the sampling-free cross-check) —
-plus the :func:`augr.likelihood.bandpower_ks` calibration verdict on the realized
-cleaned-bandpower ensemble, which *decides* whether the analytic HL is adequate or the
-ensemble-calibrated form is needed.
-
-The MC ensemble is the cost driver; it needs the ``[compsep]`` extra (ducc0; pysm3 for
-``--fg-model``) and the ``[sampling]`` extra (blackjax + optax) for the NUTS / MLE /
-profile paths. Use ``--workers`` once the cleaner is picklable, else run serial.
+``--nsims-cov`` must exceed the number of ell bins + 2. ``--workers`` spreads the sims over
+processes. Needs the ``compsep``, ``masking`` and ``sampling`` extras.
 
 Usage:
-    pixi run python scripts/cutsky_hl_headline.py --nside 64 --f-sky 0.6 --nsims-cov 80 --fg-model d1s1
+    pixi run python examples/cutsky_posterior.py --nside 64 --nsims-cov 80 --fg-model d1s1
+    pixi run python examples/cutsky_posterior.py --workers 4 --mc-calibrated
 """
 
 from __future__ import annotations
@@ -40,8 +34,7 @@ from augr.pipeline import (
     cutsky_mc_bandpowers,
 )
 
-# Same illustrative wide-band configuration as scripts/cutsky_headline.py so the two
-# headlines are directly comparable (LiteBIRD-PTEP-ish; not a study design).
+# Same illustrative configuration as examples/cutsky_covariance.py.
 FREQS = (30.0, 44.0, 95.0, 150.0, 280.0)
 BEAMS = (72.0, 52.0, 28.0, 20.0, 12.0)  # arcmin
 W_INV = (2.0e-4, 1.2e-4, 5.0e-5, 5.0e-5, 1.5e-4)  # uK^2 sr per band
@@ -104,10 +97,10 @@ def main() -> None:
         base_seed_mc=args.seed,
         mc_workers=args.workers,
     )
-    # f_sky is the realized <mask> (matches pipeline.run_forecast's CUTSKY_MC branch).
+    # f_sky is the realized mean of the mask, as in pipeline.run_forecast.
     cfg = replace(cfg, f_sky=fsky_real)
 
-    # One representative clean for the residual template + the MC ensemble.
+    # One clean for the residual template, then the MC ensemble.
     cleaned = clean_sky(cfg)
     mc, template_ells, template_cl = cutsky_mc_bandpowers(cleaned, cfg)
 
@@ -131,7 +124,7 @@ def main() -> None:
 
     print("=" * 70)
     print(
-        f"  cut-sky HL σ(r) headline   fg={args.fg_model}  nside={args.nside}  "
+        f"  cut-sky HL σ(r)   fg={args.fg_model}  nside={args.nside}  "
         f"lmax={args.lmax}  f_sky={fsky_real:.3f}  nsims={args.nsims_cov}"
     )
     print("=" * 70)
@@ -141,7 +134,7 @@ def main() -> None:
         f"   x{res.sigma_r_gauss_nuts / res.sigma_r_gauss_fisher:5.3f} vs Fisher"
     )
     print(
-        f"  {'HL-NUTS        (headline)':<34}{res.sigma_r_hl_nuts:>12.3e}"
+        f"  {'HL-NUTS':<34}{res.sigma_r_hl_nuts:>12.3e}"
         f"   x{res.hl_widening:5.3f} vs Fisher"
     )
     if not args.no_profile:

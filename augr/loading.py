@@ -1,41 +1,21 @@
-"""
-loading.py — Galactic-foreground optical loading for the photon-noise NET.
+"""loading.py — Galactic-foreground optical loading for the photon-noise NET.
 
-The ``telescope.photon_noise_net`` / ``photon_noise_net_jax`` photon-noise
-model forms the sky-side occupation as CMB + telescope graybody only. Diffuse
-Galactic emission (thermal dust + synchrotron) is an additional sky-side
-loading term that this module supplies as an ``extra_loading`` callable.
+Supplies diffuse Galactic emission as an ``extra_loading`` callable for
+``telescope.photon_noise_net`` / ``photon_noise_net_jax``, which otherwise
+load the detectors with the CMB and telescope only.
 
-Physics
--------
-The ``extra_loading`` hook must return a photon **occupation number** in the
-same convention as ``n_cmb = 1/(exp(hν/kT_CMB) − 1)``. From the blackbody
-identity ``B_ν(T) = 2hν³/c² · n_BE`` (see ``units.occupation_from_intensity``),
-a sky component of total specific intensity ``I_ν`` contributes occupation
-``n(ν) = I_ν · c²/(2hν³)``. Substituting the standard component intensities
-collapses the conversion to closed forms that reuse only the SED parameters
-plus one absolute normalization each:
+The callable returns a photon occupation number, n(ν) = I_ν c²/(2hν³) (see
+``units.occupation_from_intensity``), in the same convention as
+n_cmb = 1/(exp(hν/kT_CMB) − 1):
 
-- **Dust** — Planck GNILC modified blackbody
-  ``I_ν = τ_353 · (ν/ν_ref)^β_d · B_ν(T_d)`` gives
-  ``n_dust(ν) = τ_353 · (ν/ν_ref)^β_d / (exp(hν/kT_d) − 1)``.
-- **Synchrotron** — power-law Rayleigh-Jeans brightness
-  ``T_s(ν) = T_ref · (ν/ν_ref)^β_s`` gives
-  ``n_sync(ν) = (k·T_ref/(h·ν)) · (ν/ν_ref)^β_s``.
+- Dust, modified blackbody I_ν = τ_353 (ν/ν_ref)^β_d B_ν(T_d):
+  ``n_dust(ν) = τ_353 · (ν/ν_ref)^β_d / (exp(hν/kT_d) − 1)``
+- Synchrotron, RJ brightness T_s(ν) = T_ref (ν/ν_ref)^β_s:
+  ``n_sync(ν) = (k·T_ref/(h·ν)) · (ν/ν_ref)^β_s``
 
-Both are pure ``jnp`` functions of the band-integration frequency grid with
-constant sky parameters, so a single callable is jnp-traceable through
-``photon_noise_net_jax`` for the autodiff design forward.
-
-Normalization
--------------
-The absolute brightnesses are **total-intensity (Stokes-I)** quantities,
-distinct from (and ~10–20× larger than) the *polarized* ``A_dust`` / ``A_sync``
-amplitudes that set the C_ℓ foreground model. Their calibrated region-mean
-values live in ``config.GALACTIC_LOADING`` (sourced from the Planck GNILC dust
-model and Planck Commander synchrotron products over the science mask; see
-``scripts/calibrate_galactic_loading.py``). This module carries only the
-functional form — no data, no map I/O.
+Normalizations are total-intensity (Stokes I), ~10-20× larger than the
+polarized ``A_dust`` / ``A_sync`` of the C_ℓ foreground model. Calibrated
+values are in ``config.GALACTIC_LOADING``.
 """
 
 from __future__ import annotations
@@ -85,15 +65,10 @@ def sync_loading_occupation(
 
     n_sync(ν) = (k·T_ref / (h·ν)) · (ν/ν_ref)^β_s
 
-    ``T_ref_K`` is the Rayleigh-Jeans brightness temperature at
-    ``nu_ref_ghz``; ``β_s`` is the RJ power-law index (≈ −3.1). In-band this
-    term is negligible relative to dust and the CMB, but it is included for a
-    complete, symmetric Galactic-loading model.
-
     Args:
         nu_hz:      Frequency grid [Hz].
         T_ref_K:    Synchrotron RJ brightness temperature at ``nu_ref_ghz`` [K].
-        beta_s:     Synchrotron RJ spectral index.
+        beta_s:     Synchrotron RJ spectral index (≈ −3.1).
         nu_ref_ghz: Reference frequency [GHz].
 
     Returns:
@@ -118,10 +93,8 @@ def make_galactic_extra_loading(
 ) -> Callable[[jnp.ndarray], jnp.ndarray]:
     """Build an ``extra_loading`` callable for Galactic dust + synchrotron.
 
-    Returns ``n_extra(nu_hz) -> n_dust + n_sync`` suitable for
-    ``BandSpec.extra_loading``. The callable is a pure ``jnp`` function of the
-    band grid (constant sky parameters), so it is jnp-traceable through
-    ``photon_noise_net_jax`` and safe to share across every band of a design.
+    The returned ``n_extra(nu_hz) -> n_dust + n_sync`` is jnp-traceable and
+    can be shared by every band of a design.
 
     Args:
         tau_353:         Dust optical depth at ``dust_nu_ref_ghz``.

@@ -1,12 +1,8 @@
-"""Gate for augr.cmilc: constrained-moment ILC algebra + moment SEDs + the headline
-spatial-β_dust residual reduction vs blind NILC.
+"""Tests of augr.cmilc: the constrained solve ``Aᵀw = e``, the moment SED columns (against
+``augr.units``), active-channel degradation, and the foreground residual against blind NILC.
 
-The constrained solve, the ``Aᵀw = e`` deprojection, the moment SED columns (vs the
-in-repo ``augr.units`` ground truth), and the active-channel degradation are exercised
-with cheap linear algebra / small synthetic skies in the per-PR gate. The realistic d10
-(spatially-varying β_dust) reduction and the grad-vs-FD differentiability check carry
-``slow`` (PySM download / grad-through-SHT; out of the parallel gate). Map-based tests
-need ducc0 (the [compsep] extra) — which the import chain also requires.
+Tests on PySM skies (network download) and gradients through the SHT are ``slow``. The
+module needs ducc0 (the [compsep] extra).
 """
 
 from __future__ import annotations
@@ -34,15 +30,14 @@ from augr.nilc import _ilc_weights_from_cov, nilc_clean
 from augr.nilc_forecast import nilc_spectra
 from augr.spectra import CMBSpectra
 
-# Wide space-mission-like 8-band config: cMILC08 (6 constraints) keeps >=2 DoF for the
-# variance minimization at every band (need n_band > n_constraints to clean at all).
+# Wide 8-band config: cMILC08 (6 constraints) keeps 2 DoF for the variance minimization.
 FREQS = (30.0, 45.0, 95.0, 150.0, 220.0, 280.0, 353.0, 402.0)
 BEAMS = (72.0, 52.0, 28.0, 20.0, 14.0, 12.0, 10.0, 9.0)
 W_INV = jnp.array([2.0e-4, 1.2e-4, 5.0e-5, 5.0e-5, 8.0e-5, 1.5e-4, 4.0e-4, 6.0e-4])
 
 
 def _sim(nside: int, lmax: int, *, seed: int = 1, r_in: float = 0.0, fg_model=None):
-    """Beamed sky + total/noise map sets, same recipe as test_gnilc."""
+    """Beamed sky + total and noise map sets ``(n_band, 2, npix)``."""
     sky = generate_band_sky(
         FREQS,
         BEAMS,
@@ -92,12 +87,8 @@ def test_moment_sed_vectors_bandpass_length_mismatch_raises():
 
 
 def test_moment_sed_vectors_grad_through_bandpass_centers():
-    """jax.grad flows through the color-corrected mixing matrix w.r.t. band centers.
-
-    The differentiable color-correction *primitive* (decision 3): grad of the cMILC
-    SED columns w.r.t. band center/width. End-to-end map-based compsep optimization is
-    a separate, forward-only frontier (see bandpass.py scope note).
-    """
+    """The gradient of the color-corrected mixing matrix with respect to the band centers is
+    finite and non-zero."""
 
     def total_A(centers):
         bps = [Bandpass.smooth_tophat(c, 0.25) for c in centers]
@@ -119,7 +110,7 @@ def _band_mean(cl: np.ndarray, lo: int, hi: int) -> float:
 
 
 def test_cilc_reduces_to_ilc() -> None:
-    """A = ones, e = [1] recovers the blind NILC weights to machine precision."""
+    """A = ones, e = [1] recovers the blind NILC weights to 1e-12."""
     rng = np.random.default_rng(0)
     n = 6
     a = rng.normal(size=(n, n))
@@ -130,7 +121,7 @@ def test_cilc_reduces_to_ilc() -> None:
 
 
 def test_cilc_constraint_holds() -> None:
-    """The constrained weights satisfy Aᵀw = e exactly for an arbitrary A."""
+    """The constrained weights satisfy Aᵀw = e to 1e-12 for an arbitrary A."""
     rng = np.random.default_rng(1)
     n, k = 7, 4
     a = rng.normal(size=(n, n))
@@ -155,8 +146,8 @@ def test_cilc_constraint_holds_batched() -> None:
 
 
 def test_cilc_prewhitened_solve_matches_direct() -> None:
-    """cmb-augr #50: the whitened constrained solve equals the direct
-    ``C⁻¹A(AᵀC⁻¹A)⁻¹e`` at a diagonal spread (1e8) fp64 still handles unwhitened."""
+    """The whitened constrained solve equals the direct ``C⁻¹A(AᵀC⁻¹A)⁻¹e`` at a diagonal
+    spread (1e8) fp64 still handles unwhitened."""
     rng = np.random.default_rng(3)
     n, k = 7, 4
     a = rng.normal(size=(n, n))
@@ -174,7 +165,7 @@ def test_cilc_prewhitened_solve_matches_direct() -> None:
 
 
 def test_moment_sed_vectors_match_units() -> None:
-    """Each column equals the in-repo units.py SED (× log-derivative); CMB col is ones."""
+    """Each column equals the ``augr.units`` SED (× log-derivative); the CMB column is ones."""
     A = moment_sed_vectors(FREQS, moments=CMILC08_MOMENTS)
     nu = jnp.asarray(FREQS)
     bd, td, bs = 1.6, 19.6, -3.1  # FIDUCIAL_BK15 pivots
@@ -231,16 +222,12 @@ def test_active_channel_degradation() -> None:
     np.testing.assert_allclose(np.asarray(weights[1][3:]), 0.0, atol=0)  # inactive -> exactly 0
 
 
-# --- end-to-end on maps (network-free smoke; in the per-PR gate) ------------
+# --- end-to-end on maps (no network) ----------------------------------------
 
 
 def test_cmilc_cmb_transfer_unity() -> None:
-    """cMILC preserves the CMB exactly (the Aᵀw=e CMB constraint): transfer -> 1.
-
-    Network-free (fg_model=None) end-to-end smoke kept in the gate — exercises the full
-    needlet / common-resolution / constrained-weight / recompose wiring and the
-    NILCResult-consumer contract (nilc_spectra).
-    """
+    """The CMB constraint gives unit transfer (2e-3 over 20 <= ℓ <= 50) through the full
+    cleaner and ``nilc_spectra``, on a foreground-free sky."""
     nside, lmax = 32, 64
     sky, total, _ = _sim(nside, lmax, fg_model=None)
     res, info = cmilc_clean(total, BEAMS, FREQS, lmax=lmax, nside=nside, return_diagnostics=True)
@@ -253,20 +240,16 @@ def test_cmilc_cmb_transfer_unity() -> None:
     np.testing.assert_allclose(transfer, 1.0, rtol=2e-3)
 
 
-# The localized arm's jit compile alone runs 150-180+ s on the 2-core CI runner.
+# The localized arm is slow for its compile time.
 @pytest.mark.parametrize(
     "localization_fwhm_arcmin", [None, pytest.param(600.0, marks=pytest.mark.slow)]
 )
 def test_cmilc_under_jit_matches_eager(localization_fwhm_arcmin) -> None:
-    """cMILC runs inside a trace (the cut-sky MC's per-sim ``lax.map``) and matches eager.
+    """cMILC under ``jit`` matches eager to 1e-13 absolute on maps of order 1.
 
-    Under a trace the common beam ``min(beams)`` is staged, but the active-channel
-    mask -- and with it each band's retained constraint count, a shape -- depends
-    only on the concrete beams, so it must still be built eagerly. A high
-    ``beam_band_limit`` makes some channels drop out of the upper bands, so the
-    mask is exercised rather than all-active. Measured max |jit - eager| 2.6e-15
-    (global) / 3.2e-15 (localized) on maps of order 1; eager output is unchanged
-    bit-for-bit by the fix.
+    Each band's retained constraint count is a shape, so the active-channel mask must be
+    built from the concrete beams even under a trace. The high ``beam_band_limit`` drops
+    some channels from the upper bands. Measured 2.6e-15 (global), 3.2e-15 (localized).
     """
     nside, lmax = 32, 64
     _, total, _ = _sim(nside, lmax)
@@ -282,16 +265,14 @@ def test_cmilc_under_jit_matches_eager(localization_fwhm_arcmin) -> None:
     )
 
 
-# --- headline science: cMILC nulls the dust moment NILC leaves --------------
-# Builds a realistic PySM d10 sky (spatially-varying β_dust, T_dust) over the network on a
-# cold cache, so it carries `slow` (out of the parallel per-PR gate).
+# --- foreground residual on PySM d10 (spatially varying β_dust, T_dust) ------
+# Slow: PySM downloads its templates on a cold cache.
 
 
 @pytest.mark.slow
 def test_cmilc_reduces_fg_residual_vs_nilc() -> None:
-    """On a spatially-varying-β_dust sky (d10), cMILC08's moment deprojection cuts the
-    FG residual that blind NILC leaves by a large factor (≈20x at the recombination bump;
-    measured 0.03-0.17 of NILC across ℓ). Loose bar: a >2x reduction in ℓ=30-100."""
+    """On d10s5, cMILC08 leaves less than half of the NILC foreground residual over
+    30 <= ℓ < 100 (measured 0.03-0.17 of it across ℓ)."""
     pytest.importorskip("pysm3")
     nside, lmax = 64, 128
     sky, total, _ = _sim(nside, lmax, fg_model="d10s5", seed=1)
@@ -309,11 +290,9 @@ def test_cmilc_reduces_fg_residual_vs_nilc() -> None:
 
 @pytest.mark.slow
 def test_cmilc_bandpass_matched_beats_mismatched() -> None:
-    """On a bandpass-integrated dust sky, color-corrected cMILC SEDs leave a smaller FG
-    residual than band-center (mismatched) SEDs — the sky↔SED consistency backstop for the
-    Stage-2 PySM kernel cross-check. cMILC nulls the SED it is given; if the columns are the
-    color-corrected ones the bandpass sky actually presents, the deprojection is exact and
-    the residual is below the band-center mismatch."""
+    """On a bandpass-integrated dust sky, color-corrected cMILC SEDs leave a smaller
+    foreground residual than band-center SEDs, so the sky and the SED columns use
+    consistent bandpass integrals."""
     pytest.importorskip("pysm3")
     nside, lmax = 64, 128
     bps = [Bandpass.tophat(f, 0.4) for f in FREQS]
@@ -346,13 +325,13 @@ def test_cmilc_bandpass_matched_beats_mismatched() -> None:
     assert matched_band < mismatch_band, (matched_band, mismatch_band)
 
 
-# --- differentiability (gates the per-band eigh/solve degeneracy risk) ------
+# --- differentiability ------------------------------------------------------
 
 
 @pytest.mark.slow
 def test_cmilc_differentiable_in_noise() -> None:
-    """The cleaned-map BB power is differentiable in the per-band noise scale (the weights
-    depend on the data covariance); grad matches finite differences. Network-free."""
+    """The gradient of the cleaned BB power in the noise scale matches finite differences to
+    2e-2, including the dependence of the weights on the data covariance."""
     nside, lmax = 32, 64
     sky = generate_band_sky(
         FREQS,
@@ -382,8 +361,8 @@ def test_cmilc_differentiable_in_noise() -> None:
 
 
 def test_global_cilc_binary_cov_weight_equals_a_cilc_on_the_kept_pixels():
-    """cMILC with a binary covariance weight = an independent numpy constrained ILC over
-    the gathered kept pixels, w = C^-1 A (A^T C^-1 A)^-1 e."""
+    """A binary covariance weight reproduces an independent numpy constrained ILC over the
+    kept pixels, w = C^-1 A (A^T C^-1 A)^-1 e, to 1e-10."""
     rng = np.random.default_rng(5)
     n_j, n_band, npix = 2, 6, 3072
     plane = np.where(np.arange(npix) < npix // 3, 30.0, 1.0)

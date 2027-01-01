@@ -1,18 +1,13 @@
-"""
-instrument.py — Instrument specification and noise power spectra.
+"""instrument.py — Instrument specification and noise power spectra.
 
-Defines the instrument as frozen dataclasses (Channel, Instrument) with
-physically-named efficiency factors. Computes N_ℓ^BB from first principles:
+Frozen dataclasses (Channel, Instrument) and the noise spectrum
 
     N_ℓ = w⁻¹ / B_ℓ² × [1 + (ℓ_knee/ℓ)^α_knee]
 
-where the white noise level w⁻¹ is built up from NET per detector,
-detector count, mission duration, sky fraction, and scalar efficiency
-factors. The 1/f term is per-channel (different detectors/readout can
-have different knee frequencies).
-
-All noise functions are pure functions of their arguments (no hidden
-state), suitable for JIT compilation.
+where the white noise level w⁻¹ [μK² sr] follows from the NET per
+detector, detector count, mission duration, sky fraction, and efficiency
+factors. The 1/f term is per channel. Noise functions are pure and
+JIT-compatible.
 """
 
 from __future__ import annotations
@@ -27,7 +22,7 @@ from augr.bandpass import Bandpass
 # Constants
 # -----------------------------------------------------------------------
 
-SECONDS_PER_YEAR = 365.25 * 24.0 * 3600.0   # 31,557,600 s
+SECONDS_PER_YEAR = 365.25 * 24.0 * 3600.0
 ARCMIN_TO_RAD = jnp.pi / (180.0 * 60.0)
 
 
@@ -37,25 +32,17 @@ ARCMIN_TO_RAD = jnp.pi / (180.0 * 60.0)
 
 @dataclass(frozen=True)
 class ScalarEfficiency:
-    """Multiplicative efficiency factors that reduce effective integration time.
+    """Multiplicative factors in [0, 1] that reduce detector-seconds.
 
-    Each factor is in [0, 1]. Their product η_total enters as an effective
-    reduction in the number of detector-seconds of integration.
-
-    Field defaults match :data:`L2_EFFICIENCY` (η_total = 0.711); see the
-    module-level platform presets ``L2_EFFICIENCY`` / ``GROUND_EFFICIENCY``
-    / ``IDEALIZED_EFFICIENCY`` for the canonical platform-specific values.
+    Field defaults equal ``L2_EFFICIENCY`` (η_total = 0.599).
 
     Attributes:
         detector_yield:         Fraction of optically-coupled detectors that work.
-        observing_efficiency:   Science observing time / total mission time
-                                (accounts for calibration, slewing, SAA crossings, etc.)
-        data_cut_fraction:      Fraction of timestream data passing quality cuts
-                                (glitch flagging, weather cuts for ground, etc.)
-        cosmic_ray_deadtime:    1 - fractional deadtime from cosmic ray glitch
-                                recovery. Primarily relevant at L2 (~2-5% loss).
+        observing_efficiency:   Science observing time / total mission time.
+        data_cut_fraction:      Fraction of timestream data passing quality cuts.
+        cosmic_ray_deadtime:    Live fraction, 1 - deadtime, from cosmic ray
+                                glitch recovery (~0.95-0.98 at L2).
         polarization_efficiency: HWP or polarization modulator efficiency.
-                                < 1 if modulator doesn't perfectly separate Q/U.
     """
     detector_yield: float = 0.85
     observing_efficiency: float = 0.85
@@ -76,22 +63,18 @@ class ScalarEfficiency:
 # -----------------------------------------------------------------------
 # Platform-specific efficiency presets
 # -----------------------------------------------------------------------
-# Single source of truth for the standard platform efficiencies; imported
-# by config.py and telescope.py rather than redefined there.
 
-# L2 space mission baseline: high yield/uptime, modest cosmic-ray deadtime.
-# η_total = 0.711.
+# L2 space mission baseline. η_total = 0.599.
 L2_EFFICIENCY = ScalarEfficiency(
     detector_yield=0.85,
     observing_efficiency=0.85,
     data_cut_fraction=0.90,
-    cosmic_ray_deadtime=0.97,   # ~3% deadtime from GCR glitches at L2
+    cosmic_ray_deadtime=0.97,   # ~3% deadtime
     polarization_efficiency=0.95,
 )
 
-# Ground-based atmospheric experiments: low observing efficiency due to
-# weather and scan-strategy turnarounds; cosmic rays not a concern.
-# η_total = 0.137.
+# Ground-based: weather and scan turnarounds limit the observing efficiency.
+# η_total = 0.144.
 GROUND_EFFICIENCY = ScalarEfficiency(
     detector_yield=0.80,
     observing_efficiency=0.25,   # weather, turnarounds, calibration
@@ -100,14 +83,10 @@ GROUND_EFFICIENCY = ScalarEfficiency(
     polarization_efficiency=0.90,
 )
 
-# Idealized space mission ("idealized" telescope-design variants): PICO-like
-# observing efficiency assumption; everything else matches L2.
-# η_total = 0.762.
-# PICO's own accounting (arXiv:1902.10541 Table 3.2): the CBE per-band array NET
-# already folds in everything except 90% detector operability and 95% survey
-# efficiency, so those are the only two factors that turn its NETs into its
-# published map depths. Used by ``config.pico_like`` so the preset reproduces the
-# published depths; NOT a recommendation for a new design (see L2_EFFICIENCY).
+# PICO's own accounting (arXiv:1902.10541 Table 3.2): its array NETs include every
+# loss except 90% detector operability and 95% survey efficiency. Used by
+# ``config.pico_like`` to reproduce the published depths; optimistic for a new design.
+# η_total = 0.855.
 PICO_EFFICIENCY = ScalarEfficiency(
     detector_yield=0.90,
     observing_efficiency=0.95,
@@ -116,9 +95,10 @@ PICO_EFFICIENCY = ScalarEfficiency(
     polarization_efficiency=1.0,
 )
 
+# L2 baseline with PICO's observing efficiency. η_total = 0.670.
 IDEALIZED_EFFICIENCY = ScalarEfficiency(
     detector_yield=0.85,
-    observing_efficiency=0.95,   # PICO assumption
+    observing_efficiency=0.95,
     data_cut_fraction=0.90,
     cosmic_ray_deadtime=0.97,
     polarization_efficiency=0.95,
@@ -131,29 +111,22 @@ class Channel:
 
     Attributes:
         nu_ghz:            Band center frequency [GHz].
-        n_detectors:       Number of polarization-sensitive detectors.
-                           For a pair-differencing experiment this is
-                           the number of detector pairs × 2.
-        net_per_detector:  Noise equivalent temperature per detector [μK√s],
-                           in CMB thermodynamic units. This is the
-                           *single-detector* NET for *temperature* (not
-                           polarization). The √2 factor for polarization
-                           sensitivity is applied in the noise calculation.
+        n_detectors:       Number of polarization-sensitive detectors
+                           (2 × the number of pairs when pair-differencing).
+        net_per_detector:  Single-detector *temperature* NET [μK√s] in CMB
+                           thermodynamic units. ``white_noise_power`` applies
+                           the √2 for polarization.
         beam_fwhm_arcmin:  Beam full width at half maximum [arcmin].
-        knee_ell:          1/f noise knee multipole for this channel.
-                           Set to 0 for white noise only.
-        alpha_knee:        1/f noise spectral index in multipole space.
-                           N_ℓ ∝ (ℓ_knee/ℓ)^alpha_knee at ℓ < ℓ_knee.
+        knee_ell:          1/f knee multipole; 0 for white noise only.
+        alpha_knee:        1/f index: excess noise is (ℓ_knee/ℓ)^alpha_knee.
         efficiency:        Scalar efficiency factors for this channel.
-        fractional_bandwidth: Δν/ν for this band. 0.0 (default) means the
-                           band is treated monochromatically (the band-center
-                           limit) everywhere downstream; a positive value lets
-                           ``channel_bandpass`` build a top-hat for
-                           bandpass-integrated component separation. Does not
-                           affect the analytic Fisher path.
-        bandpass:          Explicit measured / asymmetric ``Bandpass`` profile.
-                           Overrides ``fractional_bandwidth`` when set; ``None``
-                           (default) falls back to the top-hat derivation.
+        fractional_bandwidth: Δν/ν. 0 (default) treats the band as
+                           monochromatic; a positive value makes
+                           ``channel_bandpass`` return a top-hat for
+                           component separation. Unused by the analytic
+                           Fisher path.
+        bandpass:          Explicit ``Bandpass`` profile; overrides
+                           ``fractional_bandwidth`` when set.
     """
     nu_ghz: float
     n_detectors: int
@@ -167,12 +140,10 @@ class Channel:
 
 
 def channel_bandpass(channel: Channel) -> Bandpass | None:
-    """Resolve the effective bandpass for a channel (single source of truth).
+    """Effective bandpass of a channel.
 
-    Returns the explicit ``channel.bandpass`` if set; otherwise a top-hat from
-    ``channel.fractional_bandwidth`` if that is positive; otherwise ``None``
-    (monochromatic — the band-center limit). Consumers treat ``None`` as the
-    legacy delta-function behavior.
+    The explicit ``channel.bandpass`` if set, else a top-hat if
+    ``channel.fractional_bandwidth`` > 0, else ``None`` (monochromatic).
     """
     if channel.bandpass is not None:
         return channel.bandpass
@@ -184,12 +155,10 @@ def channel_bandpass(channel: Channel) -> Bandpass | None:
 def bandpasses_from_instrument(
     instrument: Instrument,
 ) -> tuple[Bandpass | None, ...] | None:
-    """Per-channel bandpasses, or ``None`` if every channel is monochromatic.
+    """Tuple of ``channel_bandpass(ch)``, or ``None`` if all are monochromatic.
 
-    Returns ``tuple(channel_bandpass(ch) ...)``; collapses to ``None`` when all
-    channels are monochromatic so downstream consumers take the byte-identical
-    legacy path. Use this to build a cMILC cleaner whose color-corrected SEDs match
-    the bandpass-integrated sky from the same instrument.
+    Pass the result to a cMILC cleaner so its color-corrected SEDs match the
+    bandpass-integrated sky simulated for the same instrument.
     """
     bps = tuple(channel_bandpass(ch) for ch in instrument.channels)
     return None if all(b is None for b in bps) else bps
@@ -203,13 +172,10 @@ class Instrument:
         channels:               Tuple of Channel objects (immutable).
         mission_duration_years: Total mission lifetime [years].
         f_sky:                  Observed sky fraction (0 < f_sky ≤ 1).
-        requires_external_noise: If True, the Channel noise parameters are
-                                placeholders and FisherForecast MUST be
-                                supplied with external_noise_bb. Set by
-                                presets such as cleaned_map_instrument
-                                that represent a post-component-separation
-                                cleaned map whose noise comes from a
-                                sim-based pipeline rather than NET × √t_obs.
+        requires_external_noise: True when the Channel noise parameters are
+                                placeholders (e.g. ``cleaned_map_instrument``).
+                                ``FisherForecast`` then raises unless given
+                                ``external_noise_bb``.
     """
     channels: tuple[Channel, ...]
     mission_duration_years: float = 5.0
@@ -224,17 +190,13 @@ class Instrument:
 def white_noise_power(channel: Channel,
                       mission_years: float,
                       f_sky: float) -> float:
-    """White noise power w⁻¹ for a single channel in polarization (BB).
+    """White noise power w⁻¹ for a single channel in polarization [μK² sr].
 
     w⁻¹ = (NET_det × √2)² × 4π f_sky / (N_det × η_total × t_obs)
 
-    The √2 converts single-detector temperature NET to polarization NET
-    (each detector measures one linear polarization; you need both Q and U,
-    and each has √2 higher noise than temperature from the same detector).
-
-    Returns:
-        w_inv: White noise power [μK² sr]. This is the noise per steradian
-               in the map, before beam deconvolution.
+    The √2 converts temperature NET to polarization: each detector measures
+    one linear polarization, and both Q and U are needed. The observing time
+    is spread over ``f_sky``. The beam is not deconvolved.
     """
     t_obs = mission_years * SECONDS_PER_YEAR
     eta = channel.efficiency.total
@@ -248,11 +210,9 @@ def beam_bl(ells: jnp.ndarray, fwhm_arcmin: float, p: float = 1.0) -> jnp.ndarra
 
     B_ℓ = exp(-(x)^p),  x = ℓ(ℓ+1) σ_beam² / 2,  σ_beam = FWHM / √(8 ln 2)
 
-    The shape exponent ``p`` is a simple, optics-agnostic stand-in for the true
-    beam profile (the design study's optics are TBD). ``p = 1`` is the ordinary
-    Gaussian beam (byte-identical to the previous single-argument form); ``p < 1``
-    fattens the high-ℓ wings (slower roll-off), ``p > 1`` sharpens them. Both
-    ``fwhm_arcmin`` and ``p`` are differentiable knobs.
+    ``p = 1`` is a Gaussian beam; ``p < 1`` raises the high-ℓ wings and
+    ``p > 1`` sharpens the roll-off. Differentiable in ``fwhm_arcmin`` and
+    ``p``.
 
     Args:
         ells:          1-D array of multipole values.
@@ -264,9 +224,8 @@ def beam_bl(ells: jnp.ndarray, fwhm_arcmin: float, p: float = 1.0) -> jnp.ndarra
     """
     sigma_beam = fwhm_arcmin * ARCMIN_TO_RAD / jnp.sqrt(8.0 * jnp.log(2.0))
     x = ells * (ells + 1.0) * sigma_beam**2 / 2.0
-    # Double-`where` guard so ∂B_ℓ/∂p is finite at x = 0 (ℓ = 0): x^p has
-    # ∂/∂p = x^p·ln x → 0·(-∞) = NaN there, which would poison jax.grad even
-    # though the forward value (B_0 = 1) is well defined.
+    # Double `where`: ∂(x^p)/∂p = x^p ln x is NaN at x = 0 (ℓ = 0) and would
+    # poison jax.grad although B_0 = 1 is well defined.
     x_safe = jnp.where(x > 0.0, x, 1.0)
     return jnp.exp(-jnp.where(x > 0.0, x_safe**p, 0.0))
 
@@ -274,32 +233,20 @@ def beam_bl(ells: jnp.ndarray, fwhm_arcmin: float, p: float = 1.0) -> jnp.ndarra
 def deconvolve_noise_bb(noise_convolved: jnp.ndarray,
                         ells: jnp.ndarray,
                         beam_fwhm_arcmin: float) -> jnp.ndarray:
-    """Deconvolve a Gaussian beam from a noise auto-spectrum.
+    """Deconvolve a Gaussian beam from a noise auto-spectrum: N_ℓ / B_ℓ².
 
-    Use this when you have a noise power spectrum N_ℓ measured from a
-    beam-smoothed map (e.g. an anafast auto-spectrum of a simulated noise
-    realization before beam deconvolution), and need the beam-free N_ℓ
-    for augr's FisherForecast(external_noise_bb=...) or
-    bandpower_covariance_blocks_from_noise(noise_nls=...), which both
-    assume beam-deconvolved input.
+    ``FisherForecast(external_noise_bb=...)`` and
+    ``bandpower_covariance_blocks_from_noise`` require beam-deconvolved
+    noise. Use this on spectra of beam-smoothed maps; NILC / GNILC outputs
+    are usually deconvolved already.
 
-        N_ℓ^{deconv} = N_ℓ^{convolved} / B_ℓ²
-
-    NILC / GNILC / compsep pipelines typically return already-deconvolved
-    spectra; use this helper only when you are sure the input is still
-    beam-convolved.
-
-    **Numerical range caveat**: B_ℓ² falls off like exp(-ℓ²σ_beam²), so
-    it drops below float64 precision (~1e-300) at ℓ ~ 20/σ_beam ~
-    (20·√(8 ln 2) · 10800/π) / FWHM_arcmin ~ 180 / (FWHM/5'). For a 30'
-    beam the safe range is roughly ℓ ≲ 900; for a 70' LFT beam it is
-    roughly ℓ ≲ 400.  Division above those ranges silently produces
-    astronomical or infinite values.  Restrict the input to a sane ℓ
-    range before calling, or clip the output.
+    1/B_ℓ² = exp(ℓ(ℓ+1) σ_beam²) reaches ~1e5 at ℓ σ_beam ≈ 3.4 (ℓ ≈ 900 for
+    a 30' beam) and overflows float64 at ℓ σ_beam ≈ 27, so restrict the ℓ
+    range before calling.
 
     Args:
-        noise_convolved: Beam-convolved noise spectrum on the given ell
-                         grid, shape (n_ells,) or (n_chan, n_ells).
+        noise_convolved: Beam-convolved noise spectrum, shape (n_ells,) or
+                         (n_chan, n_ells).
         ells:            Multipoles, shape (n_ells,).
         beam_fwhm_arcmin: Beam FWHM [arcmin].
 
@@ -314,25 +261,19 @@ def noise_nl(channel: Channel,
              ells: jnp.ndarray,
              mission_years: float,
              f_sky: float) -> jnp.ndarray:
-    """Noise power spectrum N_ℓ^BB for a single channel.
+    """Beam-deconvolved noise spectrum N_ℓ^BB for a single channel [μK²].
 
     N_ℓ = w⁻¹ / B_ℓ² × [1 + (ℓ_knee/ℓ)^α_knee]
 
-    The 1/f term raises noise at low ℓ. Set channel.knee_ell = 0
-    to get pure white noise.
-
     Args:
-        channel:       Channel specification.
+        channel:       Channel specification; ``knee_ell = 0`` gives white noise.
         ells:          1-D array of multipoles (should be > 0).
         mission_years: Mission duration [years].
         f_sky:         Observed sky fraction.
-
-    Returns:
-        N_ℓ array in [μK²] (dimensionless C_ℓ units).
     """
     w_inv = white_noise_power(channel, mission_years, f_sky)
     bl = beam_bl(ells, channel.beam_fwhm_arcmin)
-    # 1/f noise: use jnp.where to avoid 0/0 when ℓ_knee=0 or ℓ=0
+    # Guards against 0/0 at ℓ_knee = 0 or ℓ = 0.
     one_over_f = jnp.where(
         (channel.knee_ell > 0) & (ells > 0),
         (channel.knee_ell / jnp.maximum(ells, 1.0)) ** channel.alpha_knee,
@@ -345,14 +286,7 @@ def noise_nl_temperature(channel: Channel,
                          ells: jnp.ndarray,
                          mission_years: float,
                          f_sky: float) -> jnp.ndarray:
-    """Noise power spectrum N_ℓ^TT for a single channel (temperature).
-
-    Same as noise_nl() but without the √2 polarization factor:
-    w⁻¹_T = w⁻¹_pol / 2.
-
-    Returns:
-        N_ℓ^TT array in [μK²].
-    """
+    """Noise spectrum N_ℓ^TT [μK²]: ``noise_nl`` without the √2, i.e. N_ℓ^BB / 2."""
     return noise_nl(channel, ells, mission_years, f_sky) / 2.0
 
 
@@ -367,11 +301,7 @@ def white_noise_power_continuous(
     mission_years: float,
     f_sky: float,
 ) -> jnp.ndarray:
-    """White noise power from raw JAX scalars (no Channel object).
-
-    Same formula as white_noise_power(), but accepts raw values so that
-    JAX can trace through the computation for gradient-based optimization.
-    """
+    """``white_noise_power`` [μK² sr] from raw scalars, all of them traceable."""
     t_obs = mission_years * SECONDS_PER_YEAR
     net_pol_sq = (net_per_detector * jnp.sqrt(2.0)) ** 2
     omega_survey = 4.0 * jnp.pi * f_sky
@@ -389,11 +319,7 @@ def noise_nl_continuous(
     knee_ell: jnp.ndarray = 0.0,
     alpha_knee: jnp.ndarray = 1.0,
 ) -> jnp.ndarray:
-    """Noise N_ℓ^BB from raw JAX scalars (no Channel object).
-
-    Same formula as noise_nl(), but accepts raw values for differentiable
-    optimization. All scalar arguments can be JAX-traced.
-    """
+    """``noise_nl`` [μK²] from raw scalars, all of them traceable."""
     w_inv = white_noise_power_continuous(
         net_per_detector, n_detectors, eta_total, mission_years, f_sky)
     bl = beam_bl(ells, beam_fwhm_arcmin)
@@ -408,9 +334,7 @@ def noise_nl_continuous(
 def combined_noise_nl(instrument: Instrument,
                       ells: jnp.ndarray,
                       spectrum: str = "BB") -> jnp.ndarray:
-    """Inverse-variance combined noise across all channels.
-
-    1/N_ℓ^{combined} = Σ_i 1/N_ℓ^i
+    """Inverse-variance combined noise, 1/N_ℓ = Σ_i 1/N_ℓ^i.
 
     Args:
         instrument: Instrument specification.
@@ -431,18 +355,13 @@ def combined_noise_nl(instrument: Instrument,
 
 def noise_nl_matrix(instrument: Instrument,
                     ells: jnp.ndarray) -> jnp.ndarray:
-    """Full noise matrix N_ℓ^{ij} across all channels.
+    """Noise matrix N_ℓ^{ij}, shape (n_channels, n_channels, n_ells) [μK²].
 
-    Cross-channel noise is zero (diagonal): independent detectors
-    at different frequencies have uncorrelated noise.
+    Diagonal in channel: noise is uncorrelated between channels.
 
     Args:
         instrument: Full instrument specification.
         ells:       1-D array of multipoles.
-
-    Returns:
-        Array of shape (n_channels, n_channels, n_ells).
-        Only diagonal entries (i == j) are nonzero.
     """
     n_chan = len(instrument.channels)
     n_ell = len(ells)

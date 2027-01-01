@@ -1,13 +1,10 @@
-"""Gate for augr.eig: Gaussian EIG objectives + the cost-constrained design objective.
+"""Tests for augr.eig: Gaussian EIG objectives and the cost-constrained design objective.
 
-The fast tests are pure linear algebra on a synthetic covariance + a real
-``OptimizationContext`` (no map forward): the r-marginal EIG ``≡ -log sigma(r)``
-equivalence (the framing gate), the D-optimal ``0.5 logdet F_post`` closed form,
-analytic differentiability, and the cost portion. The slow test runs the full
-cut-sky MC forward and checks the end-to-end design gradient is finite + that the
-r-marginal-EIG and sigma(r) objectives have the same descent direction.
+The fast tests use a synthetic covariance, or a small cut-sky ensemble that needs no
+PySM download. The slow tests run the cut-sky Monte-Carlo forward end to end, some of
+them with PySM foregrounds.
 
-Map work needs jht (the [masking] extra) and ducc0 (the SHTs).
+Needs jht (the [masking] extra) and ducc0.
 """
 
 from __future__ import annotations
@@ -67,14 +64,14 @@ MISSION_YEARS = 4.0
 RTOL_DEPTH = 1e-12  # measured 4.2e-14 (depth_f_sky=1 vs eta rescale, delens + bias on)
 
 
-def _opt_ctx(ell_max=24, delta_ell=8, ell_per_bin_below=2):
+def _opt_ctx(ell_max=24, delta_ell=8, ell_per_bin_below=2, priors=None):
     """Lightweight cleaned-map OptimizationContext (no map forward)."""
     return make_optimization_context(
         cleaned_map_instrument(f_sky=0.6),
         NullForegroundModel(),
         CMBSpectra(),
         {"r": 0.0, "A_lens": 1.0},
-        priors={},
+        priors=priors or {},
         fixed_params=[],
         ell_min=2,
         ell_max=ell_max,
@@ -89,11 +86,11 @@ def _synthetic_cov(n, seed=0):
     return jnp.asarray(a @ a.T + n * np.eye(n))  # SPD, well-conditioned
 
 
-# --- fast: r-marginal EIG is the sigma(r) framing -----------------------------
+# --- r-marginal EIG and sigma(r) ----------------------------------------------
 
 
 def test_marginal_eig_r_equals_minus_log_sigma_r():
-    """The framing gate: r-marginal EIG == log(sigma_prior) - log(sigma_r_from_external_cov)."""
+    """r-marginal EIG == log(sigma_prior) - log(sigma_r_from_external_cov), rtol 1e-12."""
     ctx = _opt_ctx()
     cov = _synthetic_cov(ctx.J.shape[0])
     sigma_prior = 0.1
@@ -103,7 +100,7 @@ def test_marginal_eig_r_equals_minus_log_sigma_r():
 
 
 def test_marginal_eig_r_monotone_in_information():
-    """Quartering the covariance halves sigma(r) -> EIG rises by exactly log 2."""
+    """Quartering the covariance halves sigma(r), so the EIG rises by exactly log 2."""
     ctx = _opt_ctx()
     cov = _synthetic_cov(ctx.J.shape[0])
     e_full = float(marginal_eig_r_from_external_cov(cov, ctx, sigma_prior_r=0.1))
@@ -113,18 +110,18 @@ def test_marginal_eig_r_monotone_in_information():
 
 
 def test_marginal_eig_r_grad_is_minus_half_in_scale():
-    """d/ds [EIG_r(s*cov)] = -1/2 at s=1 (sigma_r ~ sqrt(s)); a noise-free grad check."""
+    """d/ds [EIG_r(s*cov)] = -1/2 at s=1, since sigma_r ~ sqrt(s)."""
     ctx = _opt_ctx()
     cov = _synthetic_cov(ctx.J.shape[0])
     g = float(jax.grad(lambda s: marginal_eig_r_from_external_cov(s * cov, ctx))(1.0))
     np.testing.assert_allclose(g, -0.5, rtol=1e-8)
 
 
-# --- fast: D-optimal EIG ------------------------------------------------------
+# --- D-optimal EIG ------------------------------------------------------------
 
 
 def test_gaussian_eig_matches_half_logdet_closed_form():
-    """D-optimal EIG == 0.5 logdet(F_post), cross-checked against an independent numpy F."""
+    """D-optimal EIG == 0.5 logdet(F_post), with F computed independently in numpy."""
     ctx = _opt_ctx()
     cov = _synthetic_cov(ctx.J.shape[0])
     eig_d = float(gaussian_eig_from_external_cov(cov, ctx))
@@ -146,14 +143,18 @@ def test_gaussian_eig_grad_is_minus_half_nfree_in_scale():
 
 
 def test_posterior_fisher_symmetric_and_adds_prior():
-    """posterior_fisher_from_external_cov is symmetric and folds in the prior diagonal."""
+    """posterior_fisher_from_external_cov is symmetric, and a prior adds 1/sigma^2 to its diagonal."""
     ctx = _opt_ctx()
     cov = _synthetic_cov(ctx.J.shape[0])
     f = np.asarray(posterior_fisher_from_external_cov(cov, ctx))
     np.testing.assert_allclose(f, f.T, rtol=1e-10)
+    with_prior = np.asarray(
+        posterior_fisher_from_external_cov(cov, _opt_ctx(priors={"A_lens": 0.1}))
+    )
+    np.testing.assert_allclose(with_prior - f, np.diag([0.0, 100.0]), atol=1e-9)
 
 
-# --- fast: cost portion (no map forward) --------------------------------------
+# --- cost ---------------------------------------------------------------------
 
 
 def test_design_cost_uses_tightest_beam_band_aperture():
@@ -192,7 +193,7 @@ def test_budget_penalty_binds_through_design_cost():
     assert float(budget_penalty(cost_hi, budget)) > 0.0
 
 
-# --- slow: end-to-end design objective + the design-level EIG/sigma(r) equivalence ---
+# --- end-to-end design objective ----------------------------------------------
 
 
 def _synthetic_fg(lmax=24):
@@ -217,7 +218,7 @@ def _synthetic_fg(lmax=24):
 
 def _setup(n_sims, *, nside=16, lmax=24, ell_max=24, delta_ell=8, ell_per_bin_below=2,
            split_lensing=False, fg_model=None, fg_eb_alm=None):
-    """mc_ctx + opt_ctx + cleaner for the tiny CMB-only config (mirrors test_optimize_mapbased)."""
+    """(mc_ctx, opt_ctx, cleaner) for a small cut-sky config; CMB-only unless fg is given."""
     ls = load_lensing_spectra()
     cl_ee = jnp.clip(ls.cl_ee_len[: lmax + 1], 0.0, None)
     cl_bb = jnp.clip(ls.cl_bb_len[: lmax + 1], 0.0, None)
@@ -277,9 +278,8 @@ def _setup(n_sims, *, nside=16, lmax=24, ell_max=24, delta_ell=8, ell_per_bin_be
 
 @pytest.mark.slow
 def test_design_objective_grad_and_eig_sigma_r_equivalence():
-    """End-to-end: design gradient is finite + FD-matched, and the r-marginal-EIG and
-    sigma(r) objectives descend in the same direction (the Gaussian equivalence at the
-    design level)."""
+    """The design gradient is finite and matches FD to 5%, and the r-marginal-EIG and
+    sigma(r) gradients are parallel (cosine > 0.999)."""
     mc_ctx, opt_ctx, cleaner = _setup(12)
     cm = CostModel()
     big_budget = 1.0e12  # penalty inactive -> isolate the EIG gradient
@@ -321,7 +321,7 @@ def test_design_objective_grad_and_eig_sigma_r_equivalence():
     for g in g_eig:
         assert bool(jnp.all(jnp.isfinite(g)))
 
-    # FD on the first band's NET (CRN fixed -> autodiff and FD see the same sims).
+    # FD on the first band's NET; the sims are fixed, so autodiff and FD see the same skies.
     net = args[1]
     h = 0.05 * float(net[0])
     fd = (
@@ -330,7 +330,7 @@ def test_design_objective_grad_and_eig_sigma_r_equivalence():
     ) / (2 * h)
     np.testing.assert_allclose(float(g_eig[1][0]), fd, rtol=0.05)
 
-    # The sigma(r) objective must point the same way (EIG_r is a monotone reparam of sigma_r).
+    # EIG_r is a monotone function of sigma_r, so the gradients are parallel.
     g_sig = jax.grad(make_loss("sigma_r"), argnums=(0, 1, 2, 3, 4, 5))(*args)
     a = np.concatenate([np.asarray(x).ravel() for x in g_eig])
     b = np.concatenate([np.asarray(x).ravel() for x in g_sig])
@@ -338,11 +338,11 @@ def test_design_objective_grad_and_eig_sigma_r_equivalence():
     assert cos > 0.999
 
 
-# --- slow: HL-EIG (Stage 2) end-to-end through the cut-sky forward (gate 4d) ----------
+# --- HL-EIG through the cut-sky forward ---------------------------------------
 
 
 def _hl_eig_ctx(lmax):
-    """An HLEIGContext matching the tiny cut-sky config's binning (residual template, A_res).
+    """An HLEIGContext with the cut-sky config's binning, a residual template and A_res.
 
     The template (~5% of the cleaned bandpowers) and the r prior (1.7x the posterior
     sigma(r) of 1.7e-4) pass ``EIGGridCheck`` at this config's covariance.
@@ -365,8 +365,8 @@ def _hl_eig_ctx(lmax):
 
 @pytest.mark.slow
 def test_hl_eig_through_cutsky_forward():
-    """4d: HL-EIG runs end-to-end on the MC covariance. The Gaussian column matches the exact
-    linear-Gaussian EIG, and HL does not exceed it beyond MC error."""
+    """HL-EIG on the MC covariance: the Gaussian column matches the exact linear-Gaussian
+    EIG, and HL does not exceed it, both within 4 MC standard errors."""
     from test_hl_eig import _analytic_marginal_mi
 
     mc_ctx, _opt_ctx, cleaner = _setup(12)
@@ -389,16 +389,15 @@ def test_hl_eig_through_cutsky_forward():
     assert res.edge_frac < 1e-2
     exact = _analytic_marginal_mi(hl_ctx, traced.covariance, hl_ctx.sigma_prior_r)
     assert abs(res.eig_gauss - exact) < 4.0 * res.stderr_gauss, (res.eig_gauss, exact)
-    # HL is the wider (more conservative) posterior, so its EIG does not exceed the Gaussian's
-    # beyond the MC band.
+    # HL gives the wider posterior, hence the smaller EIG.
     assert res.eig_hl <= res.eig_gauss + 4.0 * (res.stderr_hl + res.stderr_gauss)
 
 
-# --- slow: the intertwining headline -- Gaussian-EIG active subspace predicts HL-EIG (5d) ---
+# --- the Gaussian-EIG active subspace as a surrogate for HL-EIG ---------------
 
 
 def _design_spec_and_loss(mc_ctx, opt_ctx, cleaner, cost_model, budget, objective):
-    """DesignSpec over the 13-knob design + a z-space loss(z, ctx) for ``objective``."""
+    """DesignSpec over the 13 design coordinates and a loss(z, ctx) for ``objective``."""
     fid = {
         "n_det": jnp.asarray(N_DET),
         "net": jnp.asarray(NET),
@@ -432,12 +431,10 @@ def _design_spec_and_loss(mc_ctx, opt_ctx, cleaner, cost_model, budget, objectiv
 
 @pytest.mark.slow
 def test_active_subspace_surrogate_validity():
-    """5d: the cheap Gaussian-EIG active subspace is a valid surrogate for HL-EIG.
+    """The Gaussian-EIG active subspace is a surrogate for the HL-EIG one.
 
-    (i) the marginal-EIG-r and sigma(r) design subspaces share direction 1 (the monotone-
-    reparam consistency), and (ii) the non-Gaussian HL-EIG varies more along Gaussian-EIG
-    direction 1 than along an orthogonal direction -- so building the subspace from the cheap
-    gradient and scanning HL-EIG along it is justified.
+    (i) The marginal-EIG-r and sigma(r) subspaces share direction 1 (alignment > 0.98),
+    and (ii) HL-EIG varies more along that direction than along the least active one.
     """
     mc_ctx, opt_ctx, cleaner = _setup(12)
     cost_model = CostModel()
@@ -455,10 +452,10 @@ def test_active_subspace_surrogate_validity():
 
     sub_eig = active_subspace(collect_gradients(vg_eig, z, lambda _i: mc_ctx, n_crn=1).grads)
     sub_sig = active_subspace(collect_gradients(vg_sig, z, lambda _i: mc_ctx, n_crn=1).grads)
-    # (i) the two objectives' leading design directions coincide (monotone reparam).
+    # (i)
     assert subspace_alignment(sub_eig.eigenvectors[:, 0], sub_sig.eigenvectors[:, 0]) > 0.98
 
-    # (ii) HL-EIG varies more along Gaussian-EIG direction 1 than along an orthogonal direction.
+    # (ii)
     hl_ctx = _hl_eig_ctx(24)
     w1 = sub_eig.eigenvectors[:, 0]
     w_orth = sub_eig.eigenvectors[:, -1]  # least-active direction (orthonormal to w1)
@@ -484,7 +481,7 @@ def test_active_subspace_surrogate_validity():
 
 
 def _master_setup_smooth(n_sims, *, nside=16, lmax=24):
-    """A MASTER context on a SMOOTH mask, so the mask is a usable coordinate."""
+    """A MASTER context on a smooth mask, which is differentiable in its latitude cut."""
     from augr.delensing import load_lensing_spectra
 
     ls = load_lensing_spectra()
@@ -512,18 +509,11 @@ def _master_setup_smooth(n_sims, *, nside=16, lmax=24):
 
 @pytest.mark.slow
 def test_design_objective_mask_gradient_matches_fd():
-    """jax.grad of the design objective w.r.t. the sky-coverage coordinate.
+    """jax.grad of the design objective with respect to the mask's latitude cut matches
+    central FD to 5%.
 
-    argnums=6 is the mask. Two things have to hold for the axis to be usable, and
-    only the second is about differentiability:
-
-    1. The gradient is right -- checked against central FD with the step shrunk
-       until curvature stops dominating (the same h^2 discipline as the
-       spectrum-stages test; a careless step reads as a broken gradient).
-    2. The mask reaches ``w_inv`` as well as the mode count. Without that a wider
-       mask looks like free information and the optimizer runs to full sky.
-       Guarded below by holding everything else fixed and confirming the noise
-       level actually moves with the mask.
+    The FD error must also shrink with the step, which separates FD curvature from a
+    wrong gradient.
     """
     mc_ctx, opt_ctx, cleaner = _master_setup_smooth(6)
     cost_model = CostModel()
@@ -548,13 +538,8 @@ def test_design_objective_mask_gradient_matches_fd():
 
 
 def test_mask_couples_to_the_noise_level_not_just_the_mode_count():
-    """A wider mask must make the map shallower, or the axis is unphysical.
-
-    w_inv_from_noise_design spreads a fixed detector-second budget over the survey
-    area, so f_sky enters the noise. design_objective takes that f_sky from the
-    mask when one is supplied; if it did not, sky coverage would look free and the
-    gradient would push to full sky regardless of foregrounds.
-    """
+    """w_inv_from_noise_design makes the map shallower on a wider mask, because it spreads a
+    fixed detector-second budget over the survey area."""
     narrow = mk.smooth_gal_cut_mask(16, 50.0, 8.0)   # less sky
     wide = mk.smooth_gal_cut_mask(16, 10.0, 8.0)     # more sky
     kw = (jnp.asarray(N_DET), jnp.asarray(NET), jnp.asarray(ETA), MISSION_YEARS)
@@ -571,12 +556,8 @@ def test_mask_couples_to_the_noise_level_not_just_the_mode_count():
 
 @pytest.mark.slow
 def test_design_objective_credits_delensing() -> None:
-    """delens= lowers the objective (raises EIG), and delens=None is unchanged.
-
-    Without the coupling the map forward runs at A_lens = 1 for every design, so an
-    aperture trade sees none of the delensing benefit. This pins that the residual
-    reaches the Monte-Carlo covariance and that leaving it off changes nothing.
-    """
+    """delens= lowers the objective (raises the EIG), and without it a split ensemble gives
+    exactly the value of an unsplit one."""
     mc_split, opt_ctx, cleaner = _setup(8, split_lensing=True)
     mc_plain, _o2, _c2 = _setup(8)
     cm = CostModel()
@@ -594,7 +575,7 @@ def test_design_objective_credits_delensing() -> None:
         mission_years=MISSION_YEARS, f_sky=0.6,
         l_max_qe=500, n_iter=2, ls=jnp.arange(2, 30, dtype=float),
     )
-    # The residual really is a partial delensing at this design (else the test is vacuous).
+    # A partial delensing at this design, so the comparison is not vacuous.
     frac = float(jnp.median(coupling.cl_bb_res0 / CMBSpectra().cl_bb(coupling.ls, 0.0)))
     assert 0.0 < frac < 1.0
 
@@ -608,7 +589,7 @@ def test_design_objective_credits_delensing() -> None:
 
 @pytest.mark.slow
 def test_design_objective_delens_requires_a_split_context() -> None:
-    """delens= against an unsplit ensemble raises instead of quietly ignoring it."""
+    """delens= against an unsplit ensemble raises."""
     mc_plain, opt_ctx, cleaner = _setup(4)
     args = (
         jnp.asarray(N_DET), jnp.asarray(NET), jnp.asarray(ETA), MISSION_YEARS,
@@ -628,20 +609,14 @@ def test_design_objective_delens_requires_a_split_context() -> None:
         )
 
 
-# --- the r-bias wall ----------------------------------------------------------
+# --- the bias on r ------------------------------------------------------------
 #
-# The EIG is -log sigma(r) + const, so it carries NO bias term and will buy a
-# design with small sigma(r) and large Delta r. These gates pin the wall's shape,
-# that Delta r agrees with the eager primitive it mirrors, and that the wall is
-# keyed to sigma(r) rather than to an absolute bias.
+# The EIG is -log sigma(r) + const, which has no bias term: alone it would accept a
+# design with small sigma(r) and large Delta r.
 
 
 def test_delta_r_matches_fisher_parameter_bias():
-    """delta_r_from_residual == FisherForecast.parameter_bias on the same inputs.
-
-    The traced readout and the eager primitive must not drift: one is used inside
-    the design objective, the other is what any offline bias check would run.
-    """
+    """delta_r_from_residual == FisherForecast.parameter_bias on the same inputs, rtol 1e-9."""
     ctx = _opt_ctx()
     cov = _synthetic_cov(ctx.J.shape[0], seed=3)
     rng = np.random.default_rng(11)
@@ -662,7 +637,7 @@ def test_delta_r_matches_fisher_parameter_bias():
 
 
 def test_delta_r_is_linear_and_signed():
-    """Delta r is linear in the residual and flips sign with it (a linear bias)."""
+    """Delta r is linear in the residual and flips sign with it."""
     ctx = _opt_ctx()
     cov = _synthetic_cov(ctx.J.shape[0], seed=5)
     rng = np.random.default_rng(2)
@@ -684,14 +659,14 @@ def test_total_error_r_is_the_quadrature_sum():
     np.testing.assert_allclose(
         float(total_error_r(sigma, dr, bias_w=0.0)), sigma, rtol=1e-12
     )
-    # sign of the bias is irrelevant; only the square enters
+    # the sign of the bias is irrelevant
     np.testing.assert_allclose(
         float(total_error_r(sigma, -dr, bias_w=2.0)),
         float(total_error_r(sigma, dr, bias_w=2.0)),
         rtol=0,
         atol=0,
     )
-    # and the weight scales the bias term, not the variance term
+    # the weight scales the bias term only
     np.testing.assert_allclose(
         float(total_error_r(sigma, dr, bias_w=4.0)),
         np.sqrt(sigma**2 + 4.0 * dr**2),
@@ -700,14 +675,12 @@ def test_total_error_r_is_the_quadrature_sum():
 
 
 def test_total_error_r_never_rewards_a_worse_sigma():
-    """The property the one-sided sigma-normalized wall failed.
+    """log(total_error_r) increases strictly with sigma at fixed bias.
 
-    A penalty of the form ``max(|dr|/sigma - eps, 0)**2`` DECREASES as sigma grows, so
-    against a ``-log sigma`` utility it has a stationary point at ``2w*u(u-eps) = 1``
-    for ``u = |dr|/sigma`` -- a local minimum at ``u = 1`` when ``w = 1, eps = 0.5``,
-    which the optimizer can reach by degrading precision rather than reducing the bias.
-    The quadrature form must be strictly increasing in sigma at fixed bias, so that
-    mechanism cannot exist. Checked on the objective's actual utility, ``-log``.
+    A penalty ``max(|dr|/sigma - eps, 0)**2`` lacks this property and is the negative
+    control. It decreases as sigma grows, so against a ``-log sigma`` utility it has a
+    stationary point at ``2w*u(u-eps) = 1`` for ``u = |dr|/sigma`` (``u = 1`` at
+    ``w = 1, eps = 0.5``), which an optimizer can reach by degrading precision.
     """
     dr = 1e-3
     sigmas = np.array([1e-5, 1e-4, 5e-4, 1e-3, 5e-3, 1e-2])
@@ -715,16 +688,14 @@ def test_total_error_r_never_rewards_a_worse_sigma():
     err = np.array([float(total_error_r(sg, dr, bias_w=1.0)) for sg in sigmas])
     assert np.all(np.diff(err) > 0), err
 
-    # the same statement where it actually bites: the loss the optimizer descends
     loss = np.log(err)
     assert np.all(np.diff(loss) > 0), loss
 
-    # gradient is strictly positive in sigma everywhere, not merely monotone on a grid
     g = jax.grad(lambda sg: jnp.log(total_error_r(sg, dr, bias_w=1.0)))
     for sg in sigmas:
         assert float(g(sg)) > 0.0, sg
 
-    # and the withdrawn wall really did have the defect, at the predicted location
+    # the one-sided penalty has the stationary point where predicted
     def wall_loss(sg):
         return jnp.log(sg) + jnp.maximum(jnp.abs(dr) / sg - 0.5, 0.0) ** 2
 
@@ -735,7 +706,7 @@ def test_total_error_r_never_rewards_a_worse_sigma():
 
 @pytest.mark.slow
 def test_design_objective_bias_term_needs_foregrounds() -> None:
-    """bias_w against a foreground-free ensemble raises instead of being vacuous."""
+    """bias_w against a foreground-free ensemble raises."""
     mc_ctx, opt_ctx, cleaner = _setup(4)  # fg_model=None
     args = (
         jnp.asarray(N_DET), jnp.asarray(NET), jnp.asarray(ETA), MISSION_YEARS,
@@ -750,12 +721,10 @@ def test_design_objective_bias_term_needs_foregrounds() -> None:
 
 @pytest.mark.slow
 def test_design_objective_bias_term_bites_on_a_real_residual() -> None:
-    """End to end with foregrounds: Delta r is finite, and the wall engages only
-    when the bias exceeds its sigma(r) budget.
+    """With foregrounds, Delta r is finite and nonzero, and bias_w raises the loss by exactly
+    ``log(total_error_r / sigma_r)`` (rtol 1e-10).
 
-    Marked slow because it builds a PySM (d1s1) ensemble -- see the `slow` marker
-    note on foreground sims. d1s1 is the cheap stand-in here; the study's nominal
-    truth model is d10s5, which is a run configuration rather than a code path.
+    Slow because it builds a PySM (d1s1) ensemble.
     """
     mc_ctx, opt_ctx, cleaner = _setup(6, fg_model="d1s1")
     args = (
@@ -766,9 +735,8 @@ def test_design_objective_bias_term_bites_on_a_real_residual() -> None:
         mc_ctx=mc_ctx, opt_ctx=opt_ctx, cleaner=cleaner, cost_model=CostModel(),
         budget=1.0e12, freqs_ghz=FREQS,
     )
-    # f_sky must be the context's REALIZED mask fraction, which is what
-    # design_objective feeds w_inv_from_noise_design -- passing a nominal 0.6 here
-    # instead perturbs the covariance and the comparison below stops being exact.
+    # design_objective feeds w_inv_from_noise_design the context's realized mask fraction;
+    # the nominal 0.6 would break the exact comparison below.
     w_inv = w_inv_from_noise_design(
         jnp.asarray(N_DET), jnp.asarray(NET), jnp.asarray(ETA), MISSION_YEARS,
         mc_ctx.f_sky,
@@ -777,11 +745,10 @@ def test_design_objective_bias_term_bites_on_a_real_residual() -> None:
     res = np.asarray(traced.fg_residual_bandpower)
     assert traced.fg_residual_bandpower is not None
     assert np.all(np.isfinite(res)) and res.shape == np.asarray(traced.mean_bandpower).shape
-    # NOT asserted positive per bin: MASTER is unbiased but not positive-definite, so a
-    # low-power bin can deconvolve slightly negative. The residual carries net power,
-    # concentrated at low ell where the Galactic BB is.
+    # A low-power bin can be slightly negative: MASTER is unbiased but not positive-definite.
+    # The net power is positive and largest at low ell, where the Galactic BB is.
     assert res.sum() > 0.0 and res[0] == res.max()
-    # It is a distinct leg, not the data vector relabelled.
+    # The residual is a separate output from the data vector.
     assert not np.allclose(res, np.asarray(traced.mean_bandpower))
 
     delta_r = float(delta_r_from_residual(
@@ -789,9 +756,7 @@ def test_design_objective_bias_term_bites_on_a_real_residual() -> None:
     sigma_r = float(sigma_r_from_posterior_fisher(traced.covariance, opt_ctx))
     assert np.isfinite(delta_r) and delta_r != 0.0
 
-    # bias_w=0 must reproduce the no-bias objective analytically (the utility becomes
-    # log(sigma_prior/sqrt(sigma^2)) = log(sigma_prior/sigma)); a positive weight must
-    # raise the loss by exactly the quadrature form's value.
+    # bias_w=0 reproduces the objective without a bias term.
     base = float(design_objective(*args, **kw))
     off = float(design_objective(*args, bias_w=0.0, **kw))
     np.testing.assert_allclose(off, base, rtol=1e-10)
@@ -809,13 +774,8 @@ def test_design_objective_bias_term_bites_on_a_real_residual() -> None:
 def test_physical_design_objective_forwards_delens_and_bias_term() -> None:
     """The physical entry point forwards delens=, bias_w=, depth_f_sky= and bias_residual=.
 
-    Both are pure kwarg passthroughs, but this is the entry point the EIG driver
-    actually calls (it is the one that takes aperture), so a forwarding typo would
-    surface only in a production run -- as a design silently credited with no
-    delensing, or an inactive bias term, both of which look like success.
-
-    Asserted by equivalence: derive the channels the physical path derives, call
-    design_objective directly on them, and require the same scalar.
+    It equals design_objective called directly on the channels the physical path derives,
+    rtol 1e-12.
     """
     from augr.optimize import design_to_channels
 
@@ -862,13 +822,12 @@ def test_physical_design_objective_forwards_delens_and_bias_term() -> None:
 
 
 def test_design_objective_depth_f_sky_is_the_depth_coupling() -> None:
-    """depth_f_sky replaces the mask's f_sky in map depth AND delensing noise, nothing else.
+    """depth_f_sky replaces the mask's f_sky in the map depth and the delensing noise only.
 
-    Noise enters both as ``f_sky / eta``, so ``depth_f_sky=1`` must equal leaving it unset
-    with ``eta`` scaled by the context's f_sky. The comparison runs with delensing and the
-    bias term on, so a path that missed either noise consumer would fail it. Passing the
-    context's own f_sky must reproduce the default bitwise, and full-sky depth must
-    actually change the value (else the equivalence is vacuous).
+    Noise enters both as ``f_sky / eta``, so ``depth_f_sky=1`` equals leaving it unset
+    with ``eta`` scaled by the context's f_sky. Delensing and the bias term are on, so
+    missing either use of the noise fails. The context's own f_sky reproduces the default
+    bitwise, and full-sky depth changes the value by more than 1e-3.
     """
     mc_ctx, opt_ctx, cleaner = _setup(6, split_lensing=True, fg_eb_alm=_synthetic_fg())
     f_mask = float(mc_ctx.f_sky)
@@ -900,13 +859,11 @@ def test_design_objective_depth_f_sky_is_the_depth_coupling() -> None:
 
 
 def test_design_objective_bias_residual_unmodelled() -> None:
-    """bias_residual: "fg" is the default bitwise; "unmodelled" moves the value and its
+    """bias_residual="fg" is the default bitwise; "unmodelled" changes the value, and its
     gradient matches a central finite difference.
 
     The FD runs along a global detector-count rescale ``n_det * exp(t)``. Measured
-    plateau (this config): relative error 2.0e-6 / 1.8e-7 / 1.9e-8 / 1.5e-8 at
-    h = 1e-2 / 3e-3 / 1e-3 / 1e-4 -- truncation falls as h^2 until roundoff takes
-    over -- so h = 1e-3 at rtol 1e-5 holds ~500x margin.
+    relative error 1.9e-8 at h = 1e-3, gate 1e-5.
     """
     mc_ctx, opt_ctx, cleaner = _setup(6, fg_eb_alm=_synthetic_fg())
     kw = dict(mc_ctx=mc_ctx, opt_ctx=opt_ctx, cleaner=cleaner, cost_model=CostModel(),
@@ -933,11 +890,9 @@ def test_design_objective_bias_residual_separate() -> None:
     """"separate" adds the FG and chance biases in quadrature; "unmodelled" nets them.
 
     Delta r is linear in Delta D, so Delta r_unmodelled = Delta r_fg + Delta r_chance
-    exactly; the three modes' totals then fix |Delta r_fg| and |Delta r_chance|, and
-    |Delta r_unmodelled| must be their sum or difference. Measured to 6e-15 (2026-11-10,
-    opposite signs: the chance term cancels part of the FG bias, which is why
-    "separate" exists). The gradient's FD plateau matches the "unmodelled" one
-    (1.8e-8 at h = 1e-3), so the same rtol holds.
+    exactly. The three modes' totals fix |Delta r_fg| and |Delta r_chance|, and
+    |Delta r_unmodelled| must be their sum or difference (measured 6e-15, gate 1e-10).
+    The gradient's FD error is 1.8e-8 at h = 1e-3, gate 1e-5.
     """
     mc_ctx, opt_ctx, cleaner = _setup(6, fg_eb_alm=_synthetic_fg())
     kw = dict(mc_ctx=mc_ctx, opt_ctx=opt_ctx, cleaner=cleaner, cost_model=CostModel(),

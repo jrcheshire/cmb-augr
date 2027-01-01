@@ -59,26 +59,23 @@ def test_parameter_names(model):
 # -----------------------------------------------------------------------
 
 def test_dust_amplitude_at_reference():
-    """At ν=353 GHz and ℓ=80, dust D_ℓ = A_dust (with ε=0, Δ=0)."""
+    """At ν=353 GHz and ℓ=80, total D_ℓ is at least 0.99 A_dust (ε=0, Δ=0)."""
     model = GaussianForegroundModel()
     ells = jnp.array([ELL_REF])
     cl = model.cl_bb(NU_DUST_REF_GHZ, NU_DUST_REF_GHZ, ells, FIDUCIAL)
     # Model returns C_ℓ; convert to D_ℓ = ℓ(ℓ+1)C_ℓ/(2π)
     dl = float(cl[0]) * ELL_REF * (ELL_REF + 1) / (2 * np.pi)
     A_d = float(FIDUCIAL[0])
-    # At ref freq and ref ℓ: D_ℓ ≈ A_d (sync negligible at 353 GHz)
     assert dl > A_d * 0.99
 
 
 def test_dust_ell_scaling(model):
     """Dust D_ℓ follows (ℓ/80)^alpha_dust power law."""
     ells = jnp.array([40.0, 80.0, 160.0])
-    # Use dust-only: set A_sync=0, epsilon=0
     params = FIDUCIAL.at[4].set(0.0)  # A_sync = 0
     cl = model.cl_bb(NU_DUST_REF_GHZ, NU_DUST_REF_GHZ, ells, params)
-    # Convert to D_ℓ to check power-law scaling
     dl = cl * ells * (ells + 1) / (2 * np.pi)
-    ratio = float(dl[0]) / float(dl[1])  # D_ℓ(40) / D_ℓ(80)
+    ratio = float(dl[0]) / float(dl[1])
     expected = (40.0 / 80.0) ** float(FIDUCIAL[2])
     assert abs(ratio - expected) / expected < 1e-4
 
@@ -91,7 +88,6 @@ def test_sync_amplitude_at_reference():
     """At ν=23 GHz and ℓ=80, with no dust, D_ℓ ≈ A_sync."""
     model = GaussianForegroundModel()
     ells = jnp.array([ELL_REF])
-    # Zero dust, zero cross
     params = FIDUCIAL.at[0].set(0.0)  # A_dust = 0
     cl = model.cl_bb(NU_SYNC_REF_GHZ, NU_SYNC_REF_GHZ, ells, params)
     dl = float(cl[0]) * ELL_REF * (ELL_REF + 1) / (2 * np.pi)
@@ -102,10 +98,8 @@ def test_sync_amplitude_at_reference():
 def test_sync_ell_scaling(model):
     """Synchrotron D_ℓ follows (ℓ/80)^alpha_sync power law."""
     ells = jnp.array([40.0, 80.0])
-    # Sync-only at ref freq
     params = FIDUCIAL.at[0].set(0.0)  # A_dust = 0
     cl = model.cl_bb(NU_SYNC_REF_GHZ, NU_SYNC_REF_GHZ, ells, params)
-    # Convert to D_ℓ to check power-law scaling
     dl = cl * ells * (ells + 1) / (2 * np.pi)
     ratio = float(dl[0]) / float(dl[1])
     expected = (40.0 / 80.0) ** float(FIDUCIAL[6])  # alpha_sync
@@ -117,12 +111,10 @@ def test_sync_ell_scaling(model):
 # -----------------------------------------------------------------------
 
 def test_cross_zero_when_epsilon_zero(model):
-    """With ε=0, dust+sync cross term vanishes."""
+    """With ε=0 the total is dust-only plus sync-only."""
     ells = jnp.array([80.0])
     params_e0 = FIDUCIAL.at[7].set(0.0)  # epsilon = 0
-    # Total = dust + sync (no cross)
     cl_e0 = model.cl_bb(150.0, 150.0, ells, params_e0)
-    # Now manually compute dust + sync
     params_no_sync = params_e0.at[4].set(0.0)
     cl_dust = model.cl_bb(150.0, 150.0, ells, params_no_sync)
     params_no_dust = params_e0.at[0].set(0.0)
@@ -140,22 +132,19 @@ def test_cross_symmetric(model):
 
 
 def test_cross_single_freq_reduces(model):
-    """At a single frequency, cross = ε × √(dust × sync) (no factor of 2 issue)."""
+    """At one frequency the total is dust + sync + ε √(dust × sync), with no factor of 2."""
     ells = jnp.array([80.0])
     nu = 150.0
     eps = 0.3
     params = FIDUCIAL.at[7].set(eps)
 
-    # Total with cross
     cl_total = model.cl_bb(nu, nu, ells, params)
 
-    # Dust-only and sync-only at this freq
     params_dust_only = params.at[4].set(0.0).at[7].set(0.0)  # A_sync=0, eps=0
     cl_d = model.cl_bb(nu, nu, ells, params_dust_only)
     params_sync_only = params.at[0].set(0.0).at[7].set(0.0)  # A_dust=0, eps=0
     cl_s = model.cl_bb(nu, nu, ells, params_sync_only)
 
-    # Expected: dust + sync + ε × √(dust × sync)
     expected = float(cl_d[0]) + float(cl_s[0]) + eps * np.sqrt(float(cl_d[0]) * float(cl_s[0]))
     assert abs(float(cl_total[0]) - expected) / expected < 1e-4
 
@@ -187,7 +176,7 @@ def test_decorrelation_reduces_cross(model):
 
 
 def test_decorrelation_value(model):
-    """Check exact decorrelation factor at specific frequencies."""
+    """The dust decorrelation factor is exp(-Δ |ln(ν_i/ν_j)|)."""
     ells = jnp.array([80.0])
     Delta = 0.3
     # Dust-only
@@ -213,19 +202,17 @@ def test_all_positive_same_freq(model):
 
 
 def test_dust_dominates_high_freq(model):
-    """At 353 GHz, dust dominates over synchrotron."""
+    """At 353 GHz, dust exceeds synchrotron by more than 1000x."""
     ells = jnp.array([80.0])
-    # Dust-only
     params_dust = FIDUCIAL.at[4].set(0.0).at[7].set(0.0)
     cl_d = float(model.cl_bb(353.0, 353.0, ells, params_dust)[0])
-    # Sync-only
     params_sync = FIDUCIAL.at[0].set(0.0).at[7].set(0.0)
     cl_s = float(model.cl_bb(353.0, 353.0, ells, params_sync)[0])
     assert cl_d > 1000 * cl_s, "Dust should strongly dominate at 353 GHz"
 
 
 def test_sync_dominates_low_freq(model):
-    """At 23 GHz, synchrotron dominates over dust."""
+    """At 23 GHz, synchrotron exceeds dust by more than 100x."""
     ells = jnp.array([80.0])
     params_dust = FIDUCIAL.at[4].set(0.0).at[7].set(0.0)
     cl_d = float(model.cl_bb(23.0, 23.0, ells, params_dust)[0])
@@ -235,7 +222,7 @@ def test_sync_dominates_low_freq(model):
 
 
 # =======================================================================
-# MomentExpansionModel tests
+# MomentExpansionModel
 # =======================================================================
 
 @pytest.fixture
@@ -243,7 +230,7 @@ def moment_model():
     return MomentExpansionModel()
 
 
-# Fiducial for moment model: first 9 params same as Gaussian, rest zero
+# The 9 Gaussian parameters, then 8 moment-model parameters at zero.
 FIDUCIAL_MOMENT = jnp.array([
     4.7,     # A_dust
     1.6,     # beta_dust
@@ -254,7 +241,6 @@ FIDUCIAL_MOMENT = jnp.array([
     -0.6,    # alpha_sync
     0.0,     # epsilon
     0.0,     # Delta_dust
-    # --- new params, all zero ---
     0.0,     # c_sync
     0.0,     # Delta_sync
     0.0,     # omega_d_beta
@@ -285,11 +271,11 @@ def test_moment_parameter_count(moment_model):
 
 
 # -----------------------------------------------------------------------
-# Critical: reduction to GaussianForegroundModel
+# Reduction to GaussianForegroundModel
 # -----------------------------------------------------------------------
 
 def test_moment_reduces_to_gaussian():
-    """With new params = 0, MomentExpansionModel == GaussianForegroundModel."""
+    """With the 8 extra parameters at zero, cl_bb equals the Gaussian model's (rtol 1e-8)."""
     gauss = GaussianForegroundModel()
     moment = MomentExpansionModel()
     ells = jnp.arange(20, 300, dtype=float)
@@ -323,7 +309,7 @@ def test_moment_dust_beta_increases_auto():
     """Positive omega_d_beta increases auto-spectrum power."""
     moment = MomentExpansionModel()
     ells = jnp.array([80.0])
-    nu = 150.0  # not at reference freq (where derivative = 0)
+    nu = 150.0  # the SED derivative vanishes at the reference frequency
 
     params_0 = FIDUCIAL_MOMENT
     params_w = FIDUCIAL_MOMENT.at[11].set(0.1)  # omega_d_beta = 0.1
@@ -334,10 +320,9 @@ def test_moment_dust_beta_increases_auto():
 
 
 def test_moment_produces_decorrelation():
-    """Moment expansion reduces cross-freq correlation coefficient."""
+    """omega_d_beta > 0 gives a cross-frequency dust correlation below 1; zero gives 1."""
     moment = MomentExpansionModel()
     ells = jnp.array([80.0])
-    # Dust-only
     params = FIDUCIAL_MOMENT.at[4].set(0.0).at[7].set(0.0)  # A_sync=0, eps=0
     params_w = params.at[11].set(0.1)  # omega_d_beta = 0.1
 
@@ -347,7 +332,6 @@ def test_moment_produces_decorrelation():
     rho = cl_cross / np.sqrt(cl_auto_i * cl_auto_j)
     assert rho < 1.0, "Moment expansion should produce decorrelation"
 
-    # Without moments, should be perfectly correlated
     cl_auto_i_0 = float(moment.cl_bb(150.0, 150.0, ells, params)[0])
     cl_auto_j_0 = float(moment.cl_bb(220.0, 220.0, ells, params)[0])
     cl_cross_0 = float(moment.cl_bb(150.0, 220.0, ells, params)[0])
@@ -359,7 +343,6 @@ def test_moment_no_effect_at_ref_freq():
     """Dust moments have no effect at dust reference frequency (derivatives vanish)."""
     moment = MomentExpansionModel()
     ells = jnp.arange(20, 200, dtype=float)
-    # Dust-only at 353 GHz
     params_base = FIDUCIAL_MOMENT.at[4].set(0.0).at[7].set(0.0)
     params_w = params_base.at[11].set(0.5).at[12].set(0.5)
 
@@ -376,7 +359,6 @@ def test_sync_curvature_steepens():
     """Negative c_s reduces synchrotron power at high freq (away from ref)."""
     moment = MomentExpansionModel()
     ells = jnp.array([80.0])
-    # Sync-only at 150 GHz
     params = FIDUCIAL_MOMENT.at[0].set(0.0).at[7].set(0.0)  # A_dust=0
     params_curved = params.at[9].set(-0.05)  # c_sync = -0.05
 
@@ -416,7 +398,7 @@ def test_delta_sync_reduces_cross(moment_model):
 # -----------------------------------------------------------------------
 
 def test_moment_symmetric(moment_model):
-    """C(ν_i, ν_j) = C(ν_j, ν_i) with all features active."""
+    """C(ν_i, ν_j) = C(ν_j, ν_i) with epsilon, c_sync and two omegas nonzero."""
     ells = jnp.arange(20, 200, dtype=float)
     params = FIDUCIAL_MOMENT.at[7].set(0.3).at[9].set(-0.02)
     params = params.at[11].set(0.05).at[14].set(0.03)
@@ -511,11 +493,9 @@ def test_residual_model_cross_spectrum_is_zero(residual_model):
 
 
 def test_residual_model_extrapolates_nearest_neighbour():
-    """Below the template's ell range, extrapolate to fp[0] (not zero).
+    """Below the template's ell range, cl_bb holds the first value.
 
-    BROOM bandpowers start at the first bin center (~ell=4 for delta_ell=5);
-    zero-extrapolation at the reionization bump would silently null the
-    A_res constraint where sigma(r) is most sensitive for a space mission.
+    Zero-extrapolation would null the A_res constraint at the reionization bump.
     """
     ells_in = np.arange(50, 200, dtype=float)
     amp = 7e-4
@@ -571,7 +551,7 @@ def test_composite_sums_component_spectra(residual_model):
 
 
 def test_composite_with_null_reduces_to_single(residual_model):
-    """Null + Residual == Residual alone (Null contributes nothing)."""
+    """Null + Residual equals Residual alone."""
     comp = CompositeForegroundModel([NullForegroundModel(), residual_model])
     assert comp.parameter_names == ["A_res"]
     ells = jnp.arange(20, 200, dtype=jnp.float64)

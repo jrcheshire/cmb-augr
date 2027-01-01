@@ -1,21 +1,20 @@
-"""cutsky_headline.py — σ(r): scalar-1/f_sky Knox vs cut-sky masked-Wiener MC.
+"""cutsky_covariance.py - sigma(r) with a 1/f_sky Knox covariance vs a cut-sky Monte Carlo.
 
-The headline for the cut-sky B-mode realism work: run the *same* forecast spine
-twice — once with the full-sky analytic Knox covariance and its scalar ``1/f_sky``
-correction (``SpectrumSource.FULLSKY_SCALAR``), once with a Monte-Carlo covariance
-from a spin-2 Q/U cleaner through the masked-Wiener cut-sky estimator
-(``SpectrumSource.CUTSKY_MC``) — and report the σ(r) ratio. Both arms share the
-residual-foreground template and the Fisher Jacobian, so the difference isolates what
-the scalar-``1/f_sky`` approximation costs: the mask-dependent E→B leakage variance
-(and, with foregrounds on, the FG-residual variance).
+Runs :func:`augr.pipeline.run_forecast` twice on the same instrument and sky: with the
+full-sky Knox covariance and a scalar ``1/f_sky`` (``SpectrumSource.FULLSKY_SCALAR``), and
+with the sample covariance of masked-Wiener bandpowers of cleaned Q/U sims
+(``SpectrumSource.CUTSKY_MC``). The signal model and the residual-foreground template source
+are common to both, so the ratio measures what the scalar correction leaves out: E->B leakage
+variance, bin-bin correlations and foreground-residual variance. Prints sigma(r) without a
+template and with ``A_res`` under a flat and a Gaussian prior, and the bias Delta r.
 
-This drives the *pipeline* (:func:`augr.pipeline.run_forecast`) — no bespoke Fisher /
-SignalModel wiring. The MC ensemble is the cost driver (one spin-2 clean + three
-masked-Wiener solves per sim); use ``--workers`` once the cleaner is picklable, else
-run serial.
+``--nsims-cov`` must exceed the number of ell bins + 2. Each sim costs one clean and three
+masked-Wiener solves; ``--workers`` spreads the sims over processes. Needs the ``masking`` and
+``compsep`` extras (pysm3 only when ``--fg-model`` is not ``none``).
 
 Usage:
-    pixi run python scripts/cutsky_headline.py --nside 128 --f-sky 0.6 --nsims-cov 80
+    pixi run python examples/cutsky_covariance.py --nside 128 --f-sky 0.6 --nsims-cov 80
+    pixi run python examples/cutsky_covariance.py --fg-model d10s5 --workers 4
 """
 
 from __future__ import annotations
@@ -30,8 +29,7 @@ from augr.cleaning import nilc_cleaner
 from augr.hit_maps import l2_hit_map
 from augr.pipeline import ForecastConfig, ResidualTemplateSource, SpectrumSource, run_forecast
 
-# Illustrative wide-band space-mission-like configuration (LiteBIRD-PTEP-ish; not a
-# study design — matches scripts/nilc_diagnostics.py so the two scripts are comparable).
+# Illustrative wide-band space-mission configuration, shared with nilc_diagnostics.py.
 FREQS = (30.0, 44.0, 95.0, 150.0, 280.0)
 BEAMS = (72.0, 52.0, 28.0, 20.0, 12.0)  # arcmin
 W_INV = (2.0e-4, 1.2e-4, 5.0e-5, 5.0e-5, 1.5e-4)  # uK^2 sr per band
@@ -104,7 +102,7 @@ def main() -> None:
     fsky_real = mk.f_sky_of(mask)
     print("=" * 68)
     print(
-        f"  cut-sky σ(r) headline   fg={args.fg_model}  nside={args.nside}  "
+        f"  cut-sky σ(r)   fg={args.fg_model}  nside={args.nside}  "
         f"lmax={args.lmax}  f_sky={fsky_real:.3f}  nsims={args.nsims_cov}"
     )
     print("=" * 68)

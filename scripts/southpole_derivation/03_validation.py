@@ -1,17 +1,15 @@
-"""Stop 5 visualization: deck-schedule design landscape.
+"""Bar chart of |h_k|^2 at the South Pole boresight for four deck schedules, k = 1-10.
 
-Bars of |h_k|^2 vs k for four representative deck distributions,
-showing how schedule choice maps onto the survival pattern of spin
-moments at the South Pole boresight:
+* one deck: |h_k| = 1 for all k;
+* two decks at 0 and 180 deg: odd k vanish;
+* BICEP 4-deck (68, 113, 248, 293 deg): odd k and k = 4 vanish, |h_2| = 1/sqrt(2);
+* BICEP Array 8-deck (45 deg steps): k = 1-7 vanish, |h_8| = 1.
 
-* single deck (no diversity): |h_k| = 1 for all k.
-* two decks at 0, 180 deg: nulls all odd k.
-* BICEP 4-deck schedule (68, 113, 248, 293): nulls {1, 3, 4, 5, 7, ...}
-  but leaves |h_2| = 1/sqrt(2). h_2 (-> differential gain) survives.
-* BICEP Array 8-deck schedule (multiples of 45 deg + 23 deg offset):
-  nulls k = 1..7, leaves |h_8| = 1.
+Shading marks the orders that couple to differential pointing (1), gain (2) and ellipticity
+(4) in Wallis et al. 2017 (arXiv:1604.02290). Writes 03_validation.png next to this script,
+for 03_validation.md. No options.
 
-Run:
+Usage:
     pixi run python scripts/southpole_derivation/03_validation.py
 """
 from __future__ import annotations
@@ -62,7 +60,6 @@ def main() -> None:
     ax.grid(axis="y", alpha=0.3)
     ax.legend(loc="upper right", fontsize=9, frameon=True)
 
-    # Annotate the Wallis 2017 contamination orders.
     for k_target in (1, 2, 4):
         ax.axvspan(k_target - 0.45, k_target + 0.45, alpha=0.07, color="red",
                    zorder=0)
