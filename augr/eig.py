@@ -222,9 +222,12 @@ class HLEIGContext:
 
         ``sigma_prior_r`` is the Gaussian r-prior 1sigma (sets the data distribution the
         outer MC averages over and the KL reference). The r-grid spans
-        ``r_fid +/- n_sigma_grid * sigma_prior_r`` (so it contains the prior draws); use a
-        weak prior (``sigma_prior_r`` a few x the expected sigma(r)) so the grid resolves the
-        posterior. ``prior_sig`` defaults to ``{"A_lens": 0.25, "A_res": 0.3}`` (augr's
+        ``r_fid +/- n_sigma_grid * sigma_prior_r`` (so it contains the prior draws). Use a
+        ``sigma_prior_r`` of at most ~5x the expected sigma(r), not a broad physical prior: a wide
+        one leaves the posterior between grid points, where the EIG only measures the grid
+        spacing, and draws skies with negative total power, where HL has no meaning (so more
+        grid points do not help). :func:`hl_eig_from_external_cov` checks both. Compare
+        designs, or HL with Gaussian, at one common ``sigma_prior_r``. ``prior_sig`` defaults to ``{"A_lens": 0.25, "A_res": 0.3}`` (augr's
         nuisance priors).
 
         **Resolution discipline.** The EIG magnitude (a KL, unlike coverage's PIT) is
@@ -233,7 +236,7 @@ class HLEIGContext:
         uniform ``+/- n_sigma_nuis * prior`` grid resolves a nuisance only when its posterior
         is not much narrower than its prior; a tightly-constrained nuisance (e.g. ``A_lens``
         in non-delensed mode) needs a large ``n_nuis_grid``. Prefer delensed mode (``A_lens``
-        removed) + floating ``A_res`` (degenerate with r -> wide posterior). Always confirm
+        removed) + floating ``A_res`` (degenerate with r -> wide posterior). Confirm
         convergence by doubling ``n_nuis_grid`` (the gate in ``tests/test_hl_eig.py``).
         """
         from augr import sbc
@@ -316,6 +319,70 @@ class HLEIGResult:
     edge_frac: (
         float  # mean posterior mass in the outermost grid points (grid-width check)
     )
+    grid: EIGGridCheck  # resolution of the grids and validity of the prior
+
+
+# Limits of EIGGridCheck, measured on the linear-Gaussian case with a known EIG
+# (tests/test_hl_eig.py): r spacing 1.5 sigma is good to 2e-4 nats and 3 sigma to 0.04;
+# nuisance spacing 2 conditional sigma to 0.01 (Gaussian) / 0.03 (HL), 4 sigma to 0.07 / 0.18.
+_MAX_R_SPACING = 1.0
+_MAX_NUIS_SPACING = 2.0
+_MAX_NEGATIVE_FRAC = 0.05
+
+
+@dataclass(frozen=True)
+class EIGGridCheck:
+    """Whether an :class:`HLEIGContext`'s grids and r prior suit a given covariance.
+
+    r_spacing : r-grid spacing / marginal posterior sigma(r) (linear-Gaussian).
+    nuis_spacing : largest nuisance-grid spacing / conditional posterior sigma.
+    negative_frac : fraction of prior draws whose model bandpower is <= 0 in some bin.
+    """
+
+    r_spacing: float
+    nuis_spacing: float
+    negative_frac: float
+
+    def problems(self) -> list[str]:
+        """What to change, one sentence per limit exceeded (empty: usable)."""
+        out = []
+        if self.r_spacing > _MAX_R_SPACING:
+            out.append(
+                f"the r-grid spacing is {self.r_spacing:.3g}x the posterior sigma(r) (limit "
+                f"{_MAX_R_SPACING:g}): reduce sigma_prior_r (at most ~5x sigma(r)), or raise n_grid"
+            )
+        if self.nuis_spacing > _MAX_NUIS_SPACING:
+            out.append(
+                f"the nuisance-grid spacing is {self.nuis_spacing:.3g}x the conditional "
+                f"posterior sigma (limit {_MAX_NUIS_SPACING:g}): raise n_nuis_grid"
+            )
+        if self.negative_frac > _MAX_NEGATIVE_FRAC:
+            out.append(
+                f"{self.negative_frac:.0%} of the prior draws have a negative model bandpower "
+                f"(limit {_MAX_NEGATIVE_FRAC:.0%}): reduce sigma_prior_r"
+            )
+        return out
+
+
+def _check_eig_grid(cov, ctx: HLEIGContext, mean_draws) -> EIGGridCheck:
+    """:class:`EIGGridCheck` at ``cov`` for the prior draws ``mean_draws`` ``(n, n_bins)``."""
+    cols, prec, steps = [np.asarray(ctx.t_r)], [ctx.sigma_prior_r**-2], []
+    for name, t, axis in (
+        ("A_lens", ctx.t_l, ctx.nuis.al_axis), ("A_res", ctx.t_res, ctx.nuis.ares_axis)
+    ):
+        if name in ctx.floated:
+            cols.append(np.asarray(t))
+            prec.append(ctx.prior_sig[name] ** -2)
+            steps.append(float(np.diff(np.asarray(axis)).max()))
+    j = np.stack(cols, axis=1)
+    fisher = j.T @ np.linalg.solve(np.asarray(cov), j) + np.diag(prec)
+    sigma_r = np.sqrt(np.linalg.inv(fisher)[0, 0])
+    conditional = 1.0 / np.sqrt(np.diag(fisher)[1:])
+    return EIGGridCheck(
+        r_spacing=float((ctx.r_grid[1] - ctx.r_grid[0]) / sigma_r),
+        nuis_spacing=float(np.max(np.asarray(steps) / conditional, initial=0.0)),
+        negative_frac=float(np.mean(np.any(np.asarray(mean_draws) <= 0.0, axis=1))),
+    )
 
 
 def _grid_eig(marg_col, logprior_r, log_w):
@@ -342,6 +409,7 @@ def hl_eig_from_external_cov(
     key,
     n_outer: int = 256,
     return_diagnostics: bool = False,
+    check: bool = True,
 ):
     """r-marginal HL EIG ``E_d[ KL(P_HL(r|d) || prior_r) ]`` -- nested MC + grid quadrature.
 
@@ -351,6 +419,11 @@ def hl_eig_from_external_cov(
     the sbc nuisance-marginalizer per draw, and KL-reduces the HL r-posterior against the
     r-prior. Returns the scalar HL EIG (to be MAXIMIZED), or an :class:`HLEIGResult` with the
     CRN-paired Gaussian EIG + diagnostics when ``return_diagnostics``.
+
+    Raises ``ValueError`` when the context's grids are too coarse for this covariance or
+    its r prior reaches negative bandpowers (:class:`EIGGridCheck`); the result would then
+    describe the grid, not the design. ``check=False`` computes it anyway, for convergence
+    studies; the check is still in the returned diagnostics.
     """
     from augr import sbc
     from augr.likelihood.gaussian import GaussianLikelihood
@@ -397,6 +470,9 @@ def hl_eig_from_external_cov(
         + d_al[:, None] * ctx.t_l[None, :]
         + d_ar[:, None] * ctx.t_res[None, :]
     )
+    grid = _check_eig_grid(cov, ctx, mean_n)
+    if check and (problems := grid.problems()):
+        raise ValueError("HL-EIG grid unsuitable for this covariance: " + "; ".join(problems))
     chol = jnp.linalg.cholesky(cov)
     z = jax.random.normal(k_z, (n_outer, n_bins))
     draws = mean_n + z @ chol.T
@@ -420,6 +496,7 @@ def hl_eig_from_external_cov(
         eig_gauss=float(eig_g),
         stderr_gauss=float(se_g),
         edge_frac=edge_frac,
+        grid=grid,
     )
 
 

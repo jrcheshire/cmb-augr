@@ -342,15 +342,19 @@ def test_design_objective_grad_and_eig_sigma_r_equivalence():
 
 
 def _hl_eig_ctx(lmax):
-    """An HLEIGContext matching the tiny cut-sky config's binning (residual template, A_res)."""
+    """An HLEIGContext matching the tiny cut-sky config's binning (residual template, A_res).
+
+    The template (~5% of the cleaned bandpowers) and the r prior (1.7x the posterior
+    sigma(r) of 1.7e-4) pass ``EIGGridCheck`` at this config's covariance.
+    """
     ell = np.arange(2, lmax + 1, dtype=float)
     return HLEIGContext.build(
         template_ells=ell,
-        template_cl=(ell / 5.0) ** -2.4,
+        template_cl=1e-7 * (ell / 5.0) ** -2.4,
         f_sky=0.6,
         r_fid=0.0,
         floated=frozenset({"A_res"}),
-        sigma_prior_r=0.05,
+        sigma_prior_r=3e-4,
         n_grid=400,
         n_nuis_grid=41,
         ell_max=lmax,
@@ -361,8 +365,10 @@ def _hl_eig_ctx(lmax):
 
 @pytest.mark.slow
 def test_hl_eig_through_cutsky_forward():
-    """4d: HL-EIG runs end-to-end on the MC covariance; finite, positive, and not wider than
-    the Gaussian EIG beyond MC error (HL widens sigma(r) -> HL-EIG <= Gaussian-EIG)."""
+    """4d: HL-EIG runs end-to-end on the MC covariance. The Gaussian column matches the exact
+    linear-Gaussian EIG, and HL does not exceed it beyond MC error."""
+    from test_hl_eig import _analytic_marginal_mi
+
     mc_ctx, _opt_ctx, cleaner = _setup(12)
     hl_ctx = _hl_eig_ctx(24)
     w_inv = w_inv_from_noise_design(
@@ -381,6 +387,8 @@ def test_hl_eig_through_cutsky_forward():
     )
     assert np.isfinite(res.eig_hl) and res.eig_hl > 0.0
     assert res.edge_frac < 1e-2
+    exact = _analytic_marginal_mi(hl_ctx, traced.covariance, hl_ctx.sigma_prior_r)
+    assert abs(res.eig_gauss - exact) < 4.0 * res.stderr_gauss, (res.eig_gauss, exact)
     # HL is the wider (more conservative) posterior, so its EIG does not exceed the Gaussian's
     # beyond the MC band.
     assert res.eig_hl <= res.eig_gauss + 4.0 * (res.stderr_hl + res.stderr_gauss)

@@ -149,13 +149,54 @@ def test_nuisance_grid_converges():
             frac=0.05, n_grid=200, n_nuis_grid=nn, floated=floated
         )
         res = hl_eig_from_external_cov(
-            cov, mean_bp, ctx, key=jax.random.PRNGKey(7), n_outer=1500, return_diagnostics=True
+            cov, mean_bp, ctx, key=jax.random.PRNGKey(7), n_outer=1500, return_diagnostics=True,
+            check=False,  # the coarse grids are the point
         )
         mi = _analytic_marginal_mi(ctx, cov, sigma_prior_r)
         diffs.append((abs(res.eig_gauss - mi), res.stderr_gauss))
     # monotone improvement, and the finest grid is within the MC band.
     assert diffs[0][0] > diffs[1][0] > diffs[2][0], diffs
     assert diffs[2][0] < 4.0 * diffs[2][1] + 0.02, diffs
+
+
+def test_grid_check_refuses_a_saturated_r_grid():
+    """A prior 1000x the posterior leaves the posterior between grid points: the EIG then
+    tracks the grid spacing (doubling n_grid adds log 2), and the check refuses it."""
+    vals = []
+    for n_grid in (400, 800):
+        ctx, cov, mean_bp, sigma_prior_r = _build(
+            frac=0.05, ratio=1000.0, n_grid=n_grid, floated=frozenset()
+        )
+        kw = dict(key=jax.random.PRNGKey(0), n_outer=256)
+        with pytest.raises(ValueError, match=r"r-grid spacing.*negative model bandpower"):
+            hl_eig_from_external_cov(cov, mean_bp, ctx, **kw)
+        res = hl_eig_from_external_cov(
+            cov, mean_bp, ctx, return_diagnostics=True, check=False, **kw
+        )
+        vals.append(res.eig_gauss)
+    assert vals[1] < _analytic_marginal_mi(ctx, cov, sigma_prior_r) - 1.0
+    np.testing.assert_allclose(vals[1] - vals[0], np.log(2.0), atol=0.05)
+
+
+def test_grid_check_measures_the_spacings():
+    """The reported r and nuisance spacings are in units of the exact posterior widths, and
+    each limit is enforced on its own."""
+    ctx, cov, mean_bp, _sp = _build(
+        frac=0.05, n_grid=200, n_nuis_grid=21, floated=frozenset({"A_res"})
+    )
+    kw = dict(key=jax.random.PRNGKey(0), n_outer=64)
+    grid = hl_eig_from_external_cov(
+        cov, mean_bp, ctx, return_diagnostics=True, check=False, **kw
+    ).grid
+    sigma_r = _analytic_sigma_post(ctx, cov, ctx.sigma_prior_r)
+    np.testing.assert_allclose(grid.r_spacing, (ctx.r_grid[1] - ctx.r_grid[0]) / sigma_r)
+    t = np.asarray(ctx.t_res)
+    conditional = (t @ np.linalg.solve(cov, t) + PRIOR_SIG["A_res"] ** -2) ** -0.5
+    np.testing.assert_allclose(grid.nuis_spacing, 2 * 5 * PRIOR_SIG["A_res"] / 20 / conditional)
+    assert grid.r_spacing < 1.0 and grid.negative_frac == 0.0 and grid.nuis_spacing > 2.0
+    with pytest.raises(ValueError, match="raise n_nuis_grid") as err:
+        hl_eig_from_external_cov(cov, mean_bp, ctx, **kw)
+    assert "r-grid" not in str(err.value)
 
 
 def test_stderr_scales_with_n_outer():

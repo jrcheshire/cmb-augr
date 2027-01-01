@@ -25,7 +25,7 @@ Two σ estimates at a located maximum:
 Both are generic over a scalar ``log_prob(u)`` of the *unconstrained* free vector
 (the same surface :class:`~augr.likelihood.posterior.Posterior` exposes), so they are
 unit-testable against synthetic quadratics. The profile reuses
-:func:`augr.likelihood.mle.run_mle_search` (nan-safe best-of-n) for the inner refits.
+:func:`augr.likelihood.mle.run_mle` (best finite start) for the inner refits.
 
 Spaces: the curvature Hessian and the inner refits live in the posterior's
 *unconstrained* space; under the default identity transform that equals physical
@@ -36,6 +36,7 @@ for the bounded params — not applied (the default config is unbounded).
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Callable, Sequence
 
 import equinox as eqx
@@ -43,7 +44,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from augr.likelihood.mle import make_dithered_starts, run_mle_search
+from augr.likelihood.mle import MLEResult, make_dithered_starts, run_mle
 
 
 class FisherAtMLE(eqx.Module):
@@ -143,11 +144,13 @@ def compute_profile_sigma(
     """Profile-likelihood σ for one free parameter.
 
     Scans ``target`` on a grid spanning ``±n_sigma · fisher_sigma[target]`` (in
-    *physical* units), profiles out the other free parameters at each grid point via
-    :func:`augr.likelihood.mle.run_mle_search`, and fits a parabola to the
+    *physical* units), profiles out the other free parameters at each grid point with
+    :func:`augr.likelihood.mle.run_mle` (``scale`` = their ``fisher_sigma``; best finite
+    value over ``n_search`` starts), and fits a parabola to the
     ``Δ(-log P)`` curve to read off σ. Non-Gaussian-robust (uses log_prob values, not
     the Hessian), so it works for the Hamimeche-Lewis likelihood where the
-    Hessian-at-MLE is NaN.
+    Hessian-at-MLE is NaN. Warns if a grid
+    point used in the parabola fit did not converge.
 
     Parameters
     ----------
@@ -162,8 +165,8 @@ def compute_profile_sigma(
         starting point for the inner refits.
     fisher_sigma
         ``(n_free,)`` marginal σ per free parameter (e.g. ``sqrt(diag(fisher_cov))``);
-        sets the grid half-width (``n_sigma·σ_target``) and the inner dither
-        (``inner_scale·σ`` on the other params).
+        sets the grid half-width (``n_sigma·σ_target``), the inner dither
+        (``inner_scale·σ`` on the other params) and the inner fits' parameter scale.
     transform
         The (elementwise) bijector mapping unconstrained ↔ physical (e.g.
         :class:`~augr.likelihood.prior.PositivityTransform`); identity by default.
@@ -203,22 +206,32 @@ def compute_profile_sigma(
     grid = np.linspace(v0 - half_width, v0 + half_width, n_grid)
 
     u_red0 = x_mle[other_idx_arr]
-    dither_red = inner_scale * fisher_sigma[other_idx_arr]
+    sigma_red = fisher_sigma[other_idx_arr]
+    dither_red = inner_scale * sigma_red
+
+    # The grid value and the start are arguments, so one compiled fit serves them all.
+    @jax.jit
+    def fit(u_t: jax.Array, init: jax.Array) -> MLEResult:
+        def reduced(u_red: jax.Array) -> jax.Array:
+            u_full = (
+                jnp.zeros(n_free, dtype=x_mle.dtype).at[t].set(u_t).at[other_idx_arr].set(u_red)
+            )
+            return log_prob(u_full)
+
+        return run_mle(reduced, init, scale=sigma_red, max_iter=max_iter, g_tol=g_tol)
 
     logp_profile = np.empty(n_grid, dtype=np.float64)
+    converged = np.zeros(n_grid, dtype=bool)
     for i, v in enumerate(grid):
         # Fixed unconstrained component for this grid value (elementwise transform).
         u_t = transform.inverse(x_mle_phys.at[t].set(v))[t]
 
-        def reduced(u_red: jax.Array, _u_t: jax.Array = u_t) -> jax.Array:
-            u_full = (
-                jnp.zeros(n_free, dtype=x_mle.dtype).at[t].set(_u_t).at[other_idx_arr].set(u_red)
-            )
-            return log_prob(u_full)
-
         inits = make_dithered_starts(u_red0, dither_red, n_search, jax.random.fold_in(key, i))
-        res = run_mle_search(reduced, inits, max_iter=max_iter, g_tol=g_tol)
-        logp_profile[i] = float(res.best.log_prob)
+        fits = [fit(u_t, x0) for x0 in inits]
+        logps = np.asarray([float(f.log_prob) for f in fits])
+        j = int(np.argmax(np.where(np.isfinite(logps), logps, -np.inf)))
+        logp_profile[i] = logps[j]
+        converged[i] = bool(fits[j].converged)
 
     peak = float(np.nanmax(logp_profile))
     delta = peak - logp_profile  # Δ(-log P) ≥ 0
@@ -227,6 +240,14 @@ def compute_profile_sigma(
     window = np.isfinite(delta) & (delta < 2.0)
     if int(window.sum()) < 3:
         window = np.isfinite(delta)
+    n_bad = int(np.sum(window & ~converged))  # points outside the window do not enter sigma
+    if n_bad:
+        warnings.warn(
+            f"profile of {target!r}: the inner fit did not converge at {n_bad} of the "
+            f"{int(window.sum())} grid points used; sigma may be inaccurate (raise max_iter "
+            "or n_search).",
+            stacklevel=2,
+        )
 
     dxw = dx[window]
     d = delta[window]
