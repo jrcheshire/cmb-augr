@@ -127,8 +127,9 @@ def sigma_r_nuts(
         # mode. Then disperse the chains in a small cloud (½σ) around it; dither
         # widths are valid in the unconstrained space under the identity transform.
         mle_inits = draw_fisher_inits(x_fid, fisher_cov, transform, init_key, num_chains, scale=0.3)
-        mle = run_mle_search(post.log_prob, mle_inits)
-        dither = 0.5 * jnp.sqrt(jnp.diag(fisher_cov))
+        fisher_sigma = jnp.sqrt(jnp.diag(fisher_cov))
+        mle = run_mle_search(post.log_prob, mle_inits, scale=fisher_sigma)
+        dither = 0.5 * fisher_sigma
         u0 = make_dithered_starts(mle.best.x, dither, num_chains, mle_key)
         r_idx = list(post.free_names).index("r")
         mle_info = {
@@ -177,7 +178,7 @@ def profile_sigma_r(
 
     mle_key, prof_key = jax.random.split(key)
     mle_inits = draw_fisher_inits(x_fid, fisher_cov, transform, mle_key, n_search, scale=0.3)
-    mle = run_mle_search(post.log_prob, mle_inits)
+    mle = run_mle_search(post.log_prob, mle_inits, scale=fisher_sigma)
 
     prof = compute_profile_sigma(
         post.log_prob, post.free_names, "r", mle.best.x, fisher_sigma, transform, key=prof_key

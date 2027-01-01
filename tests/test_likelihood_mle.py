@@ -226,20 +226,19 @@ def _r_of(x_unconstrained, gp):
 
 @pytest.mark.slow
 def test_mle_recovers_fiducial_gaussian(gaussian_posterior):
-    # Recovery, not the convergence flag: the g_tol=1e-6 gate is unreachable on
-    # ill-conditioned foreground posteriors (a near-flat FG direction keeps the
-    # gradient ~0.05 even at the mode), so we check that the located point IS the
-    # Asimov optimum — r at the fiducial, log_prob at the peak (=0).
+    # Searched in units of the Fisher widths, a single start converges to the Asimov
+    # optimum: r at the fiducial, log_prob at the peak (= 0). Raw parameters stop at
+    # max_iter with the gradient still O(1).
     gp = gaussian_posterior
     u0 = draw_fisher_inits(
         gp["x_fid"], gp["fisher_cov"], gp["transform"], jax.random.PRNGKey(0), 1, scale=0.3
     )[0]
-    res = run_mle(gp["post"].log_prob, u0)
-    assert np.isfinite(float(res.log_prob))
-    assert float(res.log_prob) > -1e-2  # at the peak (max log_prob is 0 for Asimov)
-    # A single modest start stops at the FG-direction gradient floor ~1-2% of σ
-    # short of the exact mode; the multistart best-of-n below tightens this.
-    assert abs(_r_of(res.x, gp) - R_FID) < 5e-2 * gp["sigma_fisher"]
+    sigma = jnp.sqrt(jnp.diag(gp["fisher_cov"]))
+    res = run_mle(gp["post"].log_prob, u0, scale=sigma)
+    assert bool(res.converged)
+    assert float(res.log_prob) > -1e-7  # at the peak (max log_prob is 0 for Asimov)
+    assert abs(_r_of(res.x, gp) - R_FID) < 1e-3 * gp["sigma_fisher"]
+    assert not bool(run_mle(gp["post"].log_prob, u0).converged)
 
 
 @pytest.mark.slow
@@ -248,11 +247,14 @@ def test_mle_search_best_recovers_fiducial_gaussian(gaussian_posterior):
     inits = draw_fisher_inits(
         gp["x_fid"], gp["fisher_cov"], gp["transform"], jax.random.PRNGKey(2), 4, scale=0.3
     )
-    res = run_mle_search(gp["post"].log_prob, inits)
+    res = run_mle_search(
+        gp["post"].log_prob, inits, scale=jnp.sqrt(jnp.diag(gp["fisher_cov"]))
+    )
     assert res.all_x.shape[0] == 4
+    assert bool(jnp.all(res.all_converged))
     # best is the (nan-safe) argmax over the per-start log_probs.
     assert float(res.best.log_prob) == float(jnp.nanmax(res.all_log_prob))
-    assert abs(_r_of(res.best.x, gp) - R_FID) < 1e-2 * gp["sigma_fisher"]
+    assert abs(_r_of(res.best.x, gp) - R_FID) < 1e-3 * gp["sigma_fisher"]
 
 
 @pytest.mark.slow
@@ -264,9 +266,10 @@ def test_mle_initialized_nuts_converges(gaussian_posterior):
     inits = draw_fisher_inits(
         gp["x_fid"], gp["fisher_cov"], gp["transform"], k_search, 4, scale=0.3
     )
-    mle = run_mle_search(gp["post"].log_prob, inits)
+    sigma = jnp.sqrt(jnp.diag(gp["fisher_cov"]))
+    mle = run_mle_search(gp["post"].log_prob, inits, scale=sigma)
 
-    dither = 0.5 * jnp.sqrt(jnp.diag(gp["fisher_cov"]))
+    dither = 0.5 * sigma
     u0 = make_dithered_starts(mle.best.x, dither, 4, k_dither)
     positions, info = run_nuts_chains(
         gp["post"].log_prob,
