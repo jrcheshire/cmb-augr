@@ -1,8 +1,7 @@
-"""Stage-2 gate for augr.compsep_sims: per-band map calibration + differentiability.
+"""Tests of augr.compsep_sims: noise and CMB calibration of the band maps, gradients,
+foreground seeding and components, and the lensing/tensor split.
 
-The calibration gates (noise level, CMB+beam amplitude, additivity,
-differentiability in w_inv) need only healpy + ducc0 and stay in the fast suite.
-The PySM foreground path is gated behind importorskip + the slow marker.
+Tests that evaluate PySM maps are ``slow``.
 """
 
 from __future__ import annotations
@@ -43,7 +42,7 @@ def _bb(qu: np.ndarray, lmax: int) -> np.ndarray:
     iqu = np.zeros((3, qu.shape[-1]))
     iqu[1:] = qu
     cls = hp.anafast(iqu, lmax=lmax, pol=True)
-    return cls[2]  # [TT, EE, BB, TE, EB, TB] -> BB
+    return cls[2]  # [TT, EE, BB, TE, EB, TB]
 
 
 def _zero_sky(freqs, beams) -> BandSky:
@@ -134,7 +133,7 @@ def test_total_bb_is_sum_of_components() -> None:
     np.testing.assert_allclose(bb_total, bb_parts, rtol=0.10)
 
 
-# --- differentiability in w_inv (the allocation lever) ---------------------
+# --- differentiability in w_inv --------------------------------------------
 
 
 def test_assemble_grad_wrt_w_inv_matches_fd() -> None:
@@ -154,7 +153,7 @@ def test_assemble_grad_wrt_w_inv_matches_fd() -> None:
     np.testing.assert_allclose(g, fd, rtol=1e-5)
 
 
-# --- PySM foreground path (heavy; gated) -----------------------------------
+# --- PySM foreground path --------------------------------------------------
 
 
 @pytest.mark.slow
@@ -178,7 +177,7 @@ def test_generate_band_sky_with_pysm_foregrounds() -> None:
     fg = np.asarray(sky.fg_qu)
     assert np.all(np.isfinite(fg))
     assert not np.allclose(fg, 0.0)
-    # Synchrotron makes the 30 GHz foreground far brighter than the 100 GHz band.
+    # Synchrotron makes 30 GHz brighter than 100 GHz.
     bb30 = _bb(fg[0], lmax)
     bb100 = _bb(fg[1], lmax)
     ells = np.arange(lmax + 1)
@@ -209,19 +208,14 @@ def test_pysm_fg_iqu_tophat_changes_amplitude_but_stays_correlated() -> None:
     bp_iqu = pysm_fg_iqu(freqs, "d1s1", nside, fg_seed=0, bandpasses=bps)
     assert np.all(np.isfinite(bp_iqu))
     assert not np.allclose(bp_iqu, base)
-    # Bandpass integration of a near-fixed-SED template is ~a per-pixel rescale, so
-    # the spatial pattern stays highly correlated with the monochromatic map.
+    # Band-averaging a nearly fixed SED is close to an overall rescaling.
     corr = np.corrcoef(bp_iqu[0, 1].ravel(), base[0, 1].ravel())[0, 1]
     assert corr > 0.99
 
 
-# --- foreground seed reproducibility (CRN for the aperture sweep) -----------
-#
-# The load-bearing logic (which PySM component gets an explicit `seeds`, and that
-# the seed tracks `fg_seed`) is tested network-free against the preset dicts. The
-# actual map-level reproducibility is a slow test against an s6-only Sky -- only
-# the small synch alm/cl realization templates download, not the heavy GNILC dust
-# maps the full d10s6 path would pull.
+# --- foreground seed reproducibility (common random numbers) ----------------
+# The seed assignment is tested on the preset dicts without network; the maps are tested
+# (slow) on an s6-only Sky, whose templates are small.
 
 
 def test_seeded_component_config_seeds_only_realizations() -> None:
@@ -230,10 +224,9 @@ def test_seeded_component_config_seeds_only_realizations() -> None:
     from augr.compsep_sims import _seeded_component_config
 
     cfg = _seeded_component_config("d10s6", fg_seed=0)
-    assert "seeds" in cfg["s6"]  # PowerLawRealization -> seeded for reproducibility
+    assert "seeds" in cfg["s6"]  # PowerLawRealization
     assert "seeds" not in cfg["d10"]  # ModifiedBlackBody is a fixed template
 
-    # Fixed-template models have no stochastic component -> nothing is seeded.
     for model in ("d1s1", "d10s5"):
         cfg_fixed = _seeded_component_config(model, fg_seed=0)
         assert all("seeds" not in c for c in cfg_fixed.values())
@@ -249,7 +242,7 @@ def test_seeded_component_config_seed_varies_with_fg_seed() -> None:
 
 
 def test_seeded_component_config_does_not_mutate_presets() -> None:
-    """Deep-copy guard: the global PRESET_MODELS dict is never mutated."""
+    """PySM's global PRESET_MODELS dict is not mutated."""
     pytest.importorskip("pysm3")
     from pysm3.sky import PRESET_MODELS
 
@@ -261,12 +254,8 @@ def test_seeded_component_config_does_not_mutate_presets() -> None:
 
 
 def test_component_seeds_are_the_combined_presets_seeds() -> None:
-    """Per-component generation reuses the seeds each component has in the preset.
-
-    Also pins the collision ``fg_seed_offset`` exists for: at offset 0, d11 (the
-    first component of d11s6) gets [s, s+1, s+2], the seeds the CMB draws reseed
-    numpy with (B lensing, E, B tensor).
-    """
+    """Per-component generation reuses the seeds each component has in the combined preset,
+    and the components share no seed."""
     pytest.importorskip("pysm3")
     from augr.compsep_sims import _component_seeds, _seeded_component_config
 
@@ -279,12 +268,10 @@ def test_component_seeds_are_the_combined_presets_seeds() -> None:
 
 @pytest.mark.slow
 def test_fg_components_sum_to_the_total_and_redraw_bitwise() -> None:
-    """Components sum to the combined preset's foreground; a redraw is a fresh build.
+    """Components sum to ``_fg_eb_alm`` to 1e-14 of the largest alm (measured <= 2.2e-16).
 
-    Sum vs ``_fg_eb_alm`` measured 1.5e-16 (d1s1) and <= 2.2e-16 (d11s6) relative
-    to the largest alm; gated at 1e-14. The redraw (construct once, then
-    ``draw_realization`` per seed) is bit-identical to building at that seed, which
-    is what catches a wrong field order in ``_REALIZATION_FIELDS``.
+    ``draw_realization`` per seed is bit-identical to building at that seed, which would
+    fail for a wrong field order in ``_REALIZATION_FIELDS``.
     """
     pytest.importorskip("pysm3")
     from augr.compsep_sims import _fg_eb_alm, fg_eb_alm_components
@@ -307,12 +294,12 @@ def test_fg_components_sum_to_the_total_and_redraw_bitwise() -> None:
 
 @pytest.mark.slow
 def test_co_lines_bandpass_matches_pysm() -> None:
-    """The delta-line path reproduces PySM's own bandpass integration of ``co3``.
+    """The delta-line path reproduces PySM's own bandpass integration of ``co3`` to 1e-14
+    (measured 3.7e-16) in I, Q, U.
 
-    PySM 3.4.2's integrator calls ``np.trapz`` (removed in numpy 2.0), shimmed here
-    for the reference only. Measured max relative error <= 3.7e-16 in I, Q, U across
-    a line well inside a band (223 GHz), lines on soft edges (129, 268 GHz) and a
-    hard top-hat (108 GHz); gated at 1e-14. A band holding no line is exactly zero.
+    Bands: a line well inside (223 GHz), lines on soft edges (129, 268 GHz) and a hard
+    top-hat (108 GHz). A band holding no line is exactly zero. PySM 3.4.2 calls
+    ``np.trapz`` (removed in numpy 2.0), shimmed here for the reference only.
     """
     pysm3 = pytest.importorskip("pysm3")
     import pysm3.units as u
@@ -380,9 +367,7 @@ def test_ame_co_components_sum_to_the_total() -> None:
 def test_s6_realization_reproducible_and_seed_varying() -> None:
     """s6 small scales are bit-identical at a fixed fg_seed and differ across seeds.
 
-    This is the core of the CRN fix: with the preset default (seeds=None) s6
-    reseeds numpy from entropy at construction, so the realization is neither
-    reproducible nor held fixed across apertures. The injected seeds make it both.
+    PySM's preset default (seeds=None) draws them from entropy, so the seeds are injected.
     """
     pysm3 = pytest.importorskip("pysm3")
     import pysm3.units as u
@@ -392,7 +377,6 @@ def test_s6_realization_reproducible_and_seed_varying() -> None:
     nside = 16
 
     def synch_emission(seed: int) -> np.ndarray:
-        # s6-only Sky -> downloads just the synch realization templates, no dust.
         cfg = {"s6": _seeded_component_config("d10s6", seed)["s6"]}
         sky = pysm3.Sky(nside=nside, component_config=cfg)
         return np.asarray(sky.get_emission(23.0 * u.GHz).value)
@@ -402,16 +386,13 @@ def test_s6_realization_reproducible_and_seed_varying() -> None:
     a1 = synch_emission(1)
 
     assert np.all(np.isfinite(a0))
-    np.testing.assert_array_equal(a0, a0_again)  # same seed -> bit-identical
-    assert not np.allclose(a0, a1)  # different seed -> different realization
+    np.testing.assert_array_equal(a0, a0_again)
+    assert not np.allclose(a0, a1)
 
 
-# --- harmonic-sky reuse across apertures (the aperture-sweep cost fix) ------
-#
-# harmonic_sky() builds the aperture-independent CMB + FG harmonic sky once;
-# beam_harmonic_sky() applies the per-aperture beam. The aperture sweep relies on
-# beaming one shared harmonic sky giving bit-identical results to regenerating the
-# sky from scratch at each aperture.
+# --- harmonic-sky reuse across apertures ------------------------------------
+# harmonic_sky() builds the beam-independent CMB + FG alm once; beam_harmonic_sky()
+# applies the beams and must be bit-identical to generating the sky at those beams.
 
 
 def test_beam_harmonic_sky_matches_generate_band_sky_cmb_only() -> None:
@@ -435,7 +416,7 @@ def test_beam_harmonic_sky_matches_generate_band_sky_cmb_only() -> None:
         )
         np.testing.assert_array_equal(np.asarray(reused.cmb_qu), np.asarray(fresh.cmb_qu))
         np.testing.assert_array_equal(np.asarray(reused.fg_qu), np.asarray(fresh.fg_qu))
-        assert np.allclose(np.asarray(reused.fg_qu), 0.0)  # CMB-only -> no foreground
+        assert np.allclose(np.asarray(reused.fg_qu), 0.0)
 
 
 def test_beam_harmonic_sky_rejects_wrong_band_count() -> None:
@@ -449,7 +430,7 @@ def test_beam_harmonic_sky_rejects_wrong_band_count() -> None:
 
 @pytest.mark.slow
 def test_beam_harmonic_sky_matches_generate_band_sky_with_fg() -> None:
-    """Foreground path too: shared harmonic sky beamed == fresh, at two apertures."""
+    """As the CMB-only test, with d1s1 foregrounds."""
     pytest.importorskip("pysm3")
     spectra = CMBSpectra()
     nside, lmax = 32, 64
@@ -475,12 +456,8 @@ def test_beam_harmonic_sky_matches_generate_band_sky_with_fg() -> None:
 
 @pytest.mark.slow
 def test_static_fg_matches_per_seed_generation_and_refuses_stochastic() -> None:
-    """The once-generated foreground is exactly what every seed would draw.
-
-    Checked against PySM itself at a nonzero seed, since the FG-once path is only
-    correct because fixed-template presets ignore ``fg_seed``; the stochastic presets
-    must be classified as such and refused.
-    """
+    """Fixed-template presets ignore ``fg_seed``, so ``static_fg_eb_alm`` equals the foreground
+    generated at any seed bitwise; stochastic presets are refused."""
     pytest.importorskip("pysm3")
     from augr.compsep_sims import _fg_eb_alm
 
@@ -496,16 +473,13 @@ def test_static_fg_matches_per_seed_generation_and_refuses_stochastic() -> None:
         static_fg_eb_alm(freqs, "d10s6", lmax, nside)
 
 
-# --- lensing/tensor split + the delensing lens_scale knob ---------------------
-#
-# The split exists so a delensing design knob can rescale the sims' lensing B
-# in-trace (mc_cutsky_cov_traced(cl_bb_res=...)). These gates pin the two
-# properties that make that safe: the split reproduces the un-split realization,
-# and scaling touches ONLY the lensing part (never the tensor signal, i.e. r).
+# --- lensing/tensor split + lens_scale ---------------------------------------
+# The split lets delensing rescale the sims' lensing B in-trace
+# (mc_cutsky_cov_traced(cl_bb_res=...)) without touching the tensor signal.
 
 
 def test_cmb_b_alm_split_reproduces_unsplit_at_r0() -> None:
-    """At r=0 the lensing component IS the un-split draw, bit for bit, and no tensor."""
+    """At r=0 the lensing component equals the un-split draw bitwise and the tensor is zero."""
     sp = CMBSpectra()
     b_lens, b_tens = cmb_b_alm_split(sp, 0.0, LMAX, seed=3)
     np.testing.assert_array_equal(np.asarray(b_lens), np.asarray(cmb_b_alm(sp, 0.0, LMAX, seed=3)))
@@ -513,11 +487,7 @@ def test_cmb_b_alm_split_reproduces_unsplit_at_r0() -> None:
 
 
 def test_cmb_b_alm_split_tensor_scales_as_sqrt_r() -> None:
-    """The tensor component is the same realization scaled by sqrt(r): 4x r -> 2x alm.
-
-    Fixes the amplitude convention, not just the shape -- a tensor draw that
-    ignored r, or doubled it, would pass a power-spectrum-only check at one r.
-    """
+    """The tensor component is one realization scaled by sqrt(r): 4x r gives 2x alm."""
     sp = CMBSpectra()
     _l1, t1 = cmb_b_alm_split(sp, 0.01, LMAX, seed=5)
     _l4, t4 = cmb_b_alm_split(sp, 0.04, LMAX, seed=5)
@@ -525,11 +495,8 @@ def test_cmb_b_alm_split_tensor_scales_as_sqrt_r() -> None:
 
 
 def test_cmb_b_alm_split_components_are_independent_fields() -> None:
-    """Lensing and tensor B are drawn as independent realizations, not one scaled field.
-
-    They are physically independent, and a 100%-correlated pair would have the
-    right total power while giving the wrong sample covariance.
-    """
+    """Lensing and tensor B are independent realizations (|correlation| < 0.2); correlated
+    draws would give the wrong sample covariance."""
     sp = CMBSpectra()
     b_lens, b_tens = cmb_b_alm_split(sp, 0.1, LMAX, seed=7)
     x, y = np.asarray(b_lens), np.asarray(b_tens)
@@ -538,7 +505,7 @@ def test_cmb_b_alm_split_components_are_independent_fields() -> None:
 
 
 def test_harmonic_sky_split_lensing_totals_match_at_r0() -> None:
-    """split_lensing=True leaves the r=0 realization unchanged (it only adds bookkeeping)."""
+    """split_lensing=True leaves the r=0 realization bitwise unchanged."""
     kw = dict(spectra=CMBSpectra(), r_in=0.0, nside=NSIDE, lmax=LMAX, fg_model=None)
     plain = harmonic_sky((90.0, 150.0), cmb_seed=2, **kw)
     split = harmonic_sky((90.0, 150.0), cmb_seed=2, split_lensing=True, **kw)
@@ -549,7 +516,7 @@ def test_harmonic_sky_split_lensing_totals_match_at_r0() -> None:
 
 
 def test_lens_scale_one_is_bitwise_identity() -> None:
-    """lens_scale=1 must change nothing -- the delens-off path stays byte-identical."""
+    """lens_scale=1 changes nothing, bitwise."""
     hs = harmonic_sky(
         (90.0, 150.0), spectra=CMBSpectra(), r_in=0.05, nside=NSIDE, lmax=LMAX,
         fg_model=None, split_lensing=True,
@@ -560,11 +527,8 @@ def test_lens_scale_one_is_bitwise_identity() -> None:
 
 
 def test_lens_scale_zero_leaves_exactly_the_tensor_signal() -> None:
-    """lens_scale=0 removes the lensing B and leaves the tensor B untouched.
-
-    The gate that matters for r: perfect delensing must not scale the signal we
-    are trying to measure. Compared against beaming the tensor alm directly.
-    """
+    """lens_scale=0 removes the lensing B and leaves the tensor B: equal to beaming the
+    tensor alm directly, to 1e-10."""
     r_in = 0.05
     hs = harmonic_sky(
         (90.0, 150.0), spectra=CMBSpectra(), r_in=r_in, nside=NSIDE, lmax=LMAX,
@@ -580,7 +544,7 @@ def test_lens_scale_zero_leaves_exactly_the_tensor_signal() -> None:
 
 
 def test_lens_scale_without_split_raises() -> None:
-    """Scaling the total B would rescale r along with the lensing -- refuse, don't guess."""
+    """Without the split, lens_scale would rescale the tensor signal too, so it raises."""
     hs = harmonic_sky(
         (90.0, 150.0), spectra=CMBSpectra(), r_in=0.05, nside=NSIDE, lmax=LMAX,
         fg_model=None,
@@ -590,7 +554,7 @@ def test_lens_scale_without_split_raises() -> None:
 
 
 def test_lens_scale_is_differentiable() -> None:
-    """The rescale carries a gradient -- it is a design knob, not a preprocessing step."""
+    """The gradient of the map power in lens_scale matches the closed form to 1e-8."""
     hs = harmonic_sky(
         (90.0, 150.0), spectra=CMBSpectra(), r_in=0.0, nside=NSIDE, lmax=LMAX,
         fg_model=None, split_lensing=True,
@@ -601,7 +565,7 @@ def test_lens_scale_is_differentiable() -> None:
         return jnp.mean(sky.cmb_qu**2)
 
     g = float(jax.grad(power)(0.5))
-    # power ~ a^2 * const at r=0 (lensing is the only B), so d/da at 0.5 is > 0.
+    # power = a^2 * const at r=0 and E=0, where lensing is the only signal.
     np.testing.assert_allclose(g, 2.0 * 0.5 * float(power(1.0)), rtol=1e-8)
 
 

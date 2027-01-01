@@ -1,9 +1,6 @@
-"""Stage-0 gate for augr.sht: ducc0 HEALPix SHTs vs healpy + AD correctness.
-
-Validates (a) spin-0 and spin-2 synthesis against healpy alm2map, (b) that
-``adjoint_synthesis`` is the math adjoint of ``synthesis`` under the triangular
-alm inner product, and (c) that the ``custom_vjp`` reverse-mode gradient matches
-finite differences (exercising the m>0 ``2·conj`` convention).
+"""Tests of augr.sht: synthesis and analysis against healpy, the adjoint identity, the
+``custom_vjp`` gradients against finite differences, jht against ducc, and the memory of
+jht gradients. The module needs ducc0 and jht.
 """
 
 from __future__ import annotations
@@ -71,9 +68,9 @@ def test_ell_index_matches_healpy(lmax: int) -> None:
 
 
 def test_almxfl_matches_healpy_and_folds_no_window_table() -> None:
-    """almxfl == healpy.almxfl eagerly and under jit/vmap over NumPy windows (the needlet
-    path), and the compiled graph holds no (n_windows, Nlm) constant: the in-trace ℓ
-    index keeps XLA from folding ``window[ell]`` into a per-use table."""
+    """almxfl equals healpy.almxfl eagerly and under jit/vmap over NumPy windows, and the
+    compiled graph holds no (n_windows, Nlm) constant: the in-trace ℓ index keeps XLA from
+    folding ``window[ell]`` into a table."""
     rng = np.random.default_rng(11)
     alm = _random_alm(seed=12)[0]
     windows = rng.standard_normal((3, LMAX + 1))  # NumPy, as nilc.needlet_bands returns
@@ -122,11 +119,8 @@ def test_adjoint_synthesis_is_math_adjoint() -> None:
 
 
 def test_synthesis_vjp_matches_fd() -> None:
-    """jax.grad through synthesis (linear) must equal the exact finite difference.
-
-    Discriminating check on the m>0 2·conj VJP convention: loss(t) is quadratic
-    in real t, so the central difference is exact and grad must match it.
-    """
+    """jax.grad through synthesis equals the central difference, which is exact because
+    loss(t) is quadratic in t. Checks the 2·conj VJP convention at m>0."""
     alm0 = _random_alm(seed=6, ncomp=1)
     da = _random_alm(seed=7, ncomp=1)
 
@@ -141,7 +135,7 @@ def test_synthesis_vjp_matches_fd() -> None:
 
 
 def test_synthesis_jit_clean() -> None:
-    """synthesis is jittable (pure_callback lowers cleanly)."""
+    """synthesis under jit equals the eager result to 1e-12."""
     alm = _random_alm(seed=8, ncomp=1)
     out_eager = np.asarray(synthesis(alm, 0, LMAX, NSIDE))
     out_jit = np.asarray(jax.jit(lambda a: synthesis(a, 0, LMAX, NSIDE))(alm))
@@ -154,8 +148,7 @@ def test_synthesis_jit_clean() -> None:
 def _physical_alm(seed: int, ncomp: int, min_ell: int) -> np.ndarray:
     """Random alm with imag(m=0)=0 and modes below ``min_ell`` zeroed.
 
-    Spin-s transforms ignore alm with ℓ < s, so those slots are unrecoverable;
-    a band-limited *physical* field must have them zero for a round-trip test.
+    Spin-s transforms ignore alm with ℓ < s, so a round trip cannot recover them.
     """
     a = _random_alm(seed, ncomp=ncomp)
     a[:, _ell_of_alm(LMAX) < min_ell] = 0.0
@@ -163,7 +156,7 @@ def _physical_alm(seed: int, ncomp: int, min_ell: int) -> np.ndarray:
 
 
 def test_map2alm_spin0_matches_healpy() -> None:
-    """Our Jacobi iteration reproduces healpy.map2alm(iter=3, use_weights=False)."""
+    """map2alm(n_iter=3) reproduces healpy.map2alm(iter=3, use_weights=False) to 1e-10."""
     alm = _physical_alm(seed=10, ncomp=1, min_ell=0)
     m = synthesis(alm, 0, LMAX, NSIDE)
     rec = np.asarray(map2alm(m, 0, LMAX, NSIDE, n_iter=3))[0]
@@ -172,11 +165,11 @@ def test_map2alm_spin0_matches_healpy() -> None:
 
 
 def test_map2alm_recovers_bandlimited_spin0() -> None:
-    """map2alm inverts synthesis on a band-limited map (HEALPix quadrature)."""
+    """map2alm inverts synthesis on a band-limited map."""
     alm = _physical_alm(seed=11, ncomp=1, min_ell=0)
     m = synthesis(alm, 0, LMAX, NSIDE)
     rec = np.asarray(map2alm(m, 0, LMAX, NSIDE, n_iter=5))
-    # iter=5 at lmax=2*nside: observed max-relerr ~8e-7.
+    # measured 8e-7
     relerr = np.max(np.abs(rec - alm)) / np.max(np.abs(alm))
     assert relerr < 5e-6
 
@@ -186,7 +179,7 @@ def test_map2alm_recovers_bandlimited_spin2() -> None:
     alm = _physical_alm(seed=12, ncomp=2, min_ell=2)
     qu = synthesis(alm, 2, LMAX, NSIDE)
     rec = np.asarray(map2alm(qu, 2, LMAX, NSIDE, n_iter=5))
-    # iter=5 at lmax=2*nside: observed max-relerr ~4e-7.
+    # measured 4e-7
     relerr = np.max(np.abs(rec - alm)) / np.max(np.abs(alm))
     assert relerr < 5e-6
 
@@ -210,38 +203,36 @@ def test_map2alm_vjp_matches_fd() -> None:
 
 
 def test_band_limit_default_is_conservative() -> None:
-    """band_limit ties lmax to nside; default is the conservative 2·nside."""
+    """band_limit returns factor·nside, with factor = 2 by default."""
     assert band_limit(128) == 256
     assert band_limit(256) == 512
-    assert band_limit(128, factor=3.0) == 384  # opt into the looser grid limit
+    assert band_limit(128, factor=3.0) == 384
 
 
 def test_check_band_limit_warns_past_grid_limit() -> None:
-    """The soft guard fires only above the HEALPix grid limit 3·nside − 1."""
+    """check_band_limit warns only above the HEALPix grid limit 3·nside − 1."""
     import warnings as _w
 
     nside = 128
-    # Conservative and grid-edge band limits are silent.
     with _w.catch_warnings():
         _w.simplefilter("error")
-        check_band_limit(band_limit(nside), nside)  # 2·nside
-        check_band_limit(3 * nside - 1, nside)  # exactly the grid limit
-    # One mode past the grid limit warns.
+        check_band_limit(band_limit(nside), nside)
+        check_band_limit(3 * nside - 1, nside)
     with pytest.warns(UserWarning, match="grid limit"):
         check_band_limit(3 * nside, nside)
 
 
-# --- ducc thread-count resolution (process-pool oversubscription guard) ----
+# --- ducc thread-count resolution ------------------------------------------
 
 
 def test_resolve_nthreads_env_and_explicit(monkeypatch) -> None:
     """Explicit nthreads>0 wins; nthreads=0 falls back to AUGR_SHT_NTHREADS (default 0)."""
     monkeypatch.delenv("AUGR_SHT_NTHREADS", raising=False)
-    assert _resolve_nthreads(0) == 0  # unset env → ducc all-threads
-    assert _resolve_nthreads(4) == 4  # explicit wins even with env unset
+    assert _resolve_nthreads(0) == 0  # ducc: all threads
+    assert _resolve_nthreads(4) == 4
     monkeypatch.setenv("AUGR_SHT_NTHREADS", "8")
-    assert _resolve_nthreads(0) == 8  # env caps when caller left the default
-    assert _resolve_nthreads(2) == 2  # explicit still wins over env
+    assert _resolve_nthreads(0) == 8
+    assert _resolve_nthreads(2) == 2
 
 
 def test_synthesis_result_invariant_to_thread_count(monkeypatch) -> None:
@@ -258,10 +249,9 @@ def test_synthesis_result_invariant_to_thread_count(monkeypatch) -> None:
 
 pytest.importorskip("jht")
 
-# jht's band-limit ceiling is lmax <= 1.5*nside (it raises above), narrower than
-# ducc's grid limit, so the parity config sits at the ceiling.
+# jht is validated for lmax <= 1.5*nside, so the parity config sits at that limit.
 _NS_P = 64
-_LMAX_P = 96  # = 1.5 * 64
+_LMAX_P = 96
 _NLM_P = alm_size(_LMAX_P)
 
 
@@ -277,7 +267,7 @@ def _random_alm_p(seed: int, ncomp: int = 1) -> np.ndarray:
 
 class TestBackendSelector:
     def test_default_matches_device(self) -> None:
-        # Device-aware default: jht on GPU/TPU, ducc on CPU. The env var overrides.
+        # jht on GPU/TPU, ducc on CPU, unless the environment variable overrides.
         assert get_sht_backend() == _default_backend()
         if jax.default_backend() == "cpu":
             assert _default_backend() == "ducc"
@@ -293,16 +283,12 @@ class TestBackendSelector:
         start = get_sht_backend()
         with pytest.raises(ValueError, match="unknown SHT backend"):
             set_sht_backend("s2fft")
-        assert get_sht_backend() == start  # failed set must not change the backend
+        assert get_sht_backend() == start
 
 
 class TestBackendParity:
-    """The jht backend matches ducc to fp64 — the swap is numerically exact.
-
-    Validated to ~1e-14 in a standalone probe; the gate here is rtol=1e-10.
-    Convention parity (alm packing, spin-2 (E,B)->(Q,U) sign, normalization) is
-    what these assert.
-    """
+    """The jht backend matches ducc in values, gradients and conventions (alm packing,
+    spin-2 (E,B)->(Q,U) sign, normalization)."""
 
     @staticmethod
     def _both(fn):
@@ -320,10 +306,8 @@ class TestBackendParity:
     def test_synthesis_spin2(self) -> None:
         alm = jnp.asarray(_random_alm_p(seed=1, ncomp=2))
         d, j = self._both(lambda: synthesis(alm, 2, _LMAX_P, _NS_P))
-        # ducc0 (C++) vs jht (JAX recursion) agree to ~4e-12 absolute on maps of
-        # magnitude ~50; per-element rtol blows up only at near-zero-crossing
-        # pixels, so the absolute floor carries the gate. Still catches O(1)
-        # convention bugs (wrong (E,B)->(Q,U) sign / normalization).
+        # Measured 4e-12 absolute on maps of magnitude ~50; the relative error is large
+        # only at pixels near zero, which atol covers.
         np.testing.assert_allclose(j, d, rtol=1e-7, atol=1e-9)
 
     def test_adjoint_spin0(self) -> None:
@@ -337,7 +321,8 @@ class TestBackendParity:
         np.testing.assert_allclose(j, d, rtol=1e-10, atol=1e-12)
 
     def test_map2alm_inherits_backend(self) -> None:
-        """map2alm composes synthesis+adjoint, so both backends are bit-identical."""
+        """map2alm, which composes synthesis and its adjoint, follows the selected backend;
+        the two agree to 1e-10."""
         alm = jnp.asarray(_random_alm_p(seed=2, ncomp=2))
 
         def _recover(backend):
@@ -348,8 +333,7 @@ class TestBackendParity:
         np.testing.assert_allclose(_recover("jht"), _recover("ducc"), rtol=1e-10, atol=1e-12)
 
     def test_grad_parity_through_real_roundtrip(self) -> None:
-        """The pipeline-relevant gradient (through map->alm->map on a REAL map)
-        matches between backends."""
+        """The gradient through map->alm->map on a real map matches between backends."""
         m = jnp.asarray(np.random.default_rng(8).standard_normal((2, 12 * _NS_P**2)))
 
         def scalar(x, backend):
@@ -363,13 +347,11 @@ class TestBackendParity:
 
 
     def test_grad_parity_free_complex_alm(self) -> None:
-        """grad w.r.t. a FREE (physical) complex alm agrees on every DOF.
+        """The gradient in a free complex alm agrees on every component, and its imaginary
+        part at m=0 is zero on both backends.
 
-        Both backends use the same transpose-pair custom_vjp, so the gradient's
-        non-physical m=0-imaginary component (which jht's native AD once left as
-        the ambient complex cotangent) is projected to zero on both. The input
-        must be physical (real m=0): the forwards themselves differ otherwise,
-        since jht's spin-2 assembly uses Im(alm[m=0]) and ducc ignores it."""
+        The input must have real m=0: jht's spin-2 synthesis uses Im(alm[m=0]) and ducc
+        ignores it, so the forwards differ otherwise."""
         a = jnp.asarray(_random_alm_p(seed=9, ncomp=2))
 
         def scalar(x, backend):
@@ -384,19 +366,16 @@ class TestBackendParity:
         assert np.all(g_j[:, m0].imag == 0.0) and np.all(g_d[:, m0].imag == 0.0)
 
 
-# --- jht memory gates: no (lmax+1, lmax+1, 2 nside) table in the gradient graph --
+# --- jht memory: no (lmax+1, lmax+1, 2 nside) table in the gradient graph --------
 #
-# jht's Legendre recursion is a lax.scan over l. Two mechanisms retain one
-# complex (lmax+1, lmax+1, 2*nside) table PER TRANSFORM (~nside^3 bytes; 156 GB at
-# nside=384 in the map-based design gradient, measured on GB200):
-#   1. reverse-mode AD through the scan stores each iteration's residuals;
-#   2. under grad of a lax.scan over sims, JAX partial-evaluates the body and
-#      hoists the recursion (it depends only on the grid) out of the sim loop,
-#      storing its per-l output stacked -- consumed by the loop as a constant.
-# The custom_vjp closes 1; a save-nothing checkpoint per kernel closes 2. Counts at
-# this fixture, measured 2026-09-12 on jaxht 0.2.0: native jht 36 / 44; custom_vjp
-# without augr's _opaque 0 / 44; both 0 / 0. Since jaxht 0.3.0 jht checkpoints each
-# kernel itself, so gate 2 reads 0 with or without _opaque (measured 2026-09-14).
+# jht's Legendre recursion is a lax.scan over l. Two mechanisms would retain one complex
+# (lmax+1, lmax+1, 2*nside) table per transform (memory ~ nside^3):
+#   1. reverse-mode AD through the scan stores each iteration's residuals; augr's
+#      custom_vjp avoids it;
+#   2. under grad of a lax.scan over sims, JAX partial-evaluates the body and hoists the
+#      recursion, which depends only on the grid, out of the loop as a stacked table; a
+#      save-nothing checkpoint per kernel (sht._opaque) avoids it. jaxht >= 0.3.0 also
+#      checkpoints its kernels, so the second test does not isolate augr's checkpoint.
 
 _NS_G, _LMAX_G, _NSIM_G = 16, 24, 4
 
@@ -423,17 +402,17 @@ def _alms_g(n: int) -> jnp.ndarray:
 
 
 def test_jht_grad_through_synthesis_keeps_no_recursion_tape() -> None:
-    """Mechanism 1: grad w.r.t. the alm stores no per-l recursion table."""
+    """Mechanism 1: the gradient in the alm stores no per-l recursion table."""
     with sht_backend("jht"):
         loss = lambda a: jnp.sum(synthesis(a, 2, _LMAX_G, _NS_G) ** 2)  # noqa: E731
         assert _table_count(lambda a: jax.grad(loss)(a), _alms_g(1)[0]) == 0
 
 
 def test_jht_synthesis_in_sim_scan_hoists_no_recursion_table() -> None:
-    """Mechanism 2: grad through lax.map over sims hoists no stacked recursion.
+    """Mechanism 2: the gradient through lax.map over sims hoists no stacked recursion.
 
-    The knob enters AFTER the transform (the production shape: a per-sim sky
-    that does not depend on the design), which is what invites the hoist."""
+    The parameter enters after the transform, as for a per-sim sky that does not depend on
+    the design; that is the case JAX would hoist."""
     with sht_backend("jht"):
 
         def loss(s, A):

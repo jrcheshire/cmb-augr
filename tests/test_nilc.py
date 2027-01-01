@@ -1,8 +1,6 @@
-"""Stage-3 intrinsic gates for augr.nilc: needlet algebra, ILC constraint, CMB
-transfer, the resolution->down-weighting coupling, and differentiability.
-
-All gates here are PySM-free (random/synthetic skies). The foreground-leakage
-validation on realistic PySM skies is Stage 5.
+"""Tests of augr.nilc on random and synthetic skies (no PySM): needlet algebra, ILC
+constraint, CMB transfer, down-weighting of coarse beams, ridge conditioning,
+vectorization and differentiability.
 """
 
 from __future__ import annotations
@@ -116,12 +114,12 @@ def test_cmb_transfer_is_unity() -> None:
     assert relerr < 2e-3
 
 
-# --- the load-bearing resolution -> down-weighting coupling -----------------
+# --- resolution -> down-weighting coupling ---------------------------------
 
 
 def test_coarse_band_downweighted_at_fine_scales() -> None:
-    """A coarse low-freq beam is deconvolved -> its noise inflates -> the ILC
-    down-weights it in the finest needlet band."""
+    """Deconvolving a coarse beam inflates its noise, so the ILC down-weights that
+    channel in the finest needlet band."""
     nside, lmax = 64, 128
     beams = [120.0, 10.0]  # band 0 very coarse, band 1 fine (common res = 10')
     sky = generate_band_sky(
@@ -208,8 +206,8 @@ def test_ilc_weights_masked_all_active_byte_identical():
 
 
 def test_ilc_weights_masked_matches_active_only_gather():
-    """Forced-exclusion: the masked solve == the explicit active-channel gather to fp64,
-    with inactive weights exactly 0 and the CMB constraint Σ_active w = 1 preserved."""
+    """The masked solve equals a solve over the active sub-block to 1e-10, with inactive
+    weights exactly 0 and Σ_active w = 1."""
     cov = _rand_spd(1, 6)
     ridge = 1e-10
     m = jnp.array([1.0, 0.0, 1.0, 1.0, 0.0, 1.0])
@@ -217,7 +215,6 @@ def test_ilc_weights_masked_matches_active_only_gather():
 
     w = _ilc_weights_masked(cov, m, ridge)
 
-    # reference: solve over the active sub-block only, then scatter back
     cov_aa = cov[np.ix_(idx, idx)]
     w_active = _ilc_weights_from_cov(_ridge(cov_aa, ridge))
     w_ref = np.zeros(6)
@@ -276,7 +273,7 @@ def test_clean_e_default_off_and_b_leg_byte_identical() -> None:
     assert r1.cleaned_e_alm is not None and r1.weights_e is not None
     np.testing.assert_array_equal(
         np.asarray(r1.cleaned_b_alm), np.asarray(r0.cleaned_b_alm)
-    )  # B leg unchanged by clean_e
+    )
     np.testing.assert_array_equal(np.asarray(r1.weights), np.asarray(r0.weights))
 
 
@@ -314,13 +311,8 @@ def test_cleaned_qu_and_project_e_raise_without_clean_e() -> None:
 
 
 def test_band_limit_keeps_weights_finite_at_extreme_beam_ratio() -> None:
-    """Regression for the small-aperture / high-ℓ deconvolution blow-up.
-
-    With a 200':5' beam pair the coarse channel would otherwise be deconvolved to
-    astronomical noise at the finest needlet band, spiking cond(C) and the ILC
-    weights. The band-limit mask excludes it there, so weights stay O(1) and the
-    cleaned map stays finite.
-    """
+    """With a 200':5' beam pair the band-limit mask drops the coarse channel from the finest
+    needlet band, where deconvolution would blow up its noise; weights stay O(1)."""
     nside, lmax = 64, 128
     beams = [200.0, 5.0]
     peaks = [8, 32, lmax]
@@ -335,14 +327,12 @@ def test_band_limit_keeps_weights_finite_at_extreme_beam_ratio() -> None:
     assert np.all(np.isfinite(np.asarray(res.cleaned_b_alm)))
 
 
-# --- cmb-augr #50: per-channel ridge + prewhitened solve ---------------------
+# --- per-channel ridge + prewhitened solve -----------------------------------
 #
-# Channel-space model of the O'Brient 24-band set (10-1000 GHz) at l~88: CMB (lensing
-# BB, r=0) + rank-1 dust + rank-1 synchrotron in CMB thermodynamic units + a
-# beam-deconvolved white-noise diagonal (4 K optics, N=100 detector scaling, 1.5 m
-# aperture; values from the JPL study's loading model). The diagonal spans 4e10, which
-# is the regime where the old arithmetic-mean-scaled ridge swamped the CMB-carrying
-# channels. Pure linear algebra: it exercises exactly the solvers the cleaners call.
+# Channel-space model of a 24-band set (10-1000 GHz) at l = 88: lensing BB (r=0) + rank-1
+# dust + rank-1 synchrotron in CMB thermodynamic units + a beam-deconvolved white-noise
+# diagonal (4 K optics, 1.5 m aperture). The covariance diagonal spans 4e10, where a
+# ridge scaled by the mean variance swamps the CMB-carrying channels.
 
 _NU_GHZ_24 = np.array([10, 20, 24, 28, 34, 41, 49, 58, 69, 83, 99, 118, 141, 169, 202,
                        241, 288, 344, 411, 491, 586, 701, 837, 1000], float)
@@ -383,12 +373,13 @@ def _wide_band_cov(sel):
 
 
 def _legacy_ridge(cov, ridge):
-    """The pre-#50 form: ``ridge * tr(C)/n * I`` -- the arithmetic-mean scaling."""
+    """Negative control: ``C + ridge * tr(C)/n * I``, a ridge scaled by the mean variance."""
     n = cov.shape[-1]
     return cov + ridge * jnp.trace(cov) / n * jnp.eye(n)
 
 
 def _resid_nk(w, fg_plus_n):
+    """Residual rms sqrt(D_l) of weights ``w`` in nK."""
     w = np.asarray(w)
     return 1e3 * np.sqrt(w @ fg_plus_n @ w / _PREF_88)
 
@@ -416,8 +407,8 @@ def test_whiten_unit_diagonal_and_roundtrip():
 
 
 def test_prewhitened_solves_match_direct_at_moderate_dynamic_range():
-    """At a diagonal spread fp64 handles unwhitened, whitening is a pure no-op: the plain,
-    masked and (see test_cmilc) constrained solves agree with the direct solve to 1e-12."""
+    """At a diagonal spread fp64 handles unwhitened (1e8), the plain and masked solves agree
+    with the direct solve to 1e-12 (constrained solve: test_cmilc)."""
     cov = _rand_spd(4, 6)
     scale = jnp.asarray(10.0 ** np.linspace(-2, 2, 6))
     cov = cov * scale[:, None] * scale[None, :]  # spread 1e8 on the diagonal
@@ -437,9 +428,8 @@ def test_prewhitened_solves_match_direct_at_moderate_dynamic_range():
 
 
 def test_wide_band_ridge_default_is_on_the_plateau():
-    """cmb-augr #50: at the 24-band set the library-default ridge (1e-10) must be
-    indistinguishable from ridge=0. Measured 2026-08-27: identical to 4 decimals at
-    1e-10 and 1e-6 (2.1751 nK); the old form cost 2.5x at 1e-10 and 54x at 1e-6."""
+    """On the 24-band set, ridges up to 1e-6 (default 1e-10) leave the residual within 1e-3
+    of ridge=0 (measured: identical to 4 decimals, 2.1751 nK)."""
     cov, fg_n = _wide_band_cov(np.ones(24, bool))
     m = jnp.ones(24)
     r0 = _resid_nk(_ilc_weights_masked(cov, m, 0.0), fg_n)
@@ -449,11 +439,9 @@ def test_wide_band_ridge_default_is_on_the_plateau():
 
 
 def test_wide_band_adding_channels_never_hurts_and_the_legacy_ridge_did():
-    """The violated invariant that exposed #50: a constrained MV estimator cannot get
-    worse when channels are added. New form: 24 ch beats 18 ch (<= 400 GHz) at the
-    default ridge; the retained legacy form is the negative control -- at 1e-10 it
-    made 24 ch 2.5x WORSE than 18 ch (measured 5.36 vs 2.38 nK), so this test cannot
-    silently stop discriminating."""
+    """A minimum-variance estimator cannot get worse when channels are added: 24 channels
+    beat the 18 at <= 400 GHz at the default ridge. Negative control: the mean-variance
+    ridge breaks this (measured 5.36 nK with 24 channels, 2.38 nK with 18)."""
     sel24 = np.ones(24, bool)
     sel18 = _NU_GHZ_24 <= 400
     cov24, fg24 = _wide_band_cov(sel24)
@@ -464,7 +452,7 @@ def test_wide_band_adding_channels_never_hurts_and_the_legacy_ridge_did():
     assert new24 <= new18, (new24, new18)
     legacy24 = _resid_nk(_ilc_weights_from_cov(_legacy_ridge(cov24, ridge)), fg24)
     assert legacy24 > 2.0 * new24, (legacy24, new24)  # measured 2.46x
-    assert legacy24 > new18  # the unphysical ordering the issue reported
+    assert legacy24 > new18  # unphysical: more channels, larger residual
 
 
 def test_masked_solve_ridge_applies_to_active_diagonal_only():
@@ -482,15 +470,8 @@ def test_masked_solve_ridge_applies_to_active_diagonal_only():
 
 
 def test_clean_e_does_not_touch_the_b_solution() -> None:
-    """``clean_e=True`` adds an E leg; it must not perturb the B one.
-
-    Load-bearing for the MASTER spectrum path, which reads only ``cleaned_b_alm``
-    and ``project()`` (the stored *B* weights). ``_global_weights`` consumes the B
-    needlet array alone, so the E leg is pure additional work there -- one more
-    full ``(J, n_band, npix)`` array and its recomposition per simulation. This
-    pins that, so the production config can drop it without a numerical argument
-    every time.
-    """
+    """``clean_e=True`` leaves the B weights, the cleaned B alm and ``project()`` bitwise
+    unchanged, so a B-only spectrum path can turn it off."""
     nside, lmax = 32, 48
     band_qu = jax.random.normal(jax.random.PRNGKey(0), (3, 2, 12 * nside**2))
     beams = (40.0, 30.0, 20.0)
@@ -504,7 +485,7 @@ def test_clean_e_does_not_touch_the_b_solution() -> None:
     np.testing.assert_array_equal(
         np.asarray(with_e.project(band_qu)), np.asarray(without.project(band_qu))
     )
-    # The E leg exists only in the clean_e arm -- otherwise the test is vacuous.
+    # Anti-vacuity: the two arms do differ in the E leg.
     assert with_e.cleaned_e_alm is not None and without.cleaned_e_alm is None
 
 
@@ -512,11 +493,7 @@ def test_clean_e_does_not_touch_the_b_solution() -> None:
 
 
 def _needlet_beta_looped(b_alm, needlet_bands, *, lmax, nside):
-    """The pre-vectorization implementation, kept verbatim as the reference.
-
-    ``needlet_beta`` used to write the ``J * n_band`` transforms out as nested
-    Python loops. The vectorized form must reproduce it exactly on ducc.
-    """
+    """Reference for ``needlet_beta``: the ``J * n_band`` transforms as nested Python loops."""
     from augr.sht import almxfl, synthesis
 
     beta = []
@@ -538,13 +515,8 @@ def _beta_fixture(n_band=4, n_j=4, lmax=24):
 
 
 def test_needlet_beta_vectorization_is_bit_identical_on_ducc():
-    """vmap must not move a single bit on the CPU backend, value or gradient.
-
-    ducc's transform is a ``pure_callback`` declared ``vmap_method="sequential"``,
-    so ``vmap`` replays exactly the per-transform sequence the Python loop used to
-    write by hand. Anything other than bit-identity here means the batching changed
-    the arithmetic on a path where it was supposed to change only the plumbing.
-    """
+    """Value and gradient equal the looped reference bitwise on ducc, whose ``pure_callback``
+    is ``vmap_method="sequential"`` and so runs the same transforms in the same order."""
     pytest.importorskip("ducc0")
     from augr import sht
 
@@ -565,14 +537,10 @@ def test_needlet_beta_vectorization_is_bit_identical_on_ducc():
 
 
 def test_needlet_beta_graph_size_is_independent_of_transform_count():
-    """The vectorized form must not unroll -- that is the whole point.
+    """On jht, ``needlet_beta`` has the same jaxpr equation count at 16 and 96 transforms.
 
-    The map-based design gradient is launch-bound rather than arithmetic-bound
-    (measured: fp64 arithmetic is 0.0002-0.011% of runtime), so what the cleaner
-    costs is the NUMBER of transforms it issues, and the looped form put every one
-    of them in the graph separately. A regression to unrolling would keep every
-    value identical and only show up as a slower, larger compile -- so it is
-    checked structurally rather than by timing.
+    Unrolling would leave every value unchanged and only raise compile time and the
+    number of kernel launches, so it is checked on the graph.
     """
     from augr import sht
 
@@ -601,22 +569,16 @@ def test_needlet_beta_graph_size_is_independent_of_transform_count():
     small = eqn_count(4, 4)  # 16 transforms
     large = eqn_count(16, 6)  # 96 transforms, 6x more
 
-    # Same graph, larger arrays: the count must not track the transform count.
     assert small == large, f"graph grew with transform count: {small} -> {large}"
-    # Anti-vacuity: the looped reference DOES grow, so the check can fail.
     assert small < 5000
 
 
 def test_cleaner_graph_is_flat_in_band_count():
-    """The cleaner's graph must not grow with the number of bands.
+    """On jht the full cleaner's jaxpr grows by < 25% from 4 to 21 bands.
 
-    Every per-band and per-needlet stage is vmapped rather than looped in Python,
-    so adding bands should widen arrays, not lengthen the graph. Measured at
-    nside=16: 14365 equations at 4 bands and 14860 at 21, a 3% drift against the
-    10x that the looped form cost at 21 bands. The design gradient is launch-bound,
-    so graph length is the cost being controlled here -- and a regression to
-    unrolling changes no value at all, only compile time and kernel count, so it
-    has to be caught structurally.
+    Per-band and per-needlet stages are vmapped, so more bands widen arrays without
+    lengthening the graph. Measured: 14365 equations at 4 bands, 14860 at 21 (3%);
+    an unrolled form grows 10x.
     """
     pytest.importorskip("jht")
     from augr import sht
@@ -650,8 +612,7 @@ def test_cleaner_graph_is_flat_in_band_count():
         return walk(jx.jaxpr)
 
     few, many = eqns(4), eqns(21)
-    # 5.2x more bands must not cost 5.2x more graph. Bound set from the measured
-    # 3% drift, with room for a stage that legitimately adds a little per band.
+    # Measured growth 3%; the margin allows a stage that adds a little per band.
     assert many < 1.25 * few, f"graph grew with band count: {few} -> {many}"
 
 
@@ -691,7 +652,7 @@ def _callbacks_inside_loops(jaxpr, inside=False):
 
 
 def test_cleaner_loop_on_ducc_is_bit_identical_to_vmapped_form():
-    """The ducc loop and the jht-style vmap must agree exactly, value and gradient."""
+    """The ducc loop and the jht-style vmap agree bitwise, value and gradient."""
     pytest.importorskip("ducc0")
     from unittest import mock
 
@@ -708,14 +669,11 @@ def test_cleaner_loop_on_ducc_is_bit_identical_to_vmapped_form():
 
 
 def test_cleaner_gradient_does_not_serialize_ducc_transforms():
-    """On ducc no transform callback may sit inside a scan in the cleaner's gradient.
+    """On ducc no transform callback sits inside a scan in the cleaner's gradient.
 
-    ``vmap`` over a ``vmap_method="sequential"`` callback lowers to a scan, which
-    runs the per-band transforms strictly one after another; separate callbacks
-    can run concurrently. Values are identical either way, so only structure can
-    catch it: measured 0 in-loop callbacks with the loop and 38 with the vmapped
-    form (n_band=4, nside=16). That regression took the nside=128 CPU design
-    gradient from 49.5 s to 59.8 s on a 16-core laptop.
+    ``vmap`` over a ``vmap_method="sequential"`` callback lowers to a scan, which runs the
+    per-band transforms one after another; separate callbacks can run concurrently.
+    Measured: 0 in-loop callbacks with the loop, 38 with the vmapped form.
     """
     pytest.importorskip("ducc0")
     from unittest import mock
@@ -735,14 +693,8 @@ def test_cleaner_gradient_does_not_serialize_ducc_transforms():
 
 @pytest.mark.parametrize("batch", [1, 4, 9])
 def test_needlet_batch_is_exact_on_ducc(batch):
-    """Chunking the transform batch must not move a bit on the CPU backend.
-
-    ``batch`` exists to trade a little working memory back; it must not be a
-    numerical knob. On ducc the primitive is a sequential ``pure_callback`` either
-    way, so full-width and chunked have to agree exactly. (On jht they differ at
-    the fp64 reassociation level, ~2e-15, which is the batching signature and not
-    checked here.)
-    """
+    """``batch`` trades working memory only: chunked and full-width transforms agree bitwise
+    on ducc. (On jht they differ by ~2e-15 from reassociation; not checked here.)"""
     pytest.importorskip("ducc0")
     from augr import sht
 
@@ -756,13 +708,11 @@ def test_needlet_batch_is_exact_on_ducc(batch):
 
 @pytest.mark.parametrize("cleaner_name", ["nilc", "cmilc08"])
 def test_projection_is_linear_and_reproduces_the_cleaned_alm(cleaner_name) -> None:
-    """``project(total) == cleaned_b_alm`` and the noise leg follows by linearity.
+    """``project(total) == cleaned_b_alm`` bitwise, and the noise leg follows by linearity.
 
-    Load-bearing for the MASTER ``residual="unmodelled"`` forward, which forms the
-    noise-only projection as ``cleaned_b_alm - project(cmb) - project(fg)`` instead of a
-    third projection. Measured here (2026-11-17, eager and jitted): self-projection
-    bitwise equal for both cleaners; derived vs projected noise 3.8e-15 (NILC),
-    3.4e-15 (cMILC08).
+    The MASTER ``residual="unmodelled"`` forward relies on this: it forms the noise
+    projection as ``cleaned_b_alm - project(cmb) - project(fg)``. Measured 3.8e-15
+    (NILC) and 3.4e-15 (cMILC08) relative; gate 1e-12.
     """
     from augr.cmilc import cmilc_clean
 
@@ -792,8 +742,8 @@ def test_projection_is_linear_and_reproduces_the_cleaned_alm(cleaner_name) -> No
 
 
 def _plane_beta(n_j=2, n_band=5, npix=3072, seed=11):
-    """Needlet-like coefficients whose foreground lives mostly in the first third of the
-    pixels (a stand-in for the Galactic plane), so full-sky and masked fits differ."""
+    """Needlet-like coefficients ``(n_j, n_band, npix)`` with the foreground 30x brighter in
+    the first third of the pixels (a stand-in for the Galactic plane)."""
     rng = np.random.default_rng(seed)
     cmb = rng.standard_normal((n_j, 1, npix))
     plane = np.where(np.arange(npix) < npix // 3, 30.0, 1.0)
@@ -819,7 +769,7 @@ def test_cov_weight_ones_matches_the_unweighted_covariance():
 
 
 def test_binary_cov_weight_equals_an_ilc_on_the_kept_pixels():
-    """Independent numpy ILC on the gathered masked pixels; plus the mask must matter."""
+    """A binary weight reproduces an independent numpy ILC on the kept pixels to 1e-10."""
     from augr.nilc import _global_weights
 
     beta = _plane_beta()

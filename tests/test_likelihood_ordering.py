@@ -1,4 +1,4 @@
-"""Tests for augr.likelihood.ordering + the BinnedSpectra carrier (pure synthetic)."""
+"""Tests of augr.likelihood.ordering and BinnedSpectra."""
 
 from __future__ import annotations
 
@@ -89,7 +89,6 @@ class TestBinnedSpectra:
         np.testing.assert_allclose(np.asarray(leaves[0]), np.ones(layout.n_data))
 
     def test_differentiable_through_carrier(self):
-        # grad flows through cl into the per-bin matrix view.
         layout = SpectrumLayout.from_freq_pairs(_upper_tri_pairs(2), n_bins=1)
 
         def f(cl):

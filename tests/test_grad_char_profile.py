@@ -1,13 +1,9 @@
-"""Gates for the ``--mode profile`` kernel-gap parser in
-``scripts/mapbased_grad_characterization.py``.
+"""Tests of ``scripts/mapbased_grad_characterization.py``.
 
-The parser's job is to split device time into "inside a kernel" and "between
-kernels", which is the measurement that separates a launch-latency-bound forward
-from an arithmetic-bound one. It can only be exercised for real on a GPU, so its
-arithmetic and its stream selection are pinned here against a SYNTHETIC trace
-with known durations and known gaps. Without this, a naming change in the
-profiler and a genuinely gap-free run both come back as "no device stream" and
-a GPU job's worth of time is spent finding out which.
+The ``--mode profile`` parser splits device time into time inside kernels and time between
+them. Real traces need a GPU, so it is tested on synthetic traces with known durations and
+gaps. Also tested: importing without optax, the absence of an iterative solve in the MASTER
+forward, and the likelihood ell range.
 """
 
 from __future__ import annotations
@@ -27,7 +23,7 @@ _SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "mapbased_grad_chara
 
 @pytest.fixture(scope="module")
 def gc_mod():
-    """Load the script as a module (it is not an importable package member)."""
+    """The script loaded as a module."""
     spec = importlib.util.spec_from_file_location("_gc_profile", _SCRIPT)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -68,8 +64,7 @@ def test_gap_histogram_recovers_known_kernels_and_gaps(gc_mod, tmp_path):
         *_meta(1, "/device:GPU:0", 7, "XLA Ops"),
         *_meta(2, "/host:CPU", 3, "tf_XLAEigen/3"),
         *_KERNELS,
-        # Decoys: a module-level span on the same device (double-counts the whole
-        # run if admitted) and a host-side op (not a device kernel at all).
+        # Decoys: a module-level span on the same device and a host-side op.
         {"ph": "X", "pid": 1, "tid": 8, "name": "jit_loss", "ts": 0.0, "dur": 50.0},
         {"ph": "X", "pid": 2, "tid": 3, "name": "eigen_matmul", "ts": 0.0, "dur": 40.0},
     ]
@@ -92,7 +87,7 @@ def test_gap_histogram_recovers_known_kernels_and_gaps(gc_mod, tmp_path):
 
 
 def test_gap_histogram_needs_a_device_stream(gc_mod, tmp_path):
-    """A host-only trace returns None -- the CPU case, and not an error."""
+    """A host-only trace (a CPU run) returns None."""
     events = [
         *_meta(2, "/host:CPU", 3, "tf_XLAEigen/3"),
         {"ph": "X", "pid": 2, "tid": 3, "name": "eigen_matmul", "ts": 0.0, "dur": 40.0},
@@ -102,11 +97,8 @@ def test_gap_histogram_needs_a_device_stream(gc_mod, tmp_path):
 
 
 def test_gap_histogram_falls_back_when_the_thread_is_renamed(gc_mod, tmp_path):
-    """A renamed kernel thread still measures, and says which stream it used.
-
-    The profiler's "XLA Ops" name is not contractual. Silently returning None on a
-    rename would read as "no gaps", so the fallback must fire AND be visible.
-    """
+    """If the profiler names the kernel thread something other than "XLA Ops", the parser
+    falls back to it and reports the stream it used."""
     events = [
         *_meta(1, "/device:GPU:0", 7, "XLA Kernels"),
         *_meta(1, "/device:GPU:0", 8, "XLA Modules"),
@@ -124,18 +116,13 @@ def test_gap_histogram_falls_back_when_the_thread_is_renamed(gc_mod, tmp_path):
 
 
 def test_gap_histogram_is_absent_without_a_trace(gc_mod, tmp_path):
-    """No trace file at all is None, not a crash."""
+    """A directory without a trace file returns None."""
     assert gc_mod._kernel_gap_histogram(str(tmp_path)) is None
 
 
 def test_script_imports_without_optax():
-    """The script must import in the slim aarch64 ``gpu`` env, which has no optax.
-
-    ``design_opt.stochastic_design_descent`` already imports optax lazily for this
-    reason; a module-level import in the driver undid it, and made every mode --
-    including the GPU-only ones -- unimportable on the cluster. That failure costs
-    a queue wait to discover, so it is pinned here instead.
-    """
+    """The script imports without optax, which the ``gpu`` environment lacks; only the Adam
+    path needs it."""
 
     class _NoOptax:
         def find_spec(self, name, path=None, target=None):
@@ -151,9 +138,7 @@ def test_script_imports_without_optax():
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         assert callable(mod.run_profile)
-        # Anti-vacuity: the Adam path still needs optax, so it must raise rather
-        # than silently degrade -- otherwise this test would pass on a script that
-        # had quietly dropped the optimizer.
+        # Anti-vacuity: the block is effective, so the Adam path raises.
         with pytest.raises(ImportError, match="optax"):
             mod._descent_adam(None, None, None, None, None, None, None)
     finally:
@@ -163,15 +148,8 @@ def test_script_imports_without_optax():
 
 
 def test_master_forward_has_no_while_loop():
-    """``sim_batch > 1`` is safe on MASTER because there is no CG lane to straggle.
-
-    ``_sim_map`` warns that batching sims vmaps the masked-Wiener branch's
-    ``while_loop`` CG, so a batch costs its slowest-converging member. That
-    reasoning does not transfer to MASTER, which is a mode deconvolution with no
-    iterative solve -- and the difference is what makes the knob free on the
-    production path. Pinned structurally rather than argued: an iterative solver
-    added to this branch would reintroduce the hazard silently.
-    """
+    """The MASTER forward has no iterative solve, so ``sim_batch > 1`` carries no straggler
+    cost: under ``vmap`` a ``while_loop`` runs until its slowest member converges."""
     jax = pytest.importorskip("jax")
     jnp = jax.numpy
 
@@ -192,48 +170,41 @@ def test_master_forward_has_no_while_loop():
         return out
 
     pieces = gc._static_pieces(16, 24)
-    # n_sims must clear this schedule's Hartlap floor. At lmax=24 every bin under
-    # (ell_per_bin_below=30, delta_ell=35) is per-ell, so there are 23 of them and
-    # the floor is 25 -- the toy config is FINER than production, not coarser.
+    # At lmax=24 every bin is per-ell (ell_per_bin_below=30): 23 bins, Hartlap floor 25.
     ctx = gc._mc_ctx(pieces, 0, 28)
     assert ctx.estimator == "master"
     value_fn, _ = gc._make_objectives(pieces, float(sum(gc.N_DET)))
     counts = census(jax.make_jaxpr(value_fn)(jnp.zeros(len(gc.FREQS)), ctx).jaxpr)
 
     assert counts["while"] == 0, f"MASTER forward grew a while_loop: {counts['while']}"
-    # Anti-vacuity: a jaxpr that walked nothing would also report zero whiles.
+    # Anti-vacuity: the walk did visit the graph.
     assert counts["scan"] >= 1
     assert sum(counts.values()) > 100
 
 
 def test_likelihood_range_is_decoupled_from_the_map_lmax():
-    """``ell_max_like`` ends the r-likelihood bins below the map ``lmax``.
-
-    Cleaning runs to ``lmax``; the bandpowers stop at ``ell_max_like``, so the bin
-    count -- and with it the Hartlap floor on n_sims -- stops tracking resolution.
-    Both halves are pinned: the bin matrix and the MASTER edges end at the cut,
-    while the context's map lmax is untouched. The default (300) is capped at
-    ``lmax`` where the map does not reach it, reproducing the old behaviour.
-    """
+    """The bin matrix and the MASTER edges end at ``ell_max_like`` while cleaning runs to the
+    map ``lmax``, so the bin count, and the minimum n_sims, do not grow with resolution.
+    The default (300) is capped at ``lmax``."""
     pytest.importorskip("jax")
 
     spec = importlib.util.spec_from_file_location("_gc_like", _SCRIPT)
     gc = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(gc)
 
-    # Cap: default 300 > lmax=24 -> bins over ell 2..24, per-ell -> 23 bins.
+    # Default: per-ell bins over ell 2..24.
     full = gc._static_pieces(16, 24)
     assert full["bm"].shape == (23, 23)
     assert full["lmax"] == 24
 
-    # Cut below lmax: bins over ell 2..12, per-ell -> 11 bins; map lmax unchanged.
+    # Cut: per-ell bins over ell 2..12.
     cut = gc._static_pieces(16, 24, ell_max_like=12)
     assert cut["bm"].shape == (11, 11)
     assert cut["true_b"].shape == (11,)
     assert cut["lmax"] == 24
     assert cut["opt_ctx"].signal_model.bin_matrix.shape == (11, 11)
 
-    ctx = gc._mc_ctx(cut, 0, 14)  # clears the cut's Hartlap floor (13), not the full one
+    ctx = gc._mc_ctx(cut, 0, 14)  # above the cut's Hartlap floor (13), below the full one (25)
     assert ctx.lmax == 24
     assert ctx.master_bin_edges[0] == (2, 2)
     assert ctx.master_bin_edges[-1] == (12, 12)

@@ -1,12 +1,9 @@
 """Scoped stored jht tables (``sht.legendre_tables``) leave every result unchanged.
 
-A ``jht.LegendreTables`` holds the values jht's recursion computes per transform, so
-with the tables scoped the jht backend returns the recursion's results; measured
-bitwise on CPU (2026-11-21) for the transforms, ``map2alm``, their gradients and the
-NILC / cMILC08 cleaners. Gated at ``ALG_TOL`` to allow another backend to fuse the
-same arithmetic differently. Each equality is paired with a mutation (tables scaled
-by 1.01) that must move the result, so a scope that silently falls back to the
-recursion fails.
+A ``jht.LegendreTables`` holds the values jht's recursion computes per transform. Results
+with and without it are bitwise equal on CPU; the gate is ``ALG_TOL`` because another
+device may fuse the arithmetic differently. Each equality is paired with tables scaled by
+1.01, which must move the result, so a silent fallback to the recursion fails.
 """
 
 from __future__ import annotations
@@ -119,7 +116,8 @@ def test_scope_is_keyed_and_restored():
 
 
 def test_concrete_tables_inside_a_trace_raise():
-    """Opening the scope around a jitted call closes over concrete tables: refused."""
+    """Opening the scope around a jitted call would compile the tables in as constants, so it
+    raises; pass them as arguments."""
     a = _alm(jax.random.PRNGKey(1))
     tabs = sht.build_legendre_tables(NSIDE, LMAX)
     with sht.legendre_tables(tabs), pytest.raises(ValueError, match="constants"):

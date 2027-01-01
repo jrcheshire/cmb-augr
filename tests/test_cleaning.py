@@ -1,8 +1,5 @@
-"""Gates for augr.cleaning: the Cleaner / CleanerResult protocol + factory adapters.
-
-The protocol-conformance checks need no ducc0 (they inspect a constructed
-NILCResult). The factory-parity checks run a tiny real clean, so they importorskip
-ducc0 and assert the adapter is bit-identical to calling the cleaner directly.
+"""Tests of augr.cleaning: the CleanerResult protocol, and the factory adapters, which must
+be bit-identical to calling the cleaners directly. Only the tests that clean need ducc0.
 """
 
 from __future__ import annotations
@@ -22,7 +19,7 @@ PEAKS = [8, 24, LMAX]
 
 
 def _dummy_nilc_result() -> NILCResult:
-    """A NILCResult with placeholder arrays (no clean run → no ducc0 needed)."""
+    """A NILCResult with placeholder arrays."""
     return NILCResult(
         cleaned_b_alm=jnp.zeros(3),
         weights=jnp.zeros((2, 3)),
@@ -83,7 +80,7 @@ def test_cmilc_cleaner_matches_cmilc_clean() -> None:
 
 @pytest.mark.parametrize("factory", ["nilc", "cmilc"])
 def test_cleaner_clean_e_exposes_qu_surface(factory) -> None:
-    """clean_e=True still yields a CleanerResult, and now a (2, npix) cleaned Q/U map."""
+    """clean_e=True yields a CleanerResult with a ``(2, npix)`` cleaned Q/U map."""
     pytest.importorskip("ducc0")
     band_qu = _random_band_qu()
     cleaner = (
@@ -92,6 +89,6 @@ def test_cleaner_clean_e_exposes_qu_surface(factory) -> None:
         else cmilc_cleaner(FREQS, needlet_peaks=PEAKS, clean_e=True)
     )
     res = cleaner(band_qu, BEAMS, lmax=LMAX, nside=NSIDE)
-    assert isinstance(res, CleanerResult)  # B-only protocol still satisfied
+    assert isinstance(res, CleanerResult)
     assert res.cleaned_e_alm is not None and res.weights_e is not None
     assert res.cleaned_qu().shape == (2, 12 * NSIDE * NSIDE)

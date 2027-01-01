@@ -1,10 +1,8 @@
-"""Gate for augr.gnilc: GNILC FG-estimator algebra + a reasonable residual template.
+"""Tests of augr.gnilc: the foreground-estimator algebra and the residual template.
 
-The acceptance bar (per the design discussion) is that the GNILC residual template is
-**reasonable on its own** — positive, foreground-shaped, CMB-suppressed, correctly
-noise-debiased, differentiable — and tracks the augr oracle (true FG through the NILC
-weights) to O(1) across ℓ at the Carones m_bias=1. A tight tolerance / BROOM head-to-head
-is deliberately not gated. Map-based tests need ducc0 (the [compsep] extra).
+The template must be positive, CMB-suppressed, noise-debiased and differentiable, and
+track the oracle (the true foregrounds through the NILC weights) to O(1) across ℓ at
+m_bias=1. It is not compared with BROOM. The module needs ducc0 (the [compsep] extra).
 """
 
 from __future__ import annotations
@@ -51,7 +49,7 @@ def _band_means(cl: np.ndarray, edges) -> list[float]:
     return [float(cl[(ell >= lo) & (ell < hi)].mean()) for lo, hi in edges]
 
 
-# --- alm2cl normalization (no SHT, but ducc-gated with the file) ------------
+# --- alm2cl normalization ---------------------------------------------------
 
 
 def test_alm2cl_matches_healpy() -> None:
@@ -78,7 +76,7 @@ def test_gnilc_estimator_recovers_fg_dim_and_projects() -> None:
 
     w, m = _gnilc_fg_estimator(jnp.asarray(cov_t), jnp.asarray(cov_n), m_bias=0)
     w = np.asarray(w)
-    assert int(m) == k  # AIC selects exactly the injected FG dimension
+    assert int(m) == k
     np.testing.assert_allclose(w @ w, w, atol=1e-8)  # idempotent (oblique projector)
     # range(W) = span(fdirs): W passes any FG-subspace vector unchanged
     f = fdirs[:, 0]
@@ -97,12 +95,8 @@ def test_gnilc_estimator_m_bias_shifts_dimension() -> None:
     assert int(m1) == int(m0) + 1
 
 
-# --- residual template: reasonable on its own ------------------------------
-#
-# These build a realistic PySM (d1s1) sky, which downloads sky templates over the
-# network on a cold cache -- so they carry `slow` (excluded from the parallel per-PR
-# gate; run serially in the weekly/local suite). The network-free GNILC end-to-end
-# smoke kept in the gate is test_gnilc_noise_term_vanishes_for_zero_noise below.
+# --- residual template ------------------------------------------------------
+# Tests on PySM skies are slow: PySM downloads its templates on a cold cache.
 
 
 @pytest.mark.slow
@@ -126,21 +120,18 @@ def test_gnilc_template_positive_and_tracks_oracle() -> None:
     edges = [(4, 10), (10, 20), (20, 40), (40, 70), (70, 110)]
     cl_bands = np.array(_band_means(cl, edges))
     oracle_bands = np.array(_band_means(oracle, edges))
-    # Band-averaged positive (the Eq. 3.7-debiased single-realization C_ℓ can dip
-    # negative at isolated ℓ from MC noise in the subtraction).
+    # Band averages only: the noise-debiased C_ℓ of one sky (Carones 2025, Eq. 3.7) can be
+    # negative at single ℓ.
     assert np.all(cl_bands > 0), cl_bands
     ratios = cl_bands / oracle_bands
-    # Loose, shape-level agreement (amplitude is absorbed by A_res); the m_bias=0
-    # template fails this (ratios swing ~0.02-0.65) — see the module docstring.
+    # Loose: A_res absorbs the amplitude. The m_bias=0 template fails (ratios 0.02-0.65).
     assert np.all((ratios > 0.4) & (ratios < 2.5)), ratios
 
 
 @pytest.mark.slow
 def test_gnilc_template_cmb_suppressed() -> None:
-    """The template carries little CMB: the CMB leaking through the composed weights is a
-    small fraction of the foreground template. (m_bias=1 leaks more CMB than pure AIC —
-    the leakage Carones' paired depro_cmb=0 removes; deferred to v2, so this checks it is
-    small relative to the FG residual rather than zero.)"""
+    """Without CMB deprojection, the CMB power passed by the composed weights is under 10% of
+    the foreground power over 20 <= ℓ <= 80."""
     pytest.importorskip("pysm3")
     nside, lmax = 64, 128
     sky, total, noise = _sim(nside, lmax)
@@ -153,12 +144,8 @@ def test_gnilc_template_cmb_suppressed() -> None:
 
 
 def test_gnilc_noise_term_vanishes_for_zero_noise() -> None:
-    """The Eq. 3.7 noise-debias term is exactly zero when the noise input is zero.
-
-    Network-free GNILC end-to-end smoke kept in the per-PR gate: `fg_model=None` so no
-    PySM templates are fetched, but build_gnilc still exercises the full needlet /
-    common-resolution / weight / recompose wiring.
-    """
+    """The noise-debias term is zero for zero noise input. Also runs the full ``build_gnilc``
+    chain on a foreground-free sky, without PySM."""
     nside, lmax = 32, 64
     sky, total, noise = _sim(nside, lmax, fg_model=None)
     res = build_gnilc(total, sky.cmb_qu + noise, BEAMS, lmax=lmax, nside=nside, m_bias=1)
@@ -167,7 +154,7 @@ def test_gnilc_noise_term_vanishes_for_zero_noise() -> None:
     np.testing.assert_allclose(nres, 0.0, atol=1e-30)
 
 
-# --- differentiability (gates the eigh-degeneracy risk) --------------------
+# --- differentiability -----------------------------------------------------
 
 
 @pytest.mark.slow
@@ -208,9 +195,8 @@ def test_gnilc_template_differentiable_in_noise() -> None:
 
 
 def test_gnilc_estimator_batches_over_pixels() -> None:
-    """The per-pixel ``_gnilc_fg_estimator`` equals the global one pixel-by-pixel — the
-    batch-safety of the eigh descending-reorder and the matrix-sqrt column scaling. Also
-    the regression that those fixes are identity for the 2-D global path."""
+    """``_gnilc_fg_estimator`` on ``(npix, n, n)`` covariances equals the ``(n, n)`` result at
+    every pixel."""
     rng = np.random.default_rng(7)
     n, k = 6, 2
     a = rng.normal(size=(n, n))
@@ -229,8 +215,7 @@ def test_gnilc_estimator_batches_over_pixels() -> None:
 
 
 def test_gnilc_per_pixel_aic_recovers_varying_dim() -> None:
-    """Per-pixel AIC selects a different FG subspace dimension per pixel — the mechanism
-    behind localized GNILC adapting where the foregrounds are more complex."""
+    """Per-pixel AIC selects a different foreground dimension at each pixel."""
     rng = np.random.default_rng(8)
     n = 6
     a = rng.normal(size=(n, n))
@@ -246,11 +231,8 @@ def test_gnilc_per_pixel_aic_recovers_varying_dim() -> None:
 
 @pytest.mark.slow
 def test_gnilc_localized_smoke() -> None:
-    """Localized build_gnilc returns per-pixel weights / m-maps and a finite residual.
-    Network-free (fg_model=None) end-to-end wiring check. ``slow`` not for the compute
-    (nside is small) but because the localized path traces ~3·J·n_act² SHT ops, so its
-    first-call compilation is ~10s regardless of nside — too heavy for the parallel gate.
-    The fast estimator-batching / per-pixel-AIC tests above cover the core in-gate."""
+    """Localized ``build_gnilc`` returns per-pixel weights and dimension maps and a finite
+    residual. Slow for its compile time: the localized path traces ~3·J·n_act² SHTs."""
     nside, lmax = 16, 32
     sky, total, noise = _sim(nside, lmax, fg_model=None)
     res = build_gnilc(
@@ -270,10 +252,8 @@ def test_gnilc_localized_smoke() -> None:
 
 @pytest.mark.slow
 def test_gnilc_localized_reduces_near_plane_residual() -> None:
-    """Region-split by galactic |b|: localized GNILC's per-pixel NILC weights leave less FG
-    residual in the high-β-gradient near-plane region than global weights, and the
-    relative improvement is larger near the plane than at high latitude (where β varies
-    little). The whole point of localization."""
+    """Per-pixel NILC weights leave less foreground residual at |b| < 20 deg than global
+    weights, and gain more there than at |b| > 40 deg, where β varies little."""
     pytest.importorskip("pysm3")
     from augr.sht import synthesis
 
@@ -291,7 +271,7 @@ def test_gnilc_localized_reduces_near_plane_residual() -> None:
     )
 
     def resid_map(res):
-        # oracle FG residual through the (localized) NILC CMB weights, as a real B-field map
+        # true foregrounds through the NILC weights, as a B-field map
         return np.asarray(synthesis(res.nilc_clean_alm(sky.fg_qu)[None, :], 0, lmax, nside)[0])
 
     _, lat = hp.pix2ang(nside, np.arange(12 * nside * nside), lonlat=True)
@@ -299,14 +279,14 @@ def test_gnilc_localized_reduces_near_plane_residual() -> None:
     g, lo = resid_map(res_glob), resid_map(res_loc)
     near_glob, near_loc = g[near].var(), lo[near].var()
     far_glob, far_loc = g[far].var(), lo[far].var()
-    assert near_loc < near_glob, (near_loc, near_glob)  # localized cleans the plane better
-    assert (near_loc / near_glob) < (far_loc / far_glob)  # ... more so than at high |b|
+    assert near_loc < near_glob, (near_loc, near_glob)
+    assert (near_loc / near_glob) < (far_loc / far_glob)
 
 
 @pytest.mark.slow
 def test_gnilc_localized_template_needs_enough_modes_per_patch() -> None:
-    """At l < 12 a fixed 10 deg patch holds about one mode and the template is far from the
-    true residual; with ``localization_min_modes`` it is close at every scale."""
+    """At l < 12 a fixed 10 deg patch holds about one mode and the template is under half of
+    the true residual; with ``localization_min_modes=30`` it is within 40% at every scale."""
     pytest.importorskip("pysm3")
     nside, lmax = 64, 128
     sky, total, noise = _sim(nside, lmax, fg_model="d10s5", seed=2)
@@ -379,8 +359,7 @@ def test_gnilc_deprojection_needs_a_spare_channel() -> None:
 
 
 # --- gradients of the template, on a synthetic sky (no PySM download) --------
-# Slow for the compile time. The derivatives of the mode selectors themselves are gated in
-# the fast tier (test_gnilc_core.py).
+# Slow for the compile time. test_gnilc_core.py tests the mode selectors' derivatives.
 
 
 def _synthetic_template(fg_amp, **kw):
@@ -429,16 +408,15 @@ def test_gnilc_localized_smooth_gradient_matches_fd(fg_amp) -> None:
 
 @pytest.mark.slow
 def test_gnilc_localized_aic_gradient_misses_the_jumps() -> None:
-    """The control: with the discrete per-pixel dimension the same gradient is off by 8%
-    against a 1% change in the noise, because pixels change dimension within the step."""
+    """Control: with the discrete AIC dimension the gradient is off by 8% against a 1% noise
+    step, because pixels change dimension within the step."""
     f = _synthetic_template(1.0, localization_fwhm_arcmin=1800.0, selection="aic")
     assert abs(_fd_over_ad(f, 1e-2) - 1.0) > 1e-2
 
 
 def test_gnilc_estimator_is_covariant_under_channel_rescaling() -> None:
-    """cmb-augr #50: GNILC needs only the per-channel ridge, not a prewhitened solve,
-    because ``W`` is covariant under ``C -> D C D``: ``W(DCD, DC_nD) = D W(C, C_n) D⁻¹``
-    (the generalized eigenproblem ``R v = λ R_n v`` is invariant, ``m`` included)."""
+    """``W(DCD, DC_nD) = D W(C, C_n) D⁻¹`` with ``m`` unchanged, because the generalized
+    eigenproblem ``R v = λ R_n v`` is invariant; GNILC therefore needs no prewhitening."""
     rng = np.random.default_rng(7)
     n, n_fg = 6, 2
     fg = rng.normal(size=(n, n_fg))

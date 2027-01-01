@@ -1,9 +1,6 @@
-"""Gates for augr.pipeline.run_forecast: the consolidated sky→cleaner→forecast spine.
-
-``run_forecast`` with a NILC config must reproduce the manual nilc_diagnostics
-spine bit-for-bit; the cMILC cleaner and the GNILC residual-source must run and
-give a finite σ(r). All need ducc0 (real SHTs); ``fg_model=None`` keeps the fast
-gates pysm-free, and the meaningful GNILC-with-foreground gate is marked slow.
+"""Tests of augr.pipeline: ``ForecastConfig`` validation and ``run_forecast``, which must
+reproduce the sky → cleaner → forecast chain called by hand. The module needs ducc0; only
+the slow foreground test needs PySM.
 """
 
 from __future__ import annotations
@@ -85,10 +82,9 @@ def test_from_instrument_populates_fields() -> None:
 
 
 def test_scalar_fsky_without_mask_is_refused() -> None:
-    """cmb-augr #51: FULLSKY_SCALAR + f_sky != 1 + no mask/hit_map is the
-    full-sky-over-the-plane-then-divide-by-f_sky configuration; refuse it by default.
-    ``from_instrument`` reaches it through the preset's f_sky, so that is the entry
-    point tested; f_sky=1, a mask (CUTSKY_MC), a hit_map, or the opt-in all pass."""
+    """FULLSKY_SCALAR with f_sky != 1 and no mask or hit_map raises, because the spectra
+    would include the Galactic plane; f_sky=1, a mask (CUTSKY_MC), a hit_map, or the
+    opt-in all pass. ``from_instrument`` can reach it through the instrument's f_sky."""
     inst = _mono_instrument(f_sky=0.6)
     cl = nilc_cleaner(needlet_peaks=PEAKS)
     with pytest.raises(ValueError, match="cmb-augr #51"):
@@ -119,7 +115,8 @@ def test_from_instrument_finite_bandwidth_builds_bandpasses() -> None:
 
 
 def test_from_instrument_monochromatic_byte_identical_to_loose() -> None:
-    """A monochromatic instrument reproduces the equivalent loose-tuple forecast."""
+    """``from_instrument`` on a monochromatic instrument gives the same σ(r), bitwise, as a
+    config built from the equivalent tuples."""
     inst = _mono_instrument(f_sky=1.0)
     w_inv_derived = tuple(
         float(white_noise_power(c, inst.mission_duration_years, 1.0)) for c in inst.channels
@@ -149,7 +146,7 @@ def test_run_forecast_returns_forecast_result() -> None:
 
 
 def test_run_forecast_matches_manual_nilc_spine() -> None:
-    """run_forecast == the inlined generate_band_sky → nilc_clean → nilc_forecast spine."""
+    """run_forecast equals generate_band_sky → nilc_clean → nilc_forecast to 1e-9."""
     cfg = _nilc_config()
     sky = generate_band_sky(
         FREQS,
@@ -185,12 +182,8 @@ def test_run_forecast_cmilc_cleaner_runs() -> None:
 
 @pytest.mark.slow
 def test_run_forecast_cutsky_mc_runs() -> None:
-    """The CUTSKY_MC spectrum source runs end-to-end and gives a finite σ(r).
-
-    Exercises the spin-2 cleaner → masked-Wiener MC covariance → Fisher path through
-    run_forecast (fg_model=None keeps it pysm-free; the heavy MC ensemble makes it slow).
-    The MC mechanics are gated finely in test_spectrum_stages; this is the integration.
-    """
+    """The CUTSKY_MC source (spin-2 cleaner → masked-Wiener MC covariance → Fisher) gives a
+    finite σ(r). test_spectrum_stages tests the MC itself."""
     pytest.importorskip("jht")
     from augr import masking as mk
 
@@ -213,17 +206,10 @@ def test_run_forecast_cutsky_mc_runs() -> None:
 
 
 def test_gnilc_ridge_reaches_the_template_call() -> None:
-    """``ForecastConfig.gnilc_ridge`` must actually arrive at the GNILC template.
+    """``ForecastConfig.gnilc_ridge`` is forwarded to ``gnilc_residual_template``.
 
-    A threaded-but-ignored parameter and a correctly-threaded one are
-    indistinguishable downstream: the forecast still runs, still returns finite
-    numbers, and silently uses the library default ``1e-10`` -- which is cmb-augr #50,
-    measured at 4.3x total / 7.6x on the FG residual for a wide band set. Before this
-    knob existed the GNILC path had no override at all, so assert the forwarding
-    directly rather than inferring it from a spectrum.
-
-    Recorded rather than run end-to-end: this needs no pysm3 and no cleaning, so it
-    stays in the fast tier where a regression is caught on every PR.
+    A dropped value would fall back silently to the library default, so the call is
+    recorded and its ``ridge`` checked directly.
     """
     import augr.pipeline as pipeline_mod
 
@@ -269,7 +255,7 @@ def test_run_forecast_gnilc_source_with_foreground() -> None:
 
 
 def test_cutsky_mc_refuses_too_few_sims_before_running_them() -> None:
-    """The simulated covariance needs more than n_bins + 2 sims; say so before the ensemble."""
+    """The simulated covariance needs more than n_bins + 2 sims; fewer raise before any run."""
     from augr.masking import galactic_mask
 
     cfg = _nilc_config(

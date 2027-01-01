@@ -1,16 +1,8 @@
-"""Tests for augr.likelihood.profile — Hessian-at-MLE + profile-likelihood σ.
+"""Tests of augr.likelihood.profile: the Hessian at the MLE and the profile-likelihood σ.
 
-Two tiers:
-
-* **Fast** synthetic tests against analytic ground truth (need only ``optax``):
-  the Hessian-at-MLE recovers a known precision matrix, and the profile σ of a
-  correlated multivariate Gaussian equals its *marginal* σ (profiling a Gaussian
-  gives the marginal — the off-diagonal correlation makes this distinct from the
-  conditional, so the test isn't measure-zero).
-* **Slow** posterior tests: Gaussian-likelihood profile σ(r) and Hessian-at-MLE
-  σ(r) agree with the Knox ``FisherForecast``; the Hamimeche-Lewis profile σ(r) is
-  *wider* than Fisher at the low-mode bump — the same non-Gaussian widening as
-  HL-NUTS, with no sampling.
+Fast tests compare with correlated Gaussians, whose profile width is the marginal one. Slow
+tests compare σ(r) of the Gaussian likelihood with ``FisherForecast``, and check that the
+Hamimeche-Lewis σ(r) is wider at few modes. Needs ``optax``.
 """
 
 from __future__ import annotations
@@ -84,11 +76,10 @@ def test_profile_sigma_equals_marginal_on_correlated_gaussian():
         key=jax.random.PRNGKey(0),
     )
     cov_np = np.asarray(cov)
-    marginal = float(np.sqrt(cov_np[0, 0]))  # profiling a Gaussian → the marginal
+    marginal = float(np.sqrt(cov_np[0, 0]))
     conditional = float(1.0 / np.sqrt(np.asarray(precision)[0, 0]))
     np.testing.assert_allclose(sig, marginal, rtol=3e-2)
-    # Non-trivial: the profile is the marginal, materially distinct from the
-    # conditional (so a diagonal-cov version wouldn't have caught a profile/condition mixup).
+    # Anti-vacuity: the conditional width is distinguishable from the marginal one.
     assert abs(marginal - conditional) / conditional > 0.1
 
 
@@ -138,8 +129,8 @@ def _badly_scaled_gaussian():
 
 
 def test_profile_sigma_is_exact_on_a_badly_scaled_gaussian():
-    """The inner fits converge when parameter widths span decades (foreground posteriors'
-    do), so the profile width equals the marginal one; fits cut short warn."""
+    """With parameter widths spanning four decades the inner fits converge and the profile width
+    equals the marginal one to 1e-6; fits cut short warn."""
     log_prob, mu, cov = _badly_scaled_gaussian()
     sigma = jnp.asarray(np.sqrt(np.diag(cov)))
     names = list("abcdef")
@@ -162,7 +153,7 @@ R_FID = 0.01
 
 
 def _setup(likelihood_cls, ell_max, delta_ell):
-    """Build (post, transform, fisher_cov, fisher_sigma, x_mle, free_names, fisher_sigma_r)."""
+    """Dict of the posterior, its transform, the Fisher widths, the MLE and the free names."""
     eff = ScalarEfficiency(1.0, 1.0, 1.0, 1.0, 1.0)
     inst = Instrument(
         channels=(
@@ -224,19 +215,16 @@ def test_gaussian_profile_and_hessian_match_fisher():
     fam = compute_fisher_at_mle(s["post"].log_prob, s["x_mle"], s["free_names"])
     r_idx = list(s["free_names"]).index("r")
     hess_r = float(fam.sigmas[r_idx])
-    # Gaussian likelihood → quadratic posterior: profile σ(r) == Hessian σ(r)
-    # (both the full-covariance Gaussian curvature).
     np.testing.assert_allclose(prof_r, hess_r, rtol=5e-3)  # measured 1.1e-3
-    # Both agree with the Knox FisherForecast; the residual gap is the per-bin
-    # block (FisherForecast) vs dense (likelihood) Knox covariance at wide bins.
+    # FisherForecast uses per-bin blocks and the likelihood the dense Knox covariance; they
+    # differ for wide bins.
     np.testing.assert_allclose(prof_r, s["sigma_fisher_r"], rtol=0.12)
     np.testing.assert_allclose(hess_r, s["sigma_fisher_r"], rtol=0.12)
 
 
 @pytest.mark.slow
 def test_hl_profile_wider_than_fisher_at_bump():
-    # Low-mode bump config: the HL likelihood is non-Gaussian → profile σ(r) wider
-    # than the Knox curvature (the sampling-free analogue of the HL-NUTS widening).
+    # At ℓ <= 50 there are few modes and the HL likelihood is non-Gaussian.
     s = _setup(HLLikelihood, ell_max=50, delta_ell=8)
     prof_r = compute_profile_sigma(
         s["post"].log_prob,
@@ -249,8 +237,7 @@ def test_hl_profile_wider_than_fisher_at_bump():
     )
     assert np.isfinite(prof_r)
     assert prof_r > s["sigma_fisher_r"]
-    # Sanity bound: the widening is O(10%), not a blow-up.
-    assert prof_r < 1.5 * s["sigma_fisher_r"]
+    assert prof_r < 1.5 * s["sigma_fisher_r"]  # the widening is O(10%)
 
 
 def test_profile_sigma_with_one_free_parameter():
