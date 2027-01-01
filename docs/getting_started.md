@@ -26,6 +26,9 @@ delensing, optimization and scan strategy. Optional features need extras:
 jaxht has compiled kernels for Linux and for Apple silicon Macs. Elsewhere it runs as plain JAX, with the same results
 but several times slower.
 
+**PySM from pip on a Mac** can stop with `OMP: Error #15`, because healpy and numba each load their own OpenMP library. Set
+`NUMBA_THREADING_LAYER=workqueue` before starting Python. The pixi environment does not have this problem.
+
 NaMaster (`pymaster`), used by `augr.pseudo_cl`, is easiest to install from conda-forge.
 
 From a checkout, [pixi](https://pixi.sh) installs everything above at locked versions:
