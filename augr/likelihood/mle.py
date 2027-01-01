@@ -198,11 +198,16 @@ def run_mle(
     )
 
 
+_MAX_START_DRAWS = 100
+
+
 def make_dithered_starts(
     center: jax.Array,
     dither: jax.Array,
     n_starts: int,
     key: jax.Array,
+    *,
+    log_prob: Callable[[jax.Array], jax.Array] | None = None,
 ) -> jax.Array:
     """Generate ``n_starts`` dithered starting points around ``center``.
 
@@ -213,6 +218,10 @@ def make_dithered_starts(
     unconstrained widths (e.g. ``sqrt(diag(fisher_cov))`` under the default
     identity transform). Reproducible from the JAX ``key``.
 
+    With ``log_prob``, a start where it is not finite is redrawn (the others keep their
+    draw). Pass it when starting a sampler: a chain cannot leave a point of zero
+    probability, and the HL posterior has such a region ~1σ below its mode in ``r``.
+
     Returns ``(n_starts, n_free)``.
     """
     if center.shape != dither.shape:
@@ -221,7 +230,23 @@ def make_dithered_starts(
         raise ValueError(f"center must be 1-D, got shape {center.shape}")
     n_free = center.shape[0]
     eps = jax.random.normal(key, shape=(n_starts, n_free), dtype=center.dtype)
-    return center[None, :] + eps * dither[None, :]
+    starts = center[None, :] + eps * dither[None, :]
+    if log_prob is None:
+        return starts
+    out = []
+    for j, x in enumerate(starts):
+        for attempt in range(_MAX_START_DRAWS):
+            if bool(jnp.isfinite(log_prob(x))):
+                break
+            k = jax.random.fold_in(jax.random.fold_in(key, j), attempt)
+            x = center + dither * jax.random.normal(k, (n_free,), dtype=center.dtype)
+        else:
+            raise ValueError(
+                f"no start with a finite log_prob in {_MAX_START_DRAWS} draws around the "
+                "center; is the center itself valid, and the dither not too wide?"
+            )
+        out.append(x)
+    return jnp.stack(out)
 
 
 class MLESearchResult(eqx.Module):

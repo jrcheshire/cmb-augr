@@ -63,14 +63,10 @@ from augr.spectra import CMBSpectra
 # once `frozenset()` (everything unbounded) on the argument that "the model is linear
 # in r / A_lens / A_res with no sqrt — no NaN region". That is true of the *model* and
 # of the *Gaussian* likelihood, but NOT of HL: HL eigendecomposes and takes a matrix
-# square root of the model covariance, so it is only defined where C_model ≻ 0.
-# `_safe_g`'s eigenvalue floor keeps it real out there, which means the log-prob does
-# not go to −inf (which NUTS would reject cleanly) but SATURATES at a finite ≈ −6.2e10
-# — a cliff with an astronomical gradient, the pathological case for a symplectic
-# integrator. Unbounded amplitudes walk straight into it: measured 72–219 divergent
-# transitions, whose recorded positions produced sigma(r) = 3.06 and 33.4 against a
-# true ~0.022. Bounding the amplitudes moves that boundary out of the sampled region
-# (measured: converged_hl 1/6 → 5/6 seeds, divergences → 0 on the passing seeds).
+# square root of the model covariance, so it is only defined where C_model ≻ 0, and
+# its log-prob is −inf elsewhere. Unbounded amplitudes put that boundary inside the
+# sampled region; bounding them moves it out. In r it stays ~1.1 sigma below the mode,
+# so chain starts are redrawn until they are valid (make_dithered_starts(log_prob=)).
 #
 # r deliberately stays UNBOUNDED: it is the parity-relevant parameter, and bounding it
 # both breaks the apples-to-apples comparison with the symmetric Fisher sigma(r) and
@@ -235,7 +231,7 @@ def _sample_posterior(
     mle = run_mle_search(post.log_prob, inits_mle, scale=dither)
 
     # Over-dispersed NUTS starts dithered around the located mode.
-    inits = make_dithered_starts(mle.best.x, dither, n_chains, k_init)
+    inits = make_dithered_starts(mle.best.x, dither, n_chains, k_init, log_prob=post.log_prob)
     positions, info = run_nuts_chains(
         post.log_prob,
         inits,

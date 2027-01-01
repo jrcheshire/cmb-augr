@@ -12,6 +12,7 @@ HL-profile, convergence) — marked ``slow`` and behind the ``[sampling]`` extra
 
 from __future__ import annotations
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -200,29 +201,49 @@ def test_bandpower_ks_recommends_gaussian_for_normal_ensemble():
     assert ks["hl_better_bump"] is False
 
 
+def test_hl_is_rejected_where_undefined_and_starts_avoid_it():
+    """Below the r where the model power turns negative HL has log_prob -inf, not a finite
+    plateau; the Gaussian likelihood stays finite; redrawn chain starts are all valid."""
+    from augr.likelihood.mle import make_dithered_starts
+
+    sm, _inst, fid, _fid_vec, mc, _ells, _cl = _make_case(ell_max=50, delta_ell=8)
+    r = list(sm.parameter_names).index("r")
+    post = {}
+    for kind in ("hl", "gaussian"):
+        post[kind], *_ = posterior_from_cutsky_mc(mc, sm, fid, likelihood_kind=kind)
+    u0 = post["hl"].fiducial_full[post["hl"].free_idx]
+    assert list(post["hl"].free_names)[r] == "r"
+    low = u0.at[r].add(-0.05)
+    assert float(post["hl"].log_prob(low)) == -np.inf
+    assert np.isfinite(float(post["gaussian"].log_prob(low)))
+    assert np.isfinite(float(post["hl"].log_prob(u0.at[r].add(0.05))))
+
+    dither = jnp.zeros_like(u0).at[r].set(0.022)
+    key = jax.random.PRNGKey(0)
+    plain = make_dithered_starts(u0, dither, 40, key)
+    good = make_dithered_starts(u0, dither, 40, key, log_prob=post["hl"].log_prob)
+    was_ok = np.array([np.isfinite(float(post["hl"].log_prob(x))) for x in plain])
+    assert 0 < was_ok.sum() < 40
+    assert all(np.isfinite(float(post["hl"].log_prob(x))) for x in good)
+    assert np.array_equal(np.asarray(good)[was_ok], np.asarray(plain)[was_ok])
+    with pytest.raises(ValueError, match="no start with a finite log_prob"):
+        make_dithered_starts(low, 0.0 * dither, 1, key, log_prob=post["hl"].log_prob)
+
+
 # --- Slow: the full orchestrator through NUTS -------------------------------
 
 
 @pytest.mark.slow
-def test_hl_forecast_from_cutsky_mc_gates():
+@pytest.mark.parametrize("seed", [0, 3, 4])
+def test_hl_forecast_from_cutsky_mc_gates(seed):
     """End-to-end gate on the orchestrator: parity, HL widening, and convergence.
 
-    KNOWN RESIDUAL — do not "fix" this by adding samples if it regresses. HL is only
-    defined where ``C_model`` is positive-definite, and ``_safe_g``'s eigenvalue floor
-    makes the log-prob saturate at a finite ≈ −6.2e10 out there rather than −inf, which
-    NUTS cannot integrate across. Bounding the amplitudes (``_DEFAULT_POSITIVE``) moves
-    that boundary out of the sampled region and takes this config from **1/6 to 5/6
-    seeds** converging. The remaining ~1/6 escapes along the *r* direction, whose
-    boundary sits only **1.1 sigma below the mode** (``C_model`` first goes non-positive
-    at r = -0.0142 for r_fid = 0.01, sigma ~ 0.022) and which is left unbounded on
-    purpose (see the note on ``_DEFAULT_POSITIVE``). ``seed=0`` is the long-standing
-    pinned seed and passes with margin (R-hat(r) 1.0045, ESS 200, 0 divergences).
-
-    Raising ``num_samples`` does NOT widen the R-hat margin here (measured: seed 0 gives
-    R-hat 1.0045 at 2ch/500s and 1.0054 at 4ch/1000s, for 4x the runtime), so the small
-    config is deliberate. ``sigma_r_hl_profile`` is the sampling-free number and is
-    stable to 4 digits across every seed and config tested — prefer it if this ever
-    goes flaky.
+    Convergence needs two things here, measured over seeds 0-15 as the number that pass.
+    Chains long enough for R-hat(r) < 1.01: with 2 x 500 samples 11 pass, and the Gaussian
+    likelihood fails as often as HL. And starts inside the region where HL is defined, whose
+    boundary is ~1.1 sigma below the mode in r: with 4 x 2000 samples 14 pass without that
+    and 16 with it. Seeds 3 and 4 are the two it fixes (seed 4 gave sigma(r) 0.048
+    for 0.022).
     """
     pytest.importorskip("blackjax")
     pytest.importorskip("optax")
@@ -239,13 +260,13 @@ def test_hl_forecast_from_cutsky_mc_gates():
         ell_min=2,
         ell_max=50,
         delta_ell=8,
-        n_chains=2,
-        num_warmup=300,
-        num_samples=500,
+        n_chains=4,
+        num_warmup=500,
+        num_samples=2000,
         n_starts_mle=4,
         profile=True,
         profile_n_grid=11,
-        seed=0,
+        seed=seed,
     )
     # Parity: sampling the Gaussian likelihood reproduces the Gaussian-Fisher sigma(r).
     np.testing.assert_allclose(res.sigma_r_gauss_nuts, res.sigma_r_gauss_fisher, rtol=0.12)

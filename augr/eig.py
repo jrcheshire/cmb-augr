@@ -397,7 +397,10 @@ def _grid_eig(marg_col, logprior_r, log_w):
     log_p = la - log_z_post[:, None]
     log_z_prior = logsumexp(logprior_r + log_w)
     log_q = logprior_r - log_z_prior  # (n_grid,) normalized log-prior
-    kl = jnp.sum(jnp.exp(log_w[None, :] + log_p) * (log_p - log_q[None, :]), axis=1)
+    # p log p -> 0 where the likelihood rejects r (log_p = -inf).
+    allowed = jnp.isfinite(log_p)
+    log_ratio = jnp.where(allowed, log_p, 0.0) - log_q[None, :]
+    kl = jnp.sum(jnp.where(allowed, jnp.exp(log_w[None, :] + log_p) * log_ratio, 0.0), axis=1)
     return jnp.mean(kl), jnp.std(kl) / jnp.sqrt(kl.shape[0]), kl
 
 

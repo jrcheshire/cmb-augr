@@ -179,8 +179,13 @@ class HLLikelihood(eqx.Module):
         )
 
     def log_prob(self, prediction: BinnedSpectra) -> jax.Array:
+        """``-X_gᵀ M_f⁻¹ X_g / 2``; ``-inf`` where the model matrix of any bin is not
+        positive definite, where HL is undefined. (:func:`_safe_g` keeps the residual finite
+        there, which would leave a plateau that a sampler can get stuck on.)"""
         x_g = self.residual_vector(prediction)
-        return -0.5 * x_g @ self.m_f_inv @ x_g
+        c_l = jnp.moveaxis(self._model_matrices(prediction), 2, 0)
+        defined = jnp.all(jnp.linalg.eigvalsh(jax.lax.stop_gradient(c_l)) > 0.0)
+        return jnp.where(defined, -0.5 * x_g @ self.m_f_inv @ x_g, -jnp.inf)
 
     @classmethod
     def from_forecast(
