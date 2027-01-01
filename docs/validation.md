@@ -19,13 +19,15 @@ assumptions. `scripts/validate_bk.py` follows σ(r) as BICEP/Keck data accumulat
 
 ## Delensing
 
-Reference: plancklens, for the LiteBIRD noise (`data/n0_reference_litebird.npz`; to regenerate it, see
+Reference: plancklens, for the noise of `litebird_like` with maps used up to ℓ = 3000, and of `pico_like` up to
+ℓ = 1000, where the maps are still signal-dominated at the limit (`data/n0_reference_*.npz`; to regenerate them, see
 `scripts/n0_validation/README.md`).
 
 | quantity, full sky | agreement | gate |
 |---|---|---|
-| TT, EE, EB, TB reconstruction noise, L = 10–2000 | about 1e-6 | 1e-3 |
-| TE reconstruction noise, L = 10–1800 | 0 to 2.35% lower | 3e-2 |
+| TT, EE, EB, TB reconstruction noise, LiteBIRD, L = 10–2000 | about 1e-6 | 1e-3 |
+| the same, PICO with maps to ℓ = 1000, L = 2–1000 | 6e-6 | 2e-5 |
+| TE reconstruction noise, LiteBIRD, L = 10–1800 | 0 to 2.35% lower | 3e-2 |
 | JAX against numpy implementation | | 1e-6 |
 | residual from the kernel against CAMB's lensed BB, ℓ = 5, 10, 20 | | 1.5% |
 | sampled against complete L grid: residual and derivative | | 5e-4 (study, not a test) |

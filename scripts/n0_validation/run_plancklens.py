@@ -2,8 +2,13 @@
 
 Computes N_0(L) [C_L^{phi phi}, dimensionless] with plancklens for the TT, TE, EE, EB and TB
 estimators, the joint polarization estimator and the joint minimum-variance estimator, on
-the ``litebird_like`` noise spectra, and writes them with their inputs to an NPZ. compare.py
-reads it; ``tests/test_delensing.py`` reads a copy at ``data/n0_reference_litebird.npz``.
+the noise spectra of an augr instrument, and writes them with their inputs to an NPZ.
+compare.py reads it; ``tests/test_delensing.py`` reads the two copies in ``data/``:
+
+  n0_reference_litebird.npz   ``litebird_like``, maps used up to l = 3000
+  n0_reference_pico_l1000.npz ``pico_like``, maps used up to l = 1000, spectra stored up to
+                              2000. The noise is still low at l = 1000, so this one shows
+                              whether augr leaves out the modes above the limit.
 
 Conventions are those of ``augr.delensing`` (Hu & Okamoto 2002): unlensed C_ell in the QE
 response, lensed C_ell + noise in the filter, and no TE term in the filter.
@@ -12,7 +17,8 @@ augr and plancklens (GitHub only) must import in the same environment; see READM
 
 Usage:
     python scripts/n0_validation/run_plancklens.py
-    python scripts/n0_validation/run_plancklens.py --lmax-ivf 2000 --n-L 60 --out n0_l2000.npz
+    python scripts/n0_validation/run_plancklens.py --instrument pico_like --lmax-ivf 1000 \\
+        --lmax-spectra 2000 --n-L 40 --out scripts/n0_validation/n0_reference_pico_l1000.npz
 """
 
 from __future__ import annotations
@@ -28,20 +34,20 @@ import numpy as np
 # ---------------------------------------------------------------------
 
 
-def build_inputs(lmax_ivf: int):
-    """Spectra on ell = 0..lmax_ivf: ``litebird_like`` noise and augr's CMB templates.
+def build_inputs(lmax: int, instrument: str = "litebird_like"):
+    """Spectra on ell = 0..lmax: noise of ``augr.config.<instrument>()`` and augr's CMB templates.
 
     ``nl_*`` are beam-deconvolved noise; CMB spectra and noise are C_ell [uK^2], ``cl_pp`` is
     dimensionless.
     """
-    from augr.config import litebird_like
+    from augr import config
     from augr.delensing import load_lensing_spectra
     from augr.instrument import combined_noise_nl
 
-    inst = litebird_like()
+    inst = getattr(config, instrument)()
     spec = load_lensing_spectra()
 
-    ell_max = min(int(spec.ell_max), lmax_ivf)
+    ell_max = min(int(spec.ell_max), lmax)
     ells = np.arange(ell_max + 1, dtype=float)
 
     nl_tt = np.asarray(combined_noise_nl(inst, ells, "TT"))
@@ -207,6 +213,19 @@ def main() -> None:
         help="Maximum ell in the QE filter sum; matches augr.delensing default (3000).",
     )
     parser.add_argument(
+        "--instrument",
+        choices=["litebird_like", "pico_like"],
+        default="litebird_like",
+        help="Instrument in augr.config whose noise is used.",
+    )
+    parser.add_argument(
+        "--lmax-spectra",
+        type=int,
+        default=None,
+        help="Maximum ell of the stored spectra (default: lmax-ivf). plancklens uses them "
+        "only up to lmax-ivf.",
+    )
+    parser.add_argument(
         "--n-L",
         type=int,
         default=120,
@@ -222,8 +241,8 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    print("Building inputs from augr.config.litebird_like() ...", flush=True)
-    inputs = build_inputs(args.lmax_ivf)
+    print(f"Building inputs from augr.config.{args.instrument}() ...", flush=True)
+    inputs = build_inputs(max(args.lmax_ivf, args.lmax_spectra or 0), args.instrument)
 
     Ls = np.unique(
         np.concatenate(
@@ -248,7 +267,7 @@ def main() -> None:
         "_metadata": np.array(
             [
                 f"plancklens version: {_plancklens_version()}",
-                "augr config: litebird_like() (LiteBIRD PTEP, 22 channels, 3 yr, f_sky=0.7)",
+                f"augr config: {args.instrument}()",
                 f"lmax_ivf: {args.lmax_ivf}",
                 f"l_min: {args.l_min}",
                 "convention: response uses UNLENSED C_l (cls_w, matches augr), filter uses lensed+noise; output in C_L^pp units; fal[:l_min]=0 applied (matches plancklens/n0s.py:137)",
@@ -256,7 +275,7 @@ def main() -> None:
             dtype=object,
         ),
     }
-    np.savez(args.out, **payload)
+    np.savez_compressed(args.out, **payload)
     print(f"Wrote {args.out}", flush=True)
 
 

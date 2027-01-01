@@ -47,9 +47,8 @@ returned on ℓ = 2 to 300, matching `SignalModel`; for a larger `ell_max`, pass
 
 `l_max_qe` is the largest multipole of the maps used for the reconstruction. For a sensitive instrument
 with a small beam, results are not converged at 1000, and large apertures gain from multipoles up to
-3000 or more: check the value that matters to you at two settings. It limits both maps of the TT and TE estimators, but
-one B- or E-mode leg of the full-sky EE, EB and TB estimators is not cut, and the flat-sky lensing template uses all
-E modes.
+3000 or more: check the value that matters to you at two settings. It limits both maps of every estimator. The
+E modes of the lensing template are also limited to it on the full sky, but not on the flat sky.
 
 ## Flat-sky and full-sky
 

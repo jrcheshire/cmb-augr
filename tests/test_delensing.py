@@ -328,33 +328,35 @@ class TestFilterRange:
         return combined_noise_nl(inst, spectra.ells, "TT"), pol, pol
 
     @staticmethod
-    def _dense_reference(spectra, nls, ls, l_max, l_max_b, n_iter, **kw):
-        """The same iteration with the residual solved at every integer l <= l_max_b."""
+    def _dense_reference(spectra, nls, ls, l_max, n_iter, **kw):
+        """The same iteration with the residual solved at every integer l <= l_max."""
         nl_tt, nl_ee, nl_bb = nls
         Ls = np.arange(2, l_max + 1, dtype=float)
-        all_ls = np.arange(2, l_max_b + 1, dtype=float)
+        all_ls = Ls
         bb = spectra.cl_bb_len
         for _ in range(n_iter):
             n0 = compute_n0_mv(Ls, spectra, nl_tt, nl_ee, bb - spectra.cl_bb_len + nl_bb,
                                2, l_max, **kw)
             res = residual_cl_bb(all_ls, Ls, spectra, n0, 2, l_max, nl_ee=nl_ee, **kw)
-            bb = spectra.cl_bb_len.at[2:l_max_b + 1].set(res)
+            bb = spectra.cl_bb_len.at[2:l_max + 1].set(res)
         return np.asarray(res)[np.asarray(ls, dtype=int) - 2], np.asarray(n0)
 
     @pytest.mark.parametrize("fullsky", [False, True])
     def test_matches_dense_iteration(self, spectra, fullsky):
-        """Full sky: only the E/T leg is cut at l_max_qe, so B reaches l_max_qe + L_max."""
+        """Solving the residual on the iteration's own grid is as good as at every multipole.
+
+        N_0 is evaluated at every L, so that the sampled L grid does not enter. Measured at
+        most 1e-5 in the residual and 1.7e-4 in N_0, both flat-sky.
+        """
         nls = self._noise(spectra)
         l_max = 250 if fullsky else 500
         kw = dict(fullsky=True, backend="jax") if fullsky else dict(n_phi=32)
         ls = self.LS[:3] if fullsky else self.LS
-        ref, ref_n0 = self._dense_reference(spectra, nls, ls, l_max,
-                                            2 * l_max if fullsky else l_max, 3, **kw)
+        ref, ref_n0 = self._dense_reference(spectra, nls, ls, l_max, 3, **kw)
         got = iterate_delensing(spectra, *nls, ls=ls, L_max=l_max, l_max_qe=l_max,
-                                n_iter=3, **kw)
-        np.testing.assert_allclose(np.asarray(got.cl_bb_res), ref, rtol=1e-3)
-        # N_0 is what the filters set directly; full sky at this l_max shows it only here.
-        np.testing.assert_allclose(np.asarray(got.n0_mv), ref_n0, rtol=5e-3)
+                                n_iter=3, n_L_sample=None, **kw)
+        np.testing.assert_allclose(np.asarray(got.cl_bb_res), ref, rtol=1e-4)
+        np.testing.assert_allclose(np.asarray(got.n0_mv), ref_n0, rtol=5e-4)
 
     def test_independent_of_requested_ls(self, spectra):
         """The residual at a multipole does not depend on which others are requested."""
@@ -776,6 +778,33 @@ class TestFullSkyN0:
         assert float(n0[0]) > float(n0[1]) > float(n0[2]) > float(n0[3])
 
 
+class TestReconstructionRange:
+    """Only multipoles in [l_min, l_max] of either map enter a reconstruction."""
+
+    @pytest.mark.parametrize("path", ["flat", "numpy", "jax"])
+    @pytest.mark.parametrize("name", ["tt", "te", "ee", "eb", "tb"])
+    def test_noise_outside_the_range_has_no_effect(self, spectra, noise, name, path):
+        """Making every mode outside the range pure noise leaves N_0 unchanged."""
+        import augr.delensing as numpy_mod
+        import augr.delensing_fullsky_jax as jax_mod
+
+        l_min, l_max = 10, 120
+        Ls = jnp.array([2.0, 15.0, 60.0, 119.0, 180.0])
+        if path == "jax":
+            fn, kw = getattr(jax_mod, f"compute_n0_{name}_fullsky_jax"), {}
+        else:
+            fn = getattr(numpy_mod, f"compute_n0_{name}")
+            kw = {"fullsky": path == "numpy"}
+        fields = {"tt": ["tt"], "ee": ["ee"]}.get(name, [name[0] * 2, name[1] * 2])
+        outside = (spectra.ells < l_min) | (spectra.ells > l_max)
+
+        nls = [noise[f] for f in fields]
+        cut = [jnp.where(outside, 1e30, n) for n in nls]
+        got = np.asarray(fn(Ls, spectra, *nls, l_min, l_max, **kw))
+        assert np.all(np.isfinite(got)) and np.all(got > 0)
+        np.testing.assert_allclose(got, fn(Ls, spectra, *cut, l_min, l_max, **kw), rtol=1e-12)
+
+
 @pytest.mark.slow
 class TestFullSkyIteration:
     def test_convergence(self, spectra, noise):
@@ -894,6 +923,12 @@ def _load_reference():
     return {k: npz[k] for k in npz.files}
 
 
+# pico_like noise, maps used up to l = 1000, spectra stored up to 2000 (recipe in the same
+# README). The LiteBIRD comparison cannot tell whether modes above its l_max = 3000 are left
+# out: its noise there is so high that they have no weight.
+N0_REF_PICO = N0_REF_PATH.with_name("n0_reference_pico_l1000.npz")
+
+
 def _make_spectra(ref):
     return LensingSpectra(
         ells=jnp.asarray(ref["ells"]),
@@ -918,6 +953,35 @@ def _max_rel_err_in_window(augr_n0, ref_n0, Ls, lo, hi):
         return 0.0
     rel = np.abs(augr_n0[mask] - ref_n0[mask]) / np.abs(ref_n0[mask])
     return float(rel.max())
+
+
+class TestN0RangeAgainstPlancklens:
+    """Full-sky N_0 matches plancklens when the maps are still signal-dominated at l_max.
+
+    Measured at most 6e-6 over L = 2-1000 (at L = 2), 1e-8 above L = 50. Using either map
+    beyond l_max makes EE, EB and TB too low by up to 80%.
+    """
+
+    @pytest.mark.parametrize("backend", ["numpy", "jax"])
+    @pytest.mark.parametrize("name", ["tt", "ee", "eb", "tb"])
+    def test_every_L(self, name, backend):
+        import augr.delensing_fullsky_jax as jax_mod
+
+        with np.load(N0_REF_PICO, allow_pickle=True) as npz:
+            ref = {k: npz[k] for k in npz.files}
+        l_max = int(ref["Ls"].max())
+        assert len(ref["ells"]) > 2 * l_max  # or the test cannot see modes above l_max
+        fn, kw = {
+            "numpy": ({"tt": compute_n0_tt, "ee": compute_n0_ee,
+                       "eb": compute_n0_eb, "tb": compute_n0_tb}[name], {"fullsky": True}),
+            "jax": (getattr(jax_mod, f"compute_n0_{name}_fullsky_jax"), {}),
+        }[backend]
+        fields = {"tt": ["tt"], "ee": ["ee"]}.get(name, [name[0] * 2, name[1] * 2])
+        # Every other L: N_0 is exact at each requested L.
+        at = np.arange(0, len(ref["Ls"]), 2)
+        n0 = fn(jnp.asarray(ref["Ls"][at], dtype=float), _make_spectra(ref),
+                *[jnp.asarray(ref[f"nl_{f}"]) for f in fields], 2, l_max, **kw)
+        np.testing.assert_allclose(np.asarray(n0), ref[f"n0_{name}"][at], rtol=2e-5)
 
 
 @pytest.mark.slow

@@ -35,6 +35,8 @@ Results that change relative to 0.2.0 are marked **results**.
 ### Fixed
 - **Results:** the delensing iteration lowered the lensing in its own filters only up to ℓ = 300, which left the residual
   1.3 to 1.8 times too high for sensitive instruments.
+- **Results:** full-sky EE, EB and TB reconstruction used one of its two maps beyond `l_max_qe`. Their noise was too low, and
+  the residual lensing of `pico_like` 12 to 13% too low at `l_max_qe` of 1000 to 1500. The effect is smaller at 3000.
 - **Results:** the lensing B-mode template was 8 to 10% too low at ℓ ≤ 300.
 - **Results:** flat-sky reconstruction noise used modes below its minimum multipole, and the TE estimator an approximate
   filter that could turn negative.
