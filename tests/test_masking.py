@@ -435,11 +435,11 @@ def test_dense_wiener_matches_the_jht_wiener_mean(dense_solve, on_device):
 def test_dense_solve_does_not_copy_the_factor(dense_solve):
     """The compiled solve's scratch is far below one copy of the factor (``8 n_dof²``).
 
-    The triangular solvers take column-major input, so a row-major ``L`` handed to them is
-    copied on every solve -- 41 GiB at nside 128 / lmax 192, which ran a GB200 out of
-    memory. Gated on ``memory_analysis().temp_size_in_bytes`` as a fraction of ``8 n_dof²``:
-    measured 0.0048 for :func:`_dense_solve`, 1.0048 for the control (the same two
-    solves on a row-major ``L``, the pre-fix layout), at n_dof 1242. Gates 0.1 and 0.9.
+    A copy is 41 GiB at nside 128 / lmax 192 and ran a GB200 out of memory. Gated on
+    ``memory_analysis().temp_size_in_bytes`` as a fraction of ``8 n_dof²`` at n_dof 1242,
+    bare and in the forms the sim map uses; the compiler can copy in a loop or a gradient
+    while the bare call is clean. Measured 0.05-0.09; gate 0.15. The control, one
+    triangular solve on the whole row-major ``L``, is at 1.005.
     """
     import jax
     from jax.scipy.linalg import solve_triangular
@@ -448,17 +448,55 @@ def test_dense_solve_does_not_copy_the_factor(dense_solve):
     f = mk.wiener_factor(d["normal"], d["cl_ee"], d["cl_bb"], lmax=_WLMAX, var_pix_ref=_WVAR)
     n = f.chol_t.shape[0]
     b = jnp.ones((6, n))
+    bs = jnp.ones((3, 6, n))
+    batched = jax.vmap(mk._dense_solve, in_axes=(None, 0))
 
     def scratch(fn, *args):
         temp = jax.jit(fn).lower(*args).compile().memory_analysis().temp_size_in_bytes
         return temp / (8 * n * n)
 
+    def mapped(f, bs):
+        step = jax.checkpoint(lambda b: mk._dense_solve(f, b), prevent_cse=False)
+        return jax.lax.map(step, bs)
+
+    def mapped_batches(f, bs):
+        return jax.lax.map(lambda b: batched(f, b), bs)
+
+    def grad(f, bs):
+        return jax.grad(lambda s: jnp.sum(mapped(f, s * bs) ** 2))(1.0)
+
     def row_major(low, b):
         z = solve_triangular(low, b.T, lower=True)
         return solve_triangular(low, z, lower=True, trans="T").T
 
-    assert scratch(mk._dense_solve, f, b) < 0.1
+    got = {
+        "bare": scratch(mk._dense_solve, f, b),
+        "vmap": scratch(batched, f, bs),
+        "map": scratch(mapped, f, bs),
+        "map of vmap": scratch(mapped_batches, f, jnp.stack([bs, bs])),
+        "grad of map": scratch(grad, f, bs),
+    }
+    assert max(got.values()) < 0.15, got
     assert scratch(row_major, jnp.asarray(np.asarray(f.chol_t).T.copy()), b) > 0.9
+
+
+@pytest.mark.parametrize("n", [1, 63, 64, 65, 200])
+def test_dense_solve_block_edges(n):
+    """The blocked solve and its gradient == ``np.linalg.solve`` around the block size (64)."""
+    import jax
+
+    rng = np.random.default_rng(n)
+    u = np.triu(rng.standard_normal((n, n))) / np.sqrt(n)
+    u[np.arange(n), np.arange(n)] = 1.0 + rng.random(n)
+    f = mk.WienerFactor(jnp.asarray(u), jnp.ones(n), var_pix_ref=1.0, lmax=2)
+    b = rng.standard_normal((4, n))
+    assert mk._solve_block(n) == 64
+    ref = np.linalg.solve(u.T @ u, b.T).T
+    got = np.asarray(mk._dense_solve(f, jnp.asarray(b)))
+    assert np.max(np.abs(got - ref)) / np.max(np.abs(ref)) < 1e-12
+    # d/dx of sum(b * solve(x)) is solve(b), whatever x.
+    grad = np.asarray(jax.grad(lambda x: jnp.sum(b * mk._dense_solve(f, x)))(jnp.zeros((4, n))))
+    assert np.max(np.abs(grad - ref)) / np.max(np.abs(ref)) < 1e-12
 
 
 def test_dense_wiener_single_map_and_bandpower_shapes(dense_solve):

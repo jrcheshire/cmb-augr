@@ -771,11 +771,16 @@ wrong.
     decade (the message is static under `jit`): ~1e-15 for the right filter, 0.06-1.1 for a
     factor built at another mask, hit map or `var_pix_ref`. `wiener_max_n_iter` is 0;
     `wiener_check=False` leaves the residual NaN.
-  - **The factor is stored transposed (`WienerFactor.chol_t = Lᵀ`).** LAPACK and cuBLAS
-    triangular solves take column-major input, so a row-major `L` is copied in front of
-    every solve (`8 n_dof²`: the 41 GiB allocation that, with the autotuner's buffers, ran a
-    GB200 out of memory in Vista job 1102023). `chol_t.T` reaches them as a free layout
-    change; `test_dense_solve_does_not_copy_the_factor` gates the compiled scratch.
+  - **The solve is blocked (`masking._blocked_sweeps`), so the factor is never copied.**
+    LAPACK and cuBLAS triangular solves take column-major input, and a solve on the whole
+    factor can copy it first (`8 n_dof²`: the 41 GiB allocation that, with the autotuner's
+    buffers, ran a GB200 out of memory in Vista job 1102023). Solving on `chol_t.T` avoided
+    that under JAX 0.10, but JAX 0.12.1's CPU compiler fuses the transpose before it can be
+    dropped. The blocked sweeps copy one block row at a time. On CPU (4 threads, n = 12,000)
+    scratch is 3% of the factor and 6 right-hand sides solve 3.6x faster.
+    `test_dense_solve_does_not_copy_the_factor` gates the compiled scratch on CPU, in the
+    loop, batched and gradient forms too: a bare call can be clean while a loop copies.
+    GPU scratch and speed of the blocked form are unmeasured.
   - **The factor is built on the host on every backend; the solves run on the device.**
     JAX 0.10.1's GPU Cholesky on GB200 is wrong at lmax 192 (Vista job 1105246): a synthetic
     SPD matrix factors to 2.5e-15 at n = 47,000 but 1.5e-1 at n = 74,490, bad from the first

@@ -497,6 +497,8 @@ def design_objective(
     bias_w: float | None = None,
     remat: bool = True,
     sim_batch: int = 1,
+    depth_f_sky: float | None = None,
+    bias_residual: str = "fg",
 ):
     """Cost-constrained Bayesian-design objective to MINIMIZE.
 
@@ -527,6 +529,13 @@ def design_objective(
     coupling the gradient sees only the mode-count gain and runs away to full sky. The
     assumption it encodes is that the analysis mask *is* the survey footprint -- if a
     study ever analyses less sky than it observes, this term needs revisiting.
+
+    ``depth_f_sky`` (default ``None`` = that coupling) is the sky fraction the
+    integration time is spread over, for map depth and the delensing noise alike. A
+    full-sky L2 survey analysed on a mask takes ``1.0`` here; the mask (or ``mc_ctx``)
+    still sets the mode count. Build ``delens`` at the same ``f_sky`` so its reference
+    residual matches. Setting it holds depth fixed, so a traced ``mask`` then moves
+    only the mode count.
 
     ``delens`` (optional :class:`augr.optimize.DelensCoupling`) makes the **lensing
     B-mode floor design-dependent**: the design's own noise sets how well the
@@ -560,6 +569,21 @@ def design_objective(
     Nothing in the quadrature form decreases in ``sigma``, so the mechanism is gone.
     See :func:`augr.cost.total_error_r`.
 
+    ``bias_residual`` picks the ``Delta D``:
+
+    * ``"fg"`` (default): the foreground through the cleaner's weights.
+    * ``"unmodelled"`` (MASTER only): that plus the blind ILC's chance-correlation cross
+      terms (see :func:`augr.spectrum_stages.mc_cutsky_cov_traced`, ``residual=``), i.e.
+      the net mean shift of a pipeline that does no ILC-bias correction. The cross terms
+      are negative and grow with the band count: they remove CMB at the reionization
+      bump *and* hide foreground (noise x fg anti-correlation), so they partly cancel
+      the foreground residual -- an optimizer can then buy a small net bias by adding
+      bands.
+    * ``"separate"`` (MASTER only): no cancellation. ``Delta r`` is computed from the
+      foreground residual and from the cross terms separately and both enter in
+      quadrature, ``sqrt(sigma^2 + bias_w*(Delta r_fg^2 + Delta r_chance^2))``, so
+      neither effect can hide the other.
+
     Requires an ``mc_ctx`` built with a foreground model; against a foreground-free
     ensemble there is no residual to bias anything and it raises rather than silently
     contributing zero.
@@ -579,7 +603,15 @@ def design_objective(
     Returns ``-utility + budget_penalty`` (a minimization scalar): descent maximizes EIG
     while staying on the affordable side of the budget surface.
     """
-    f_sky_noise = mc_ctx.f_sky if mask is None else jnp.mean(jnp.asarray(mask))
+    if bias_residual not in ("fg", "unmodelled", "separate"):
+        raise ValueError(
+            f"bias_residual must be 'fg', 'unmodelled' or 'separate', got {bias_residual!r}")
+    if depth_f_sky is not None:
+        f_sky_noise = depth_f_sky
+    elif mask is None:
+        f_sky_noise = mc_ctx.f_sky
+    else:
+        f_sky_noise = jnp.mean(jnp.asarray(mask))
     w_inv = w_inv_from_noise_design(n_det, net, eta_total, mission_years, f_sky_noise)
     cl_bb_res = cl_bb_res_ells = None
     if delens is not None:
@@ -608,6 +640,7 @@ def design_objective(
         fg_residual=bias_w is not None,
         remat=remat,
         sim_batch=sim_batch,
+        **({} if bias_residual == "fg" else {"residual": "unmodelled"}),
     )
     util = _utility(
         traced.covariance,
@@ -628,13 +661,22 @@ def design_objective(
         # effective error sqrt(sigma^2 + bias_w*dr^2) generalizes it in place. At
         # bias_w=0 the two agree analytically; `None` keeps the old expression exactly,
         # so the no-bias path stays byte-identical rather than round-tripping a sqrt.
-        delta_r = delta_r_from_residual(
-            traced.covariance, traced.fg_residual_bandpower, opt_ctx
-        )
         sigma_r = sigma_r_from_posterior_fisher(traced.covariance, opt_ctx)
-        util = jnp.log(sigma_prior_r) - jnp.log(
-            total_error_r(sigma_r, delta_r, bias_w=bias_w)
-        )
+        if bias_residual == "separate":
+            dr_fg = delta_r_from_residual(
+                traced.covariance, traced.fg_residual_bandpower, opt_ctx)
+            dr_chance = delta_r_from_residual(
+                traced.covariance, traced.chance_bandpower, opt_ctx)
+            # Nested rather than sqrt(dr_fg^2 + dr_chance^2): the inner sqrt is of
+            # sigma^2 + ... > 0, so the gradient stays finite at a zero bias.
+            total = total_error_r(
+                total_error_r(sigma_r, dr_fg, bias_w=bias_w), dr_chance, bias_w=bias_w)
+        else:
+            delta_d = (traced.fg_residual_bandpower if bias_residual == "fg"
+                       else traced.unmodelled_bandpower)
+            total = total_error_r(sigma_r, delta_r_from_residual(
+                traced.covariance, delta_d, opt_ctx), bias_w=bias_w)
+        util = jnp.log(sigma_prior_r) - jnp.log(total)
     return -util + budget_penalty(cost, budget, penalty_weight)
 
 
@@ -664,6 +706,10 @@ def physical_design_objective(
     bias_w: float | None = None,
     remat: bool = True,
     sim_batch: int = 1,
+    thermal=None,
+    fractional_bandwidth: float = 0.25,
+    depth_f_sky: float | None = None,
+    bias_residual: str = "fg",
 ):
     """Cost-constrained EIG objective from the physical horn-packing design knobs.
 
@@ -685,6 +731,13 @@ def physical_design_objective(
     band's photon-noise NET, so the submm groups (e.g. 615 GHz) reflect dust
     loading. Ignored when ``net_override`` is supplied.
 
+    ``thermal`` (:class:`augr.telescope.ThermalSpec`, default ``None`` = 4 K / 1% /
+    eta 0.35) and ``fractional_bandwidth`` (default 0.25) set the photon-noise NET;
+    see :func:`augr.optimize.design_to_channels`.
+
+    ``depth_f_sky`` and ``bias_residual`` are forwarded to :func:`design_objective` --
+    see there.
+
     ``delens`` (optional) is forwarded to :func:`design_objective` -- see there. It
     matters most on this entry point: ``design`` carries the aperture, and delensing
     is one of the two channels through which aperture buys sigma(r).
@@ -704,6 +757,8 @@ def physical_design_objective(
         illumination_factor=illumination_factor,
         packing_efficiency=packing_efficiency,
         extra_loading=extra_loading,
+        thermal=thermal,
+        fractional_bandwidth=fractional_bandwidth,
     )
     freqs_flat = tuple(float(f) for grp in freqs_per_group for f in grp)
     n_chan = len(freqs_flat)
@@ -737,4 +792,6 @@ def physical_design_objective(
         bias_w=bias_w,
         remat=remat,
         sim_batch=sim_batch,
+        depth_f_sky=depth_f_sky,
+        bias_residual=bias_residual,
     )

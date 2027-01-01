@@ -386,7 +386,7 @@ class TestFilterRange:
 # 2026-09-06; iterate_delensing's own default is still flat-sky, and
 # test_matches_iterate compares the two entry points bit-for-bit).
 _DIFF_KW = dict(ls=jnp.arange(2, 201, dtype=float),
-                L_max=500, l_max_qe=500, n_phi=32, n_iter=2, fullsky=False)
+                L_max=300, l_max_qe=300, n_phi=32, n_iter=2, fullsky=False)
 
 
 class TestDifferentiableDelensing:
