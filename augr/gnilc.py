@@ -80,8 +80,23 @@ dropped modes carry no foreground). The template over the true residual, on the 
 * 9 bands, bright residual: 0.5-0.9, against 0.3-4 without it.
 * 4 bands: the foregrounds take 3-4 modes, which leaves none for the CMB, and it raises.
 
-It does not by itself lower the bias on r when the template amplitude is fitted: no
-consistent winner was seen with 9 or 21 bands.
+**For fitting r, a template that passes CMB also absorbs r.** Its CMB part holds the
+primordial B modes, so the fitted amplitude removes signal. 1000 simulations per sky with a
+PICO-like instrument, global weights, l = 2-99, template amplitude 1 +- 0.3, lensing known,
+true r = 0.01; bias on r in units of 1e-4 (the scatter is 7-22):
+
+============================  =====  =====  =====
+template                      d1s1   d10s5  d12s7
+============================  =====  =====  =====
+none                          -6     +1     +6
+``aic``, ``m_bias=1``         -15    -10    -29
+``smooth``                    -17    -38    -93
+``smooth``, deprojected       -6     0      +2
+============================  =====  =====  =====
+
+At r = 0 the deprojected template changes little: the foreground bias left without a template
+(+4 for d10s5, +10 for d12s7) stays at +3 and +8, because the part of the residual that looks
+like the CMB is the part it cannot see. With 9 bands the scatter on r exceeds these biases.
 
 Geometry-agnostic core
 ----------------------
@@ -494,8 +509,9 @@ def build_gnilc(
     path: with the default ``"aic"`` they miss the per-pixel jumps in ``m``.
 
     ``deproject_cmb=True`` removes the CMB from the foreground estimate exactly. Use it with
-    many bands and foreground residuals at or below the lensing B power; see the module
-    docstring. Raises when the channels are too few to separate the two.
+    many bands, for the level of a faint residual and for any fit of r: otherwise the
+    template absorbs part of r (module docstring). Raises when the channels are too few to
+    separate the two.
     """
     check_band_limit(lmax, nside)
     beams = tuple(float(b) for b in beam_fwhm_arcmin)

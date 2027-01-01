@@ -554,8 +554,10 @@ convention; naming is `omega_<species>_<quantity>` where species is
   which inflates it where foregrounds are below the lensing B power.
 - **GNILC `deproject_cmb=True`** removes the CMB from the template exactly (BROOM
   `depro_cmb=0`). For many bands and faint residuals; it raises when the foreground modes
-  and the CMB do not fit in the channels. It gives the residual's level, but was not seen
-  to lower the bias on r when the template amplitude is fitted.
+  and the CMB do not fit in the channels. Use it when fitting r with many bands: a
+  template that passes CMB absorbs part of r (true r = 0.01 came out 10-90% low for a
+  PICO-like instrument; about unbiased with it). It does not remove the foreground bias
+  at r = 0.
 - **Beam-deconvolved-noise contract.**
   `bandpower_covariance_blocks_from_noise` /
   `FisherForecast(external_noise_bb=...)` require beam-deconvolved
