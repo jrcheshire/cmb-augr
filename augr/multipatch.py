@@ -106,8 +106,8 @@ class MultiPatchFisher:
     Global parameters are shared; ``A_dust`` and ``A_sync`` are free in each
     patch and named ``{parameter}_{patch.name}`` in the combined matrix.
 
-    Priors are applied inside each patch's Fisher matrix before summing, so a
-    prior on a global parameter is counted once per patch.
+    A prior on a global parameter applies once to the joint fit; one on a
+    per-patch amplitude applies in every patch.
 
     Args:
         base_instrument:  Instrument for the full survey; its noise is
@@ -209,6 +209,23 @@ class MultiPatchFisher:
                     f"Parameter '{name}' not in global or per-patch lists")
         return combined_idx
 
+    def _combine(self, included: list[int]) -> jnp.ndarray:
+        """Joint Fisher matrix of the given patches, each global prior counted once.
+
+        Every patch's Fisher matrix contains all priors, so those on global parameters are
+        removed from all patches but the first.
+        """
+        n = self._n_global + len(included) * self._n_per_patch
+        F = jnp.zeros((n, n))
+        for block, p_idx in enumerate(included):
+            ff_p = self._patch_fishers[p_idx]
+            idx = jnp.array(self._patch_idx_map(block, ff_p.free_parameter_names))
+            F = F.at[idx[:, None], idx[None, :]].add(ff_p.fisher_matrix)
+        prior = jnp.array([1.0 / self._priors[name] ** 2 if name in self._priors else 0.0
+                           for name in self._global_free])
+        diag = jnp.arange(self._n_global)
+        return F.at[diag, diag].add(-(len(included) - 1) * prior)
+
     def _build_patch_fisher(self, patch: SkyPatch) -> FisherForecast:
         """Build and compute a FisherForecast for one patch."""
         total_fsky = self._sky_model.total_f_sky
@@ -225,27 +242,10 @@ class MultiPatchFisher:
 
     def compute(self) -> jnp.ndarray:
         """Combined Fisher matrix, shape (n_total, n_total)."""
-        self._patch_fishers = []
-        F_combined = jnp.zeros((self._n_total, self._n_total))
-
-        for p_idx in range(self._n_patches):
-            patch = self._sky_model.patches[p_idx]
-            ff_p = self._build_patch_fisher(patch)
-            self._patch_fishers.append(ff_p)
-            F_p = ff_p.fisher_matrix
-            free_names_p = ff_p.free_parameter_names
-
-            combined_idx = self._patch_idx_map(p_idx, free_names_p)
-
-            for i_local in range(len(combined_idx)):
-                for j_local in range(len(combined_idx)):
-                    F_combined = F_combined.at[
-                        combined_idx[i_local], combined_idx[j_local]
-                    ].add(F_p[i_local, j_local])
-
-        self._combined_fisher = F_combined
+        self._patch_fishers = [self._build_patch_fisher(p) for p in self._sky_model.patches]
+        self._combined_fisher = self._combine(list(range(self._n_patches)))
         self._combined_inverse = None
-        return F_combined
+        return self._combined_fisher
 
     @property
     def fisher_matrix(self) -> jnp.ndarray:
@@ -354,26 +354,8 @@ class MultiPatchFisher:
 
     def _sigma_for_subset(self, included: list[int]) -> float:
         """sigma(r) using only the given patch indices; NaN if inversion fails."""
-        n_inc = len(included)
-        n_sub = self._n_global + n_inc * self._n_per_patch
-        F_sub = jnp.zeros((n_sub, n_sub))
-
-        for sub_idx, p_idx in enumerate(included):
-            ff_p = self._patch_fishers[p_idx]
-            F_p = ff_p.fisher_matrix
-            free_names_p = ff_p.free_parameter_names
-
-            # sub_idx, not p_idx: block position within the subset matrix.
-            idx_map = self._patch_idx_map(sub_idx, free_names_p)
-
-            for i_local in range(len(idx_map)):
-                for j_local in range(len(idx_map)):
-                    F_sub = F_sub.at[
-                        idx_map[i_local], idx_map[j_local]
-                    ].add(F_p[i_local, j_local])
-
         try:
-            F_inv = jnp.linalg.inv(F_sub)
+            F_inv = jnp.linalg.inv(self._combine(included))
             r_idx = self._global_free.index("r")
             return float(jnp.sqrt(F_inv[r_idx, r_idx]))
         except Exception:
