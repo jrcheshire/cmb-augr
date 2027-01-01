@@ -10084,7 +10084,7 @@ packages:
   - pysm3 ; extra == 'compsep'
   - blackjax ; extra == 'sampling'
   - optax ; extra == 'sampling'
-  - jaxht>=0.8.2 ; extra == 'masking'
+  - jaxht[native]>=0.8.2 ; extra == 'masking'
   requires_python: '>=3.12'
 - pypi: https://files.pythonhosted.org/packages/03/99/686ff9bf3a82a531c62b1a5c614476e8dfa24a9d89067aeedf3592ee4538/nvidia_cusolver_cu12-11.7.5.82-py3-none-manylinux_2_27_aarch64.whl
   name: nvidia-cusolver-cu12

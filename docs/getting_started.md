@@ -17,7 +17,7 @@ delensing, optimization and scan strategy. Optional features need extras:
 | extra | installs | for |
 |---|---|---|
 | `compsep` | ducc0, pysm3 | map-based component separation and simulated skies |
-| `masking` | jaxht | cut-sky estimators; spherical harmonic transforms on a GPU |
+| `masking` | jaxht with its compiled CPU kernels | cut-sky estimators; faster spherical harmonic transforms |
 | `sampling` | blackjax, optax | NUTS, maximum-likelihood and profile fits, design descent |
 | `broom` | cmbroom, pyyaml | the driver for the external BROOM pipeline |
 | `camb` | camb | regenerating the CMB spectra |

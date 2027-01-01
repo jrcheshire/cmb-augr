@@ -22,7 +22,8 @@ Results that change relative to 0.2.0 are marked **results**.
 - Documentation in `docs/`, and `examples/`.
 
 ### Changed
-- JAX ≥ 0.12.1 and, for the `masking` extra, jaxht ≥ 0.8.2.
+- JAX ≥ 0.12.1 and, for the `masking` extra, jaxht ≥ 0.8.2 with its compiled CPU kernels.
+- Spherical harmonic transforms on a CPU use jht where its compiled kernels are installed, instead of ducc0.
 - The CAMB spectra are part of the package (`augr/data/`), so an installed copy works without the repository.
 - **Results:** the per-bin Fisher matrix is computed from the channel covariance. σ(r) moves by about 0.1% for a PICO-like
   instrument; errors on foreground moments and decorrelation were wrong by factors of 2 to 3.

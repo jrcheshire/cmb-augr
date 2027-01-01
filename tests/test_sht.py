@@ -5,6 +5,9 @@ jht gradients. The module needs ducc0 and jht.
 
 from __future__ import annotations
 
+import os
+from unittest import mock
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -14,6 +17,7 @@ pytest.importorskip("ducc0")
 
 import healpy as hp
 
+import augr.sht as sht_mod
 from augr.sht import (
     _default_backend,
     _ell_index,
@@ -267,10 +271,25 @@ def _random_alm_p(seed: int, ncomp: int = 1) -> np.ndarray:
 
 class TestBackendSelector:
     def test_default_matches_device(self) -> None:
-        # jht on GPU/TPU, ducc on CPU, unless the environment variable overrides.
-        assert get_sht_backend() == _default_backend()
-        if jax.default_backend() == "cpu":
-            assert _default_backend() == "ducc"
+        # jht on GPU/TPU and with its compiled CPU kernels, else ducc, unless the environment
+        # variable overrides.
+        if "AUGR_SHT_BACKEND" not in os.environ:
+            assert get_sht_backend() == _default_backend()
+        if jax.default_backend() != "cpu":
+            assert _default_backend() == "jht"
+            return
+        for compiled, want in ((True, "jht"), (False, "ducc")):
+            with mock.patch.object(sht_mod, "jht_runs_compiled_on_cpu", return_value=compiled):
+                assert _default_backend() == want
+
+    def test_plain_jax_jht_is_not_the_cpu_default(self) -> None:
+        jht = pytest.importorskip("jht")
+        before = jht.get_backend()
+        try:
+            jht.set_backend("jax")
+            assert not sht_mod.jht_runs_compiled_on_cpu()
+        finally:
+            jht.set_backend(before)
 
     def test_context_manager_restores(self) -> None:
         start = get_sht_backend()

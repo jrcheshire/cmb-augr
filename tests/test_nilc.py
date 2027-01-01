@@ -537,16 +537,20 @@ def test_needlet_beta_vectorization_is_bit_identical_on_ducc():
 
 
 def test_needlet_beta_graph_size_is_independent_of_transform_count():
-    """On jht, ``needlet_beta`` has the same jaxpr equation count at 16 and 96 transforms.
+    """Vmapped (GPU), ``needlet_beta`` has the same jaxpr equation count at 16 and 96 transforms.
 
     Unrolling would leave every value unchanged and only raise compile time and the
     number of kernel launches, so it is checked on the graph.
     """
+    from unittest import mock
+
+    import augr.nilc as nilc_mod
     from augr import sht
 
     def eqn_count(n_band, n_j, lmax=24, nside=16):
         b_alm, bands = _beta_fixture(n_band=n_band, n_j=n_j, lmax=lmax)
-        with sht.sht_backend("jht"):
+        vmapped = mock.patch.object(nilc_mod, "_vmap_transforms", return_value=True)
+        with sht.sht_backend("jht"), vmapped:
             jx = jax.make_jaxpr(
                 lambda a: needlet_beta(a, bands, lmax=lmax, nside=nside)
             )(b_alm)
@@ -574,13 +578,16 @@ def test_needlet_beta_graph_size_is_independent_of_transform_count():
 
 
 def test_cleaner_graph_is_flat_in_band_count():
-    """On jht the full cleaner's jaxpr grows by < 25% from 4 to 21 bands.
+    """In its vmapped form (GPU) the cleaner's jaxpr grows by < 25% from 4 to 21 bands.
 
     Per-band and per-needlet stages are vmapped, so more bands widen arrays without
     lengthening the graph. Measured: 14365 equations at 4 bands, 14860 at 21 (3%);
     an unrolled form grows 10x.
     """
     pytest.importorskip("jht")
+    from unittest import mock
+
+    import augr.nilc as nilc_mod
     from augr import sht
     from augr.cleaning import nilc_cleaner
 
@@ -592,7 +599,8 @@ def test_cleaner_graph_is_flat_in_band_count():
         ps = jnp.ones(n_band)
         qu = jax.random.normal(jax.random.PRNGKey(0), (n_band, 2, npix))
         cleaner = nilc_cleaner(clean_e=True)
-        with sht.sht_backend("jht"):
+        vmapped = mock.patch.object(nilc_mod, "_vmap_transforms", return_value=True)
+        with sht.sht_backend("jht"), vmapped:
             jx = jax.make_jaxpr(
                 lambda m: cleaner(m, beams, ps, lmax=lmax, nside=nside).cleaned_b_alm
             )(qu)
@@ -662,10 +670,28 @@ def test_cleaner_loop_on_ducc_is_bit_identical_to_vmapped_form():
     qu, value, loss = _ducc_cleaner_fixture()
     with sht.sht_backend("ducc"):
         v_loop, g_loop = value(qu), jax.grad(loss)(qu)
-        with mock.patch.object(nilc_mod, "get_sht_backend", return_value="jht"):
+        with mock.patch.object(nilc_mod, "_vmap_transforms", return_value=True):
             v_vmap, g_vmap = value(qu), jax.grad(loss)(qu)
     assert np.array_equal(np.asarray(v_loop), np.asarray(v_vmap))
     assert np.array_equal(np.asarray(g_loop), np.asarray(g_vmap))
+
+
+def test_cleaner_loop_and_vmap_agree_on_jht():
+    """On jht the looped and vmapped cleaners agree to rounding, value and gradient."""
+    pytest.importorskip("jht")
+    from unittest import mock
+
+    import augr.nilc as nilc_mod
+    from augr import sht
+
+    qu, value, loss = _ducc_cleaner_fixture()
+    out = []
+    with sht.sht_backend("jht"):
+        for vmapped in (False, True):
+            with mock.patch.object(nilc_mod, "_vmap_transforms", return_value=vmapped):
+                out.append((np.asarray(value(qu)), np.asarray(jax.grad(loss)(qu))))
+    for loop, batch in zip(*out, strict=True):
+        np.testing.assert_allclose(batch, loop, rtol=0, atol=1e-11 * np.abs(loop).max())
 
 
 def test_cleaner_gradient_does_not_serialize_ducc_transforms():
@@ -686,7 +712,7 @@ def test_cleaner_gradient_does_not_serialize_ducc_transforms():
         jx = jax.make_jaxpr(jax.grad(loss))(qu)
         assert _callbacks_inside_loops(jx.jaxpr) == 0
         # Anti-vacuity: the vmapped form does serialize, so this check can fail.
-        with mock.patch.object(nilc_mod, "get_sht_backend", return_value="jht"):
+        with mock.patch.object(nilc_mod, "_vmap_transforms", return_value=True):
             jx_vmap = jax.make_jaxpr(jax.grad(loss))(qu)
         assert _callbacks_inside_loops(jx_vmap.jaxpr) > 0
 

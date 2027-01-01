@@ -44,7 +44,7 @@ camb = ["camb"]
 broom = ["cmbroom", "pyyaml"]
 compsep = ["ducc0", "pysm3"]
 sampling = ["blackjax", "optax"]
-masking = ["jaxht>=0.8.2"]
+masking = ["jaxht[native]>=0.8.2"]
 
 [tool.setuptools.packages.find]
 include = ["augr*"]
@@ -157,16 +157,10 @@ jaxht = { version = ">=0.8.2", extras = ["native", "cuda12"] }
 equinox = ">=0.11"
 cmb-augr = { path = ".", editable = true }
 
-# On linux-aarch64 (Vista Grace-Grace, ~144 cores/node) `default` is what runs:
-# conda-forge ships aarch64 builds of ducc0 / pysm3 / healpy, so PySM foreground
-# generation runs inline and the needlet-cleaner SHTs go through the opaque ducc
-# custom_call (`--backend ducc`). The masked-Wiener stage stays jht regardless of
-# backend (masking.py calls jht.wiener / jht.bandpower directly), so compiling at
-# nside>=64 relies on jaxht>=0.2.0's looped azimuth-FFT mode (the driver sets it;
-# --fft-mode) -- unrolled per-ring kernels made the graph multi-GB (~42 min compile
-# / 12 GB measured on Grace). Point it at a study driver living outside this repo
-# with `pixi run --manifest-path <cmb-augr>/pyproject.toml python <driver.py>
-# --backend ducc --workers N ...`.
+# On linux-aarch64 CPU nodes (Vista Grace-Grace, 144 cores) use `default`: conda-forge ships
+# aarch64 builds of ducc0, pysm3 and healpy, and jaxht its compiled CPU kernels. To run a driver
+# that lives outside this repository:
+# `pixi run --manifest-path <cmb-augr>/pyproject.toml python <driver.py> ...`.
 
 [tool.pixi.environments]
 default = { features = ["host"] }
@@ -178,7 +172,7 @@ gpu = { features = ["gpu"], no-default-feature = true }
 # their single-device reference in-process, and a multi-device parent would
 # make that "reference" sharded too. The tests that need several devices
 # spawn their own children with an explicit override.
-test = { cmd = "pytest tests/ -m 'not slow' -n auto --maxprocesses=8 --timeout=180 --timeout-method=thread --max-worker-restart=0 -ra", env = { AUGR_DELENS_WORKERS = "1", AUGR_SHT_NTHREADS = "1", OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1", MKL_NUM_THREADS = "1", JAX_NUM_CPU_DEVICES = "1" } }
+test = { cmd = "pytest tests/ -m 'not slow' -n auto --maxprocesses=8 --timeout=180 --timeout-method=thread --max-worker-restart=0 -ra", env = { AUGR_DELENS_WORKERS = "1", AUGR_SHT_NTHREADS = "1", JHT_NATIVE_THREADS = "1", OMP_NUM_THREADS = "1", OPENBLAS_NUM_THREADS = "1", MKL_NUM_THREADS = "1", JAX_NUM_CPU_DEVICES = "1" } }
 test-slow = { cmd = "pytest tests/ -v -m slow", env = { JAX_NUM_CPU_DEVICES = "1" } }
 test-all = { depends-on = ["test", "test-slow"] }
 validate-pico = "python scripts/validate_pico.py"

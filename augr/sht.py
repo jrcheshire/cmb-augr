@@ -7,13 +7,14 @@ sign; negate U for IAU.
 
 Backends
 --------
-The default is jht when JAX's default device is a GPU or TPU, and ducc otherwise. Override it
-with the ``AUGR_SHT_BACKEND`` environment variable, :func:`set_sht_backend` or the
+The default is jht on a GPU or TPU, and on a CPU where its compiled kernels are installed; ducc
+otherwise. The choice is made at import. Override it with the ``AUGR_SHT_BACKEND`` environment variable, :func:`set_sht_backend` or the
 :func:`sht_backend` context manager.
 
 * ``ducc`` (``ducc0``, the ``[compsep]`` extra): a host callback (``jax.pure_callback``), so the
   transform always runs on the CPU. Accurate up to ``lmax ≈ 3·nside − 1``.
-* ``jht`` (``jaxht``, the ``[masking]`` extra): native JAX, runs on the GPU. Agrees with ducc to
+* ``jht`` (``jaxht``, the ``[masking]`` extra): JAX primitives with compiled kernels for CPU and
+  GPU. Without the kernels it runs as plain JAX, which is slow on a CPU. Agrees with ducc to
   fp64 on synthesis and adjoint. Validated for ``lmax <= 1.5·nside``; jht warns above that.
 
 ``compiled.memory_analysis()`` does not see ducc's working memory, which is allocated inside the
@@ -86,12 +87,28 @@ def _require_jht():
 _VALID_BACKENDS = ("ducc", "jht")
 
 
-def _default_backend() -> str:
-    """``"jht"`` if JAX's default device is not a CPU, else ``"ducc"`` (also if the probe fails)."""
+def jht_runs_compiled_on_cpu() -> bool:
+    """True if JAX's default device is a CPU and jht uses its compiled kernels there."""
     try:
-        return "jht" if jax.default_backend() != "cpu" else "ducc"
+        import jht
+        from jht import _native
+
+        return (
+            jax.default_backend() == "cpu"
+            and jht.get_backend() != "jax"
+            and bool(_native.available())
+        )
+    except Exception:  # jht missing, or too old to have compiled kernels
+        return False
+
+
+def _default_backend() -> str:
+    """``"jht"`` on a GPU or TPU, or with jht's compiled CPU kernels; else ``"ducc"``."""
+    try:
+        on_cpu = jax.default_backend() == "cpu"
     except Exception:  # pragma: no cover - never fail import on a device probe
         return "ducc"
+    return "jht" if not on_cpu or jht_runs_compiled_on_cpu() else "ducc"
 
 
 _BACKEND = os.environ.get("AUGR_SHT_BACKEND", _default_backend()).lower()
