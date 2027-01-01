@@ -62,8 +62,8 @@ alternative when neither does.
 
 ## Sampling and maximizing
 
-- **Start away from the fiducial point.** The data are the model at the fiducial, and there the gradient of
-  the Hamimeche-Lewis likelihood is undefined. `draw_fisher_inits` draws starting points from the Fisher
+- **Start away from the fiducial point.** The data are the model at the fiducial. With two or more bands the
+  gradient of the Hamimeche-Lewis likelihood is undefined there, and its second derivative is wrong even for one. `draw_fisher_inits` draws starting points from the Fisher
   covariance. Keep `scale=1`: with wider starts, chains can freeze in the tails.
 - **Starting points must have a finite posterior.** About 1σ below its mode in r, the Hamimeche-Lewis
   likelihood has a region where it is undefined, and a chain cannot leave it. Pass `log_prob=` to

@@ -106,6 +106,8 @@ It does not remove the foreground bias that exists at r = 0.
 - **Random foregrounds need `fg_seed_offset`** in `make_cutsky_mc_context`. Without it their small scales
   reuse the random numbers of the CMB.
 - The lensing B modes are a Gaussian field with the right spectrum.
+- Simulation `s` draws B from seed `s`, E from `s + 1` and the tensor part from `s + 2`. With consecutive seeds, the E modes of
+  one simulation and the B modes of the next therefore share random numbers.
 - Noise can follow a hit map (`hit_map=`, see [scan_strategy.md](scan_strategy.md)) and have a 1/f
   spectrum (`knee_ell`, `alpha_knee` of `assemble_band_maps`).
 - PySM downloads its templates on first use.

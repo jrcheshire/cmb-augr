@@ -7,7 +7,7 @@ What dominates the cost, how to spread it over cores, and how to keep memory bou
 
 | calculation | cost grows as | notes |
 |---|---|---|
-| `FisherForecast` | number of channels squared, times bins | seconds or less; the first call compiles |
+| `FisherForecast` | number of channels squared, times bins | seconds, most of it compiling on the first call |
 | `MultiPatchFisher` | the same, times the number of patches | |
 | `iterate_delensing`, `delens_residual_bb` | about `l_max_qe³` | seconds to an hour |
 | cleaning simulated maps | simulations × bands × needlet bands × `nside³` | dominated by harmonic transforms |
