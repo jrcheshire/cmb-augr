@@ -79,21 +79,22 @@ def test_cleaners_match_without_tables():
     from augr.cmilc import cmilc_clean
     from augr.nilc import nilc_clean
 
-    npix = 12 * NSIDE**2
+    nside, lmax = 16, 24
+    npix = 12 * nside**2
     freqs = (40.0, 90.0, 150.0, 220.0, 350.0)
     beams = (60.0, 40.0, 30.0, 25.0, 20.0)
     k = jax.random.split(jax.random.PRNGKey(3), 2)
     cmb = jnp.broadcast_to(jax.random.normal(k[0], (1, 2, npix)), (5, 2, npix))
     sed = jnp.asarray([(f / 150.0) ** 1.5 for f in freqs])[:, None, None]
     total = cmb + 3.0 * sed * jax.random.normal(k[1], (1, 2, npix))
-    tabs = sht.build_legendre_tables(NSIDE, LMAX)
+    tabs = sht.build_legendre_tables(nside, lmax)
     for name in ("nilc", "cmilc08"):
         def clean(x, t=None, name=name):
             with sht.legendre_tables(t):
                 if name == "nilc":
-                    r = nilc_clean(x, beams, lmax=LMAX, nside=NSIDE)
+                    r = nilc_clean(x, beams, lmax=lmax, nside=nside)
                 else:
-                    r = cmilc_clean(x, beams, freqs, lmax=LMAX, nside=NSIDE)
+                    r = cmilc_clean(x, beams, freqs, lmax=lmax, nside=nside)
                 return r.cleaned_b_alm, r.project(cmb)
 
         c0, p0 = jax.jit(clean)(total)

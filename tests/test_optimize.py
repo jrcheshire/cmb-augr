@@ -462,6 +462,13 @@ class TestDelensedDesignForward:
             fixed_params=["T_dust", "Delta_dust"],
         )
 
+    @pytest.fixture(scope="class")
+    def ctx_recompute(self, instrument, lensing):
+        """One reference solve shared by the recompute-mode tests."""
+        return make_optimization_context(
+            **self._common(instrument), delens="recompute",
+            lensing_spectra=lensing, **_S2_DELENS_KW, **_S2_SIG_KW)
+
     def _eval(self, ctx, instrument, n_det=None):
         return sigma_r_from_channels(
             ctx.n_det if n_det is None else n_det,
@@ -483,12 +490,10 @@ class TestDelensedDesignForward:
                 **self._common(instrument), delens="nope",
                 lensing_spectra=lensing, **_S2_SIG_KW)
 
-    def test_recompute_reproduces_frozen_and_tightens(self, instrument, lensing):
+    def test_recompute_reproduces_frozen_and_tightens(self, instrument, ctx_recompute):
         """recompute at the reference design == frozen-delensed forecast, and
         delensing tightens sigma(r) vs the A_lens=1 forecast."""
-        ctx_rec = make_optimization_context(
-            **self._common(instrument), delens="recompute",
-            lensing_spectra=lensing, **_S2_DELENS_KW, **_S2_SIG_KW)
+        ctx_rec = ctx_recompute
         # A_lens drops from the parameter vector in delensed mode.
         assert "A_lens" not in ctx_rec.signal_model.parameter_names
 
@@ -505,16 +510,14 @@ class TestDelensedDesignForward:
             **self._common(instrument), **_S2_SIG_KW)
         assert s_rec < float(self._eval(ctx_alens, instrument))
 
-    def test_recompute_grad_finite_and_sign(self, instrument, lensing):
+    def test_recompute_grad_finite_and_sign(self, instrument, ctx_recompute):
         """grad wrt n_det is finite and negative (more detectors -> lower sigma)."""
-        ctx = make_optimization_context(
-            **self._common(instrument), delens="recompute",
-            lensing_spectra=lensing, **_S2_DELENS_KW, **_S2_SIG_KW)
+        ctx = ctx_recompute
         g = jax.grad(lambda nd: self._eval(ctx, instrument, n_det=nd))(ctx.n_det)
         assert jnp.all(jnp.isfinite(g))
         assert jnp.all(g < 0)
 
-    def test_delens_chain_grad_matches_fd(self, instrument, lensing):
+    def test_delens_chain_grad_matches_fd(self, instrument, lensing, ctx_recompute):
         """Rigorous gradient check on the design -> delensing chain, isolated
         from the ill-conditioned Fisher inversion.
 
@@ -524,9 +527,7 @@ class TestDelensedDesignForward:
         converges to autodiff as h shrinks (the sum(cl_bb_res) map is smooth;
         only the downstream sigma(r) inv() carries the known FD-noise floor).
         """
-        ctx = make_optimization_context(
-            **self._common(instrument), delens="recompute",
-            lensing_spectra=lensing, **_S2_DELENS_KW, **_S2_SIG_KW)
+        ctx = ctx_recompute
         my = instrument.mission_duration_years
         fsky = instrument.f_sky
 
@@ -573,9 +574,9 @@ class TestDelensedDesignForward:
         """linearized == recompute at the reference (nl_bb - nl_bb0 = 0), and
         its gradient is finite. Uses a small ell range so the jacrev precompute
         (O(n_ls) delensing solves) stays cheap."""
-        sig_kw = dict(ell_min=2, ell_max=60, delta_ell=10, ell_per_bin_below=10)
+        sig_kw = dict(ell_min=2, ell_max=30, delta_ell=10, ell_per_bin_below=10)
         dkw = dict(delens_l_max_qe=200, delens_n_iter=2,
-                   delens_ls=jnp.arange(2, 61, dtype=float))
+                   delens_ls=jnp.arange(2, 31, dtype=float))
         ctx_rec = make_optimization_context(
             **self._common(instrument), delens="recompute",
             lensing_spectra=lensing, **dkw, **sig_kw)

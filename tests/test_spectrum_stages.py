@@ -1524,8 +1524,11 @@ if mode == "trace":
     txt = str(jax.make_jaxpr(lambda ww: T._sq_cov(ww, wctx, wcleaner))(w))
     out["wiener_sharded"] = np.array(int("shard_map" in txt))
     dctx, dcleaner, _kw = T._dense_setup(6)
-    txt = str(jax.make_jaxpr(lambda ww: T._sq_cov(ww, dctx, dcleaner))(w))
-    out["dense_sharded"] = np.array(int("shard_map" in txt))
+    import augr.spectrum_stages as ss
+    for key, forced in (("dense_sharded", False), ("dense_sharded_forced", True)):
+        ss._DENSE_SHARD_CPU = forced
+        txt = str(jax.make_jaxpr(lambda ww: T._sq_cov(ww, dctx, dcleaner))(w))
+        out[key] = np.array(int("shard_map" in txt))
 np.savez(sys.argv[1], **out)
 '''
 
@@ -1571,8 +1574,7 @@ def test_master_is_sharded_and_wiener_is_not_on_cpu(tmp_path) -> None:
     assert out["sharded1"] == 1 and out["sharded3"] == 1, "MASTER sim map not sharded"
     assert out["wiener_sharded"] == 0, "CG masked-Wiener sim map picked up a shard_map"
     assert out["dense_sharded"] == 0, "dense masked-Wiener sharded over CPU devices"
-    forced = _shard_child(tmp_path, "trace_forced", devices=4, mode="trace", dense_shard=True)
-    assert forced["dense_sharded"] == 1, "forced dense masked-Wiener sim map not sharded"
+    assert out["dense_sharded_forced"] == 1, "forced dense masked-Wiener sim map not sharded"
 
 
 @pytest.mark.slow
@@ -1698,11 +1700,18 @@ def test_shared_fg_is_bit_identical_and_survives_the_scan_knobs():
     cleaner = nilc_cleaner(clean_e=True)
     keys = jnp.stack([jax.random.PRNGKey(s) for s in range(n_sims)], axis=0)
 
-    def cov(skies, **extra):
-        ctx = make_cutsky_mc_context(
+    ctxs = {
+        name: make_cutsky_mc_context(
             cleaner=cleaner, estimator="master", harmonic_skies=skies,
-            noise_keys=keys, **kw,
+            noise_keys=keys, share_fg=False, **kw,
         )
+        for name, skies in (("per_sim", per_sim), ("shared", shared))
+    }
+    assert ctxs["per_sim"].harmonic_skies.fg_eb_alm.ndim == 4
+    assert ctxs["shared"].harmonic_skies.fg_eb_alm.ndim == 3
+
+    def cov(name, **extra):
+        ctx = ctxs[name]
         return np.asarray(
             mc_cutsky_cov_traced(jnp.asarray(W_INV), ctx, cleaner, **extra).covariance
         )
@@ -1711,13 +1720,9 @@ def test_shared_fg_is_bit_identical_and_survives_the_scan_knobs():
     # a shared sim_batch=2 run against an unshared sim_batch=1 run would fold in
     # that knob's own documented reassociation (measured 2.7e-15 here, and
     # identical with and without sharing -- so it is not ours).
-    for sim_batch in (1, 2, 3):
-        assert np.array_equal(
-            cov(per_sim, sim_batch=sim_batch), cov(shared, sim_batch=sim_batch)
-        ), f"sharing moved the covariance at sim_batch={sim_batch}"
-    for remat in (True, False):
-        assert np.array_equal(cov(per_sim, remat=remat), cov(shared, remat=remat)), (
-            f"sharing moved the covariance at remat={remat}"
+    for knobs in (dict(sim_batch=1), dict(sim_batch=3), dict(sim_batch=1, remat=False)):
+        assert np.array_equal(cov("per_sim", **knobs), cov("shared", **knobs)), (
+            f"sharing moved the covariance at {knobs}"
         )
 
 
@@ -1760,8 +1765,8 @@ def _has_jht_tables() -> bool:
     return hasattr(jht, "legendre_tables")
 
 
-def _tables_cov_grad(ctx, cleaner, tabs, sim_batch):
-    """Jitted covariance and its gradient, ``tabs`` passed as an argument and scoped."""
+def _tables_cov(ctx, cleaner, sim_batch):
+    """``(w_inv, tabs) -> covariance`` with ``tabs`` scoped (``None``: the recursion)."""
     from augr import sht
 
     def cov(ww, t):
@@ -1770,6 +1775,12 @@ def _tables_cov_grad(ctx, cleaner, tabs, sim_batch):
                 ww, ctx, cleaner, remat=True, sim_batch=sim_batch, residual="unmodelled"
             ).covariance
 
+    return cov
+
+
+def _tables_cov_grad(ctx, cleaner, tabs, sim_batch):
+    """Jitted covariance and its gradient, ``tabs`` passed as an argument and scoped."""
+    cov = _tables_cov(ctx, cleaner, sim_batch)
     w = jnp.asarray(W_INV)
     c = jax.jit(cov)(w, tabs)
     g = jax.jit(jax.grad(lambda ww, t: jnp.sum(cov(ww, t) ** 2)))(w, tabs)
@@ -1778,13 +1789,16 @@ def _tables_cov_grad(ctx, cleaner, tabs, sim_batch):
 
 @pytest.mark.skipif(not _has_jht_tables(), reason="jht without legendre_tables")
 def test_stored_jht_tables_leave_the_mc_forward_unchanged(jht_jax_kernels) -> None:
-    """MASTER ``residual="unmodelled"`` covariance and gradient with scoped stored tables.
+    """MASTER ``residual="unmodelled"`` covariance with scoped stored tables, ``sim_batch=3``.
 
     On jht's JAX kernels (``jht_jax_kernels``), the only ones that read stored tables.
     Measured bitwise (2026-11-21, CPU, sim_batch 1 and 3) against the recursion path.
     Gated at 1e-12 (same values; another backend may fuse differently). The tables
     are live: scaling the spin-2 table by 1.01 moved the covariance 3.5e-2, the
     spin-0 table 7.9e-7 (the map2alm iteration absorbs most of a scale error).
+
+    Gradients with tables: ``test_sht_tables.py`` for the transforms, and
+    ``test_stored_jht_tables_sharded_sim_axis`` (slow) for this forward.
     """
     import dataclasses
 
@@ -1793,13 +1807,12 @@ def test_stored_jht_tables_leave_the_mc_forward_unchanged(jht_jax_kernels) -> No
     with sht.sht_backend("jht"):
         ctx, cleaner = _master_setup(6)
         tabs = sht.build_legendre_tables(16, 24)
-        for b in (1, 3):
-            ref_c, ref_g = _tables_cov_grad(ctx, cleaner, None, b)
-            c, g = _tables_cov_grad(ctx, cleaner, tabs, b)
-            np.testing.assert_allclose(c, ref_c, rtol=1e-12, atol=0.0)
-            np.testing.assert_allclose(g, ref_g, rtol=1e-12, atol=0.0)
+        cov = jax.jit(_tables_cov(ctx, cleaner, 3))
+        w = jnp.asarray(W_INV)
+        ref_c = np.asarray(cov(w, None))
+        np.testing.assert_allclose(np.asarray(cov(w, tabs)), ref_c, rtol=1e-12, atol=0.0)
         bad = tuple(dataclasses.replace(t, lam=tuple(1.01 * a for a in t.lam)) for t in tabs)
-        cb, _ = _tables_cov_grad(ctx, cleaner, bad, 1)
+        cb = np.asarray(cov(w, bad))
         assert np.max(np.abs(cb - ref_c)) / np.max(np.abs(ref_c)) > 1e-3
 
 

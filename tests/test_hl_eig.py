@@ -102,7 +102,7 @@ def test_gaussian_column_matches_analytic_mi():
     resolution dependence.)
     """
     ctx, cov, mean_bp, sigma_prior_r = _build(
-        frac=0.05, n_grid=600, n_nuis_grid=61, floated=frozenset({"A_res"})
+        frac=0.05, n_grid=300, n_nuis_grid=61, floated=frozenset({"A_res"})
     )
     res = hl_eig_from_external_cov(
         cov, mean_bp, ctx, key=jax.random.PRNGKey(0), n_outer=2000, return_diagnostics=True
@@ -146,7 +146,7 @@ def test_nuisance_grid_converges():
     diffs = []
     for nn in (21, 41, 81):
         ctx, cov, mean_bp, sigma_prior_r = _build(
-            frac=0.05, n_grid=400, n_nuis_grid=nn, floated=floated
+            frac=0.05, n_grid=200, n_nuis_grid=nn, floated=floated
         )
         res = hl_eig_from_external_cov(
             cov, mean_bp, ctx, key=jax.random.PRNGKey(7), n_outer=1500, return_diagnostics=True

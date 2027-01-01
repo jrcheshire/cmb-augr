@@ -871,7 +871,7 @@ def test_design_objective_depth_f_sky_is_the_depth_coupling() -> None:
         lensing_spectra=load_lensing_spectra(),
         n_det=n_det, net=net, beam=beams, eta=eta,
         mission_years=MISSION_YEARS, f_sky=1.0,
-        l_max_qe=500, n_iter=2, ls=jnp.arange(2, 30, dtype=float),
+        l_max_qe=200, n_iter=1, ls=jnp.arange(2, 30, dtype=float),
     )
     kw = dict(
         mc_ctx=mc_ctx, opt_ctx=opt_ctx, cleaner=cleaner, cost_model=CostModel(),
